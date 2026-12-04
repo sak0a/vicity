@@ -448,7 +448,8 @@ fn set() -> Set {
 
 /// Whether the stand-in is on: set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
-    set() != Set::Off && !crate::pipeline::builder_runs()
+    // (hardware ray tracing finds them too: `crate::hwrt::active`)
+    set() != Set::Off && !crate::pipeline::builder_runs() && !crate::hwrt::active()
 }
 
 /// The reflections' stand-in for the run's start

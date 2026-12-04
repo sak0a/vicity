@@ -37,6 +37,13 @@
 //!   the title divided by it (+0x28f03e8) 49 s in.
 //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
+//!
+//! With the PC FSR upscaler (`VICTORY_FSR_4K`) none of this is applied:
+//! `apps/victory`'s `fsr_4k` takes `VICTORY_OUTPUT` itself (2560x1440 or the
+//! stock 3840x2160; [`parse_output`] reads it) and makes the 1440p output the
+//! way Series S's settings preset does, with the legacy UI flag, so the HUD
+//! is laid out at the size it is authored for. This module's output patch
+//! leaves that flag at Series X's 0.
 
 use crate::frame_rate::Patched;
 

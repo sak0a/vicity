@@ -2,6 +2,9 @@
 //! those of `scripts/play.ps1` (a test holds the two to each other).
 
 use std::collections::BTreeMap;
+use std::path::Path;
+
+use victory_hle::modules::gameinput::controls::Controls;
 
 pub(super) type Set = &'static [(&'static str, &'static str)];
 
@@ -74,6 +77,10 @@ const SOFT: Set =
     &[("VICTORY_SOFT_PAGES", "1"), ("VICTORY_SOFT_TITLE_MAPS", "2"), ("VICTORY_SOFT_WRITE_PAGES", "1")];
 #[cfg(test)]
 const MEMORY: Set = &[("VICTORY_POOL_BLOCK_MB", "32"), ("VICTORY_POOL_EVACUATE", "1")];
+/// The script's `-Tearing`, which the launcher does not offer (typed in:
+/// `VICTORY_TEARING=1`).
+#[cfg(test)]
+const TEARING: Set = &[("VICTORY_TEARING", "1")];
 /// Of a diagnostics build, with and without the fast set.
 const DRED: &str = "VICTORY_D3D12_DRED";
 
@@ -82,6 +89,9 @@ pub(super) struct Choices {
     pub exe: String,
     /// An index of [`PROFILES`].
     pub fsr: usize,
+    /// An index of [`OUTPUTS`]: the PC FSR upscaler's output (with a
+    /// [`PROFILES`] other than the first).
+    pub output: usize,
     pub fsr4: bool,
     pub framegen: bool,
     /// Frame generation by FSR 3.1 where FSR 4's is offered too.
@@ -108,12 +118,17 @@ pub(super) struct Choices {
     pub extra: String,
 }
 
-pub(super) const PROFILES: [(&str, &str); 4] = [
+pub(super) const PROFILES: [(&str, &str); 5] = [
     ("off", "Game's own upscaler"),
-    ("quality", "FSR Quality (1440p to 4K)"),
-    ("balanced", "FSR Balanced (1270p to 4K)"),
-    ("performance", "FSR Performance (1080p to 4K)"),
+    ("nativeaa", "FSR Native AA (no upscaling)"),
+    ("quality", "FSR Quality (2/3 scale)"),
+    ("balanced", "FSR Balanced (0.59 scale)"),
+    ("performance", "FSR Performance (1/2 scale)"),
 ];
+/// The PC FSR upscaler's output (`VICTORY_OUTPUT`): the stock 4K, or 1440p
+/// (Series S's video settings, fsr_4k.rs).
+pub(super) const OUTPUTS: [(&str, &str); 2] =
+    [("3840x2160", "FSR output 4K (3840x2160)"), ("2560x1440", "FSR output 1440p (2560x1440)")];
 pub(super) const CAPS: [(&str, &str); 4] =
     [("33.333", "30 fps"), ("25.000", "40 fps"), ("16.667", "60 fps"), ("0.000", "Uncapped")];
 pub(super) const INPLACE_MODES: [&str; 3] = ["Off", "Windows (1)", "Windows + Buffers (2)"];
@@ -153,6 +168,7 @@ impl Default for Choices {
         Choices {
             exe: String::new(),
             fsr: 0,
+            output: 0,
             fsr4: true,
             framegen: false,
             framegen_3: false,
@@ -219,6 +235,11 @@ impl Choices {
         c.log = on("log", c.log);
         c.skip_intro = on("skip_intro", c.skip_intro);
         c.prepare = on("prepare", c.prepare);
+        if let Some(output) = own.get("output")
+            && let Some(pos) = OUTPUTS.iter().position(|(k, _)| k == output)
+        {
+            c.output = pos;
+        }
         if let Some(profile) = menu.get("fsr_profile") {
             c.fsr = PROFILES.iter().position(|(k, _)| k == profile).unwrap_or(0);
         }
@@ -250,6 +271,7 @@ impl Choices {
             ("log", bit(self.log)),
             ("skip_intro", bit(self.skip_intro)),
             ("prepare", bit(self.prepare)),
+            ("output", OUTPUTS.get(self.output).map_or(OUTPUTS[0].0, |(k, _)| *k)),
             ("extra", self.extra.as_str()),
         ];
         all.iter().map(|(k, v)| format!("{k}={}\n", v.replace(['\r', '\n'], " "))).collect()
@@ -316,6 +338,10 @@ impl Choices {
         // (Named always, so what the menu saved for a next start does not
         // go before what is chosen here. FSR 4K is Series X only.)
         set("VICTORY_FSR_4K", if fsr_on { PROFILES[self.fsr].0 } else { "0" });
+        // The upscaler's output, only with it (the default, 4K, unnamed).
+        if fsr_on && self.output != 0 {
+            set("VICTORY_OUTPUT", OUTPUTS.get(self.output).map_or(OUTPUTS[0].0, |(k, _)| *k));
+        }
         set("VICTORY_FSR_VERSION", if self.fsr4 { "4" } else { "3" });
         if !(self.framegen && fsr_on) {
             set("VICTORY_FSR_FRAMEGEN", "0");
@@ -331,6 +357,18 @@ impl Choices {
     pub(super) fn safe(&self) -> bool {
         !self.fast && !self.stream && !self.soft && !self.gpu_opt
     }
+}
+
+/// The keyboard and mouse controls kept in `path` (`controls.txt`, which the
+/// game reads when it starts); the defaults where it has none.
+pub(super) fn read_controls(path: &Path) -> Controls {
+    Controls::parse(&std::fs::read_to_string(path).unwrap_or_default()).0
+}
+
+/// Keeps `c` in `path`: our lines changed, every other line as it was.
+pub(super) fn write_controls(path: &Path, c: &Controls) -> std::io::Result<()> {
+    let old = std::fs::read_to_string(path).unwrap_or_default();
+    std::fs::write(path, c.write_into(&old))
 }
 
 /// The settings typed in: `VICTORY_` names only, the rest is left out.
@@ -366,12 +404,16 @@ mod tests {
     fn the_settings_are_those_of_the_script() {
         let mut ours: std::collections::BTreeSet<(String, String)> = [
             BASE, SAFE, NOT_SAFE, RAY_TRACING, BORDERLESS, SKIP_INTRO, FRAMEGEN, FAST, FAST_SOFT, GPU_OPT, CBV, STREAM, SOFT, MEMORY,
+            TEARING,
         ]
         .iter()
         .flat_map(|set| set.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())))
         .collect();
         ours.insert((DRED.into(), "light".into()));
         ours.insert((DRED.into(), "faults".into()));
+        // (Hardware ray tracing: play.ps1 -HwRt only, the launcher has no
+        // choice for it.)
+        ours.insert(("VICTORY_HW_RT".into(), "1".into()));
         assert_eq!(ours, script());
     }
 
@@ -380,6 +422,7 @@ mod tests {
         let c = Choices {
             exe: r"C:\a b\game.exe".into(),
             fsr: 2,
+            output: 1,
             fsr4: false,
             framegen: true,
             framegen_3: true,
@@ -405,12 +448,39 @@ mod tests {
     }
 
     #[test]
+    fn the_controls_are_kept_with_the_lines_of_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controls.txt");
+        // No file: the defaults; a first save writes every setting.
+        assert_eq!(read_controls(&path), Controls::default());
+        let mut c = Controls::default();
+        let jump = Controls::index("a").unwrap();
+        let map = Controls::index("view").unwrap();
+        assert_eq!(c.set_first(jump, b'M'), Some(map));
+        c.mouse_sens = 2.25;
+        c.mouse_look = false;
+        write_controls(&path, &c).unwrap();
+        assert_eq!(read_controls(&path), c);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\na=M,Enter\n") && text.contains("\nview=\n") && text.contains("\nmouse_look=0\n"), "{text}");
+        // Lines written by hand stay where they are.
+        std::fs::write(&path, format!("# mine\nsomething_else=1\n{text}")).unwrap();
+        c.invert_y = true;
+        write_controls(&path, &c).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# mine\nsomething_else=1\n"), "{text}");
+        assert_eq!(text.matches("invert_y=").count(), 1);
+        assert_eq!(read_controls(&path), c);
+    }
+
+    #[test]
     fn what_a_run_gets() {
-        let c = Choices { fsr: 1, framegen: true, ..Choices::default() };
+        let c = Choices { fsr: 2, framegen: true, ..Choices::default() };
         let s = c.settings(false);
         assert_eq!(s["VICTORY_FSR_4K"], "quality");
         assert_eq!(s["VICTORY_FSR_VERSION"], "4");
         assert_eq!(s["VICTORY_FSR_FRAMEGEN"], "1");
+        assert!(!s.contains_key("VICTORY_OUTPUT"), "4K, as before: unnamed");
         assert_eq!(s["VICTORY_JOIN_SEND"], "1");
         assert_eq!(s["VICTORY_CARD_BUFFERS_MIN_MB"], "1");
         assert!(!s.contains_key("VICTORY_CARD_BUFFERS_MIN_KB"));
@@ -451,6 +521,11 @@ mod tests {
         // Series S mode forces FSR 4K and frame generation off (FSR 4K is Series X only).
         let ss = Choices { series_s: true, fsr: 1, framegen: true, ..Choices::default() }.settings(false);
         assert_eq!((ss["VICTORY_FSR_4K"].as_str(), ss["VICTORY_FSR_FRAMEGEN"].as_str()), ("0", "0"));
+        // Native AA at 1440p; the output only with the upscaler.
+        let aa = Choices { fsr: 1, output: 1, ..Choices::default() }.settings(false);
+        assert_eq!((aa["VICTORY_FSR_4K"].as_str(), aa["VICTORY_OUTPUT"].as_str()), ("nativeaa", "2560x1440"));
+        let off = Choices { fsr: 0, output: 1, ..Choices::default() }.settings(false);
+        assert!(!off.contains_key("VICTORY_OUTPUT"));
         // Frame generation needs the upscaler.
         let s = Choices { framegen: true, ..Choices::default() }.settings(true);
         assert_eq!((s["VICTORY_FSR_4K"].as_str(), s["VICTORY_FSR_FRAMEGEN"].as_str()), ("0", "0"));

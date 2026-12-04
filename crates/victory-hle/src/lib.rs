@@ -40,8 +40,8 @@ pub extern "system" fn title_queue_hook(phase: i32, closure: usize) {
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (phase, closure);
 }
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use victory_gpu::frame_phase;
+#[cfg(windows)]
+pub use victory_gpu::{frame_phase, hang_report, title_threads};
 pub use victory_gpu::frames_begun;
 
 pub mod bink;

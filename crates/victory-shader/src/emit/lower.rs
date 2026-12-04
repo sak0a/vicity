@@ -24,6 +24,17 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+/// Hardware ray tracing (`VICTORY_HW_RT=1`): the console's traversal loops
+/// lifted to DXR 1.1 `RayQuery` (from mandy, ported there from
+/// trustno1-coder/VIctory-NVIDIA, itself from Leslie-d-a/VIctory-NVIDIA-HWRT
+/// 570a7f7c; original by dakisback2 85b0b11b).
+#[path = "rayquery.rs"]
+pub(super) mod rayquery;
+/// Our own hooks of the lift (no iteration counter on a lifted header, no
+/// cluster of a replaced load), with plans made by hand.
+#[cfg(all(test, windows))]
+#[path = "rayquery_hook_tests.rs"]
+mod rayquery_hook_tests;
 
 /// Cube and cube array image accesses, a child module so it shares the
 /// emitter's state.
@@ -68,6 +79,11 @@ pub(crate) struct Lowered {
     pub root_uavs: Vec<u8>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
+    /// See [`super::RayQueries::tlas_srvs`].
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Ray queries lifted to `RayQuery`, of the traversal loops found
+    /// ([`rayquery::Plan::counts`]), and why the first one left was not.
+    pub ray_queries: super::RayQueries,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
     /// Heap handles made with a non-uniform index.
@@ -79,6 +95,8 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// The iteration limit of each loop back edge (empty: no loop).
+    pub loop_limits: Vec<u32>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -156,9 +174,43 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    // Hardware ray tracing (`rayquery.rs`): the traversal loops that lift.
+    // Without `hw_rt` the plan is empty and nothing below differs.
+    let plan = rayquery::analyze(parts);
+    if !plan.is_active() {
+        let mut l = lower_with(parts, counted, rayquery::Plan::default())?;
+        l.ray_queries = plan.counts();
+        return Ok(l);
+    }
+    let counts = plan.counts();
+    // A program the lifted form does not lower is lowered as it was: every
+    // loop of it on the software walk (which misses with `hw_rt`).
+    match lower_with(parts, counted, plan) {
+        Ok(mut l) => {
+            l.ray_queries = counts;
+            Ok(l)
+        }
+        Err(e) => {
+            let mut l = lower_with(parts, counted, rayquery::Plan::default())?;
+            l.ray_queries = super::RayQueries {
+                found: counts.found,
+                why: Some(rayquery::lowering_refused(&e)),
+                ..Default::default()
+            };
+            Ok(l)
+        }
+    }
+}
+
+/// [`lower_counted`] with the lifting plan `plan` (empty: none).
+fn lower_with(parts: &Parts, counted: bool, plan: rayquery::Plan) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
+    let lift = plan.is_active();
+    let mut plan = Some(plan);
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        // (a retry makes the plan again: `Lower` takes it)
+        let rq = plan.take().unwrap_or_default();
+        match Lower::new(parts, &bad, rq).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -166,6 +218,9 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
                         offset: 0,
                         what: "a phi that does not settle",
                     });
+                }
+                if lift {
+                    plan = Some(rayquery::analyze(parts));
                 }
             }
             Err(Stop::Fail(e)) => return Err(e),
@@ -558,6 +613,23 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Loop headers of loops that walk a ray-tracing structure
+    /// ([`traversal_headers`]): their limit is [`super::bvh_loop_limit`].
+    traversal: HashSet<usize>,
+    /// A compute program counts the lanes a loop limit stops: one that runs
+    /// the node test ([`count_cuts`]), or every one ([`count_loop_cuts`])
+    /// ([`super::SLOT_LOOP_CUTS`]).
+    count_cuts: bool,
+    /// The limit of each loop back edge, in the order they were lowered.
+    limits: Vec<u32>,
+    /// The lifted ray queries (`VICTORY_HW_RT=1`, [`rayquery`]); empty otherwise.
+    rq: rayquery::Plan,
+    /// `RayQuery` handle per lifted query.
+    rq_handles: HashMap<usize, V>,
+    /// Selector join per merged query ([`rayquery::MergedQuery`]).
+    rq_merge_phis: HashMap<usize, V>,
+    /// `(tlas_root_slot, table_root_slot, table_dword)` of the lifted queries.
+    tlas_srvs: Vec<(u8, u8, u32)>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -568,6 +640,79 @@ struct Lower<'a> {
 /// program as killed (a pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+
+/// The iteration limit of a loop: `named` ([`super::loop_limit`]) when the
+/// switch names one, else per stage, a compute loop that walks a
+/// ray-tracing structure at `traversal` ([`super::bvh_loop_limit`], `None`:
+/// off) when it is one. Pure, for testing.
+pub(super) fn iteration_limit(named: u32, pixel: bool, vertex_or_mesh: bool, traversal: Option<u32>) -> u32 {
+    // Per stage unless the switch names one: a loop that never meets its
+    // exit (a count read from a buffer the host has not got yet, say)
+    // runs to the limit in every lane. A million iterations a pixel
+    // hung the GPU for seconds a draw until Windows reset it
+    // (PS_Textured_Eight, 2026-11-24, run 12).
+    // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
+    // past 256 or a compute loop past 4,096 is cut short. (They were
+    // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
+    // 14-25 frames in, in a minimap or shadow mesh draw; with every
+    // loop cut at 64 it ran 90 frames. Raise them again once shaders
+    // stop reading data that is not there yet.)
+    match named {
+        LOOP_LIMIT if pixel => 1 << 7,
+        LOOP_LIMIT if vertex_or_mesh => 1 << 8,
+        LOOP_LIMIT => traversal.unwrap_or(1 << 12),
+        named => named,
+    }
+}
+
+/// Whether `inst` is the ray-tracing node test.
+fn node_test(inst: &Inst) -> bool {
+    inst.name().starts_with("image_bvh")
+}
+
+/// The loop headers of `p` whose loop runs the ray-tracing node test in
+/// its body or in a loop inside it: the loops that walk a structure.
+/// `place`: each block's reverse-postorder index (`usize::MAX`:
+/// unreachable); a header is a block a later one branches back to, as
+/// [`Lower::run`] counts them. The body is what reaches a back edge's
+/// source without passing the header (in a loop with more than one entry
+/// that may take in blocks outside it: such a loop then counts as one
+/// that walks a structure if any of those runs the node test).
+fn traversal_headers(p: &Program, place: &[usize]) -> HashSet<usize> {
+    let tests = |b: usize| p.blocks[b].insts.iter().any(node_test);
+    let reachable = |b: usize| place.get(b).is_some_and(|&n| n != usize::MAX);
+    let mut out = HashSet::new();
+    if !(0..p.blocks.len()).any(tests) {
+        return out;
+    }
+    for h in (0..p.blocks.len()).filter(|&h| reachable(h)) {
+        let mut work: Vec<usize> = p.blocks[h]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&q| reachable(q) && place[h] <= place[q])
+            .collect();
+        if work.is_empty() {
+            continue;
+        }
+        let mut seen = HashSet::from([h]);
+        let mut found = tests(h);
+        while let Some(b) = work.pop() {
+            if found {
+                break;
+            }
+            if !seen.insert(b) {
+                continue;
+            }
+            found = tests(b);
+            work.extend(p.blocks[b].preds.iter().copied().filter(|&q| reachable(q)));
+        }
+        if found {
+            out.insert(h);
+        }
+    }
+    out
+}
 
 /// Host groups per console group of a mesh program whose outputs pass the
 /// host's 32 KiB at 128 vertices ([`Lower::mesh_fit`]). Its vertices fall in
@@ -1794,6 +1939,121 @@ pub fn host_settings() -> [u32; 4] {
     [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
 }
 
+static HOST_INLINE_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host runs DXR 1.1 inline ray tracing
+/// (`RayQuery`): without it [`super::hw_rt`] is off whatever `VICTORY_HW_RT`
+/// says, so no program gets a ray query the card cannot run. Not part of
+/// [`host_settings`]: a fifth value there would change every cache key. The
+/// shader cache adds its own bytes for it, and only when it is on.
+pub fn set_host_inline_rt(on: bool) {
+    HOST_INLINE_RT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_host_inline_rt`].
+pub fn host_inline_rt() -> bool {
+    HOST_INLINE_RT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the host's descriptor heaps show its structures where the title's
+/// views of console structures are (hardware ray tracing): a loop that picks
+/// its structure from the heap (`ResourceDescriptorHeap[]`) is lifted only
+/// then (`rayquery.rs`). No host says so yet. The shader cache keys on it
+/// with `hw_rt`.
+pub fn host_heap_tlas() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HEAP_TLAS.get() {
+        return on;
+    }
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`host_heap_tlas`], for its thread only.
+    pub(crate) static TEST_HEAP_TLAS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+static COUNT_CUTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Diagnostics: the host binds [`super::SLOT_LOOP_CUTS`] (`victory-gpu`'s
+/// `VICTORY_RT_STAMPS`), so programs that run the ray-tracing node test
+/// count the lanes a loop limit stops there ([`count_cuts`]). Nothing in a
+/// build without the `diagnostics` feature.
+pub fn set_count_cuts(on: bool) {
+    COUNT_CUTS.store(on && cfg!(feature = "diagnostics"), std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`count_cuts`], for its thread only.
+    pub(super) static TEST_COUNT_CUTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether programs that run the node test count the lanes a loop limit
+/// stops ([`set_count_cuts`]). Part of the translation: the shader cache
+/// keys on it when it is on.
+pub fn count_cuts() -> bool {
+    #[cfg(test)]
+    if TEST_COUNT_CUTS.get() {
+        return true;
+    }
+    COUNT_CUTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static COUNT_LOOP_CUTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Diagnostics: the host binds [`super::SLOT_LOOP_CUTS`] for every compute
+/// program (`victory-gpu`'s `VICTORY_LOOP_CUTS`), so every compute program
+/// with a loop counts the lanes a loop limit stops there
+/// ([`count_loop_cuts`]), and says the limits of its loops
+/// ([`super::HostShader::loop_limits`]). Nothing in a build without the
+/// `diagnostics` feature.
+pub fn set_count_loop_cuts(on: bool) {
+    COUNT_LOOP_CUTS.store(on && cfg!(feature = "diagnostics"), std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`count_loop_cuts`], for its thread only.
+    pub(super) static TEST_COUNT_LOOP_CUTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether every compute program with a loop counts the lanes a loop limit
+/// stops ([`set_count_loop_cuts`]). Part of the translation: the shader
+/// cache keys on it when it is on.
+pub fn count_loop_cuts() -> bool {
+    #[cfg(test)]
+    if TEST_COUNT_LOOP_CUTS.get() {
+        return true;
+    }
+    COUNT_LOOP_CUTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+thread_local! {
+    static UNCOUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While `f` lowers, no program counts the lanes a loop limit stops
+/// ([`super::emit`]'s second lowering of one whose counter has no room).
+pub(super) fn without_cut_counts<T>(f: impl FnOnce() -> T) -> T {
+    UNCOUNTED.set(true);
+    let out = f();
+    UNCOUNTED.set(false);
+    out
+}
+
+/// Whether a compute program counts the lanes a loop limit stops: every one
+/// with [`count_loop_cuts`], one that runs the node test (`node_test`) with
+/// [`count_cuts`]. (A program without a loop declares no counter: only a
+/// loop's limit adds to it.)
+/// shortcut: compute programs only. A pixel program that writes a UAV
+/// loses its early depth test (it would cost the very card time being
+/// measured), and its root signature is shared with the vertex stage's.
+fn counts_cuts(compute: bool, node_test: impl FnOnce() -> bool) -> bool {
+    compute && !UNCOUNTED.get() && (count_loop_cuts() || count_cuts() && node_test())
+}
+
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
@@ -2080,7 +2340,10 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    /// With `rq` the ray queries lifted to `RayQuery` ([`rayquery::analyze`];
+    /// empty: none): the analyses below leave out what the lifted loops were
+    /// (their LDS stack, their lane reads), which the program no longer runs.
+    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, rq: rayquery::Plan) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -2094,7 +2357,20 @@ impl<'a> Lower<'a> {
         if super::shader::early_depth() && tests_before(&x.native.io, &s.outputs) {
             s.flags |= flags::EARLY_DEPTH;
         }
-        let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        // (with ray queries lifted: what the program still runs, not the
+        // traversal loops it no longer has, [`rayquery::Plan::is_eliminated`])
+        let rq_ref = &rq;
+        let insts = || {
+            p.blocks.iter().enumerate().flat_map(move |(b, blk)| {
+                blk.insts
+                    .iter()
+                    .enumerate()
+                    .filter(move |&(i, _)| !rq_ref.is_eliminated(b, i))
+                    .map(|(_, inst)| inst)
+            })
+        };
+        // (a lifted program's masks that stay constant per lane were the traversal's)
+        let lane_constant_masks = |st: &Structured| !rq.is_active() && lane_constant_masks(st);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
@@ -2112,7 +2388,13 @@ impl<'a> Lower<'a> {
         let mut tickets: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            // (a lifted program whose only LDS was the traversal's stack has none)
+            let live_lds = !rq.is_active()
+                || insts().any(|i| {
+                    matches!(i.fields, Fields::Ds { .. })
+                        && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
+                });
+            s.lds_dwords = if live_lds { cs.lds_bytes() / 4 } else { 0 };
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -2476,6 +2758,18 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            traversal: HashSet::new(),
+            // (Hardware ray tracing: a lifted query's `Proceed` bound counts
+            // the lanes it stops too, `emit_ray_query`.)
+            count_cuts: counts_cuts(x.native.stage == HwStage::Cs, || {
+                insts().any(node_test) || !rq.query_list.is_empty()
+            }),
+            limits: Vec::new(),
+            // (last: the closures above borrow `rq`)
+            tlas_srvs: rq.tlas_bindings.clone(),
+            rq,
+            rq_handles: HashMap::new(),
+            rq_merge_phis: HashMap::new(),
         }
     }
 
@@ -3115,8 +3409,16 @@ impl<'a> Lower<'a> {
                 self.s.m.new_block()
             });
         }
-        // Loop headers count iterations (`LOOP_LIMIT`).
+        // Loop headers count iterations (`LOOP_LIMIT`); those of loops that
+        // walk a structure have a limit of their own. Not the headers of
+        // lifted ray queries (no longer loops: no limit, no loop-cut counter)
+        // nor blocks inside them (a callback's own loops get their counters
+        // in `emit_ray_query`).
+        self.traversal = traversal_headers(p, &self.rpo);
         for &b in &order {
+            if self.rq.by_header.contains_key(&b) || self.rq.skipped_blocks.contains(&b) {
+                continue;
+            }
             let header = p.blocks[b]
                 .preds
                 .iter()
@@ -3136,6 +3438,10 @@ impl<'a> Lower<'a> {
             self.block[order[0]] = Some(self.cur);
         }
         for &b in &order {
+            // (a lifted ray query's loop blocks: `emit_ray_query` at its header)
+            if self.rq.skipped_blocks.contains(&b) {
+                continue;
+            }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
             let preds: Vec<usize> = p.blocks[b]
@@ -3145,23 +3451,17 @@ impl<'a> Lower<'a> {
                 .filter(|&q| self.block[q].is_some())
                 .collect();
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
-            for (i, phi) in p.blocks[b].phis.iter().enumerate() {
-                let val = match phi.reg {
-                    Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
-                    _ if self.bad.contains_key(&phi.value) => Val::Missing(self.bad[&phi.value]),
-                    Reg::Scc => {
-                        let v = self.s.m.phi(self.cur, self.s.t.i1);
-                        self.data_phis.push((v, b, i));
-                        Val::Bit(v)
-                    }
-                    _ => {
-                        let v = self.s.m.phi(self.cur, self.s.t.i32);
-                        self.data_phis.push((v, b, i));
-                        Val::I32(v)
-                    }
-                };
-                self.vals.insert(phi.value, val);
+            if self.rq.by_header.contains_key(&b) {
+                self.emit_ray_query(b)?;
+                continue;
             }
+            if let Some(mids) = self.rq.merged_by_block.get(&b).cloned() {
+                for midx in mids {
+                    let v = self.s.m.phi(self.cur, self.s.t.i32);
+                    self.rq_merge_phis.insert(midx, v);
+                }
+            }
+            self.block_phis(b);
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
             }
@@ -3192,7 +3492,9 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
+        // (the lifted queries' structures are root SRVs too, [`super::SLOT_TLAS_BASE`])
+        let root_srvs = self.s.root_srvs.iter().chain(&self.s.root_tlas).map(|r| r.0).collect();
+        let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
@@ -3208,10 +3510,36 @@ impl<'a> Lower<'a> {
             zero_tests: self.s.zero_tests,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            loop_limits: std::mem::take(&mut self.limits),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
+            tlas_srvs,
+            ray_queries: super::RayQueries::default(),
         })
+    }
+
+    /// The joins at the start of IR block `b`, filled once every block is
+    /// lowered ([`Self::fill_phis`]).
+    fn block_phis(&mut self, b: usize) {
+        let p = self.x.p;
+        for (i, phi) in p.blocks[b].phis.iter().enumerate() {
+            let val = match phi.reg {
+                Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
+                _ if self.bad.contains_key(&phi.value) => Val::Missing(self.bad[&phi.value]),
+                Reg::Scc => {
+                    let v = self.s.m.phi(self.cur, self.s.t.i1);
+                    self.data_phis.push((v, b, i));
+                    Val::Bit(v)
+                }
+                _ => {
+                    let v = self.s.m.phi(self.cur, self.s.t.i32);
+                    self.data_phis.push((v, b, i));
+                    Val::I32(v)
+                }
+            };
+            self.vals.insert(phi.value, val);
+        }
     }
 
     fn exported_out(&self, b: usize) -> bool {
@@ -4135,6 +4463,11 @@ impl<'a> Lower<'a> {
     /// `(base_lo_val, base_hi_val, dst_reg, byte_offset, dword_count)`.
     fn global_load_info(&self, b: usize, j: usize) -> Option<(Value, Value, u8, i32, u8)> {
         if self.sections.get(&b).is_some_and(|s| s.contains_key(&j)) {
+            return None;
+        }
+        // A load a lifted ray query replaced (a constant, or a `RayQuery`
+        // getter): `inst` lowers it, never a cluster.
+        if self.rq.dead_sites.contains_key(&(b, j)) || self.rq.attr_loads.contains_key(&(b, j)) {
             return None;
         }
         if !self.scalar.get(&(b, j)).is_some_and(|a| a.param == MEMORY) {
@@ -6860,8 +7193,21 @@ impl<'a> Lower<'a> {
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
+        // A lifted query's leftovers: a constant, or one of its getters.
+        if let Some(&val) = self.rq.dead_sites.get(&(b, i)) {
+            let k = self.s.m.i32(val);
+            for &(r, w) in &inst.writes {
+                if !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) && r != Reg::Scc {
+                    self.vals.insert(w, Val::I32(k));
+                }
+            }
+            return Ok(());
+        }
+        if self.rq.attr_loads.contains_key(&(b, i)) {
+            return self.emit_rq_attr_load(b, i).map_err(|w| unsupported(offset, w));
+        }
         let name = inst.name();
-        self.f16_round = self.round_modes.get(b).and_then(|r| r.get(i).copied()).unwrap_or(None);
+        self.f16_round =self.round_modes.get(b).and_then(|r| r.get(i).copied()).unwrap_or(None);
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
             || name.starts_with("v_mbcnt_");
@@ -9427,6 +9773,21 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::LShr, at, shift))
     }
 
+    /// The byte of its table (or of the heap's listing) the descriptor `src`
+    /// names is loaded from, when the load gives it as a constant: what
+    /// [`Self::heap_index`] adds to the table's address
+    /// (`super::with_store_floor` tells its view by it).
+    fn table_byte(&self, src: &Source) -> Option<u32> {
+        let Source::Loaded { load, first } = src else {
+            return None;
+        };
+        let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+        let Fields::Smem { offset, soffset, .. } = &li.fields else {
+            return None;
+        };
+        matches!(soffset, Operand::Scalar { code: NULL, .. }).then_some((*offset as u32).wrapping_add(4 * u32::from(*first)))
+    }
+
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
@@ -10846,6 +11207,37 @@ impl<'a> Lower<'a> {
             u |= 0x4000;
         }
         let iu = self.s.m.undef(self.s.t.i32);
+        // A floor under the stores through one view
+        // (`super::with_store_floor`, the title's culling programs): the
+        // lanes whose byte of the view lies below it skip the store, by the
+        // lane guard, which also keeps an atomic's register as it was. The
+        // byte is the offset alone, or index plus offset where the view is
+        // indexed in bytes; indexed in elements there is no byte address
+        // here, and the store stays as it is.
+        let guard = match super::store_floor() {
+            Some((table_byte, floor))
+                if (store || atomic.is_some()) && !typed && self.table_byte(src) == Some(table_byte) =>
+            {
+                let byte = match index {
+                    None => Some(off),
+                    Some(i) if used.is_some_and(|u| u.stride == 1) => Some(self.s.m.bin(c, Bin::Add, i, off)),
+                    Some(_) => None,
+                };
+                match byte {
+                    Some(byte) => {
+                        super::store_floor_given();
+                        let floor = self.s.m.i32(floor);
+                        let above = self.s.m.cmp(c, pred::IUGE, byte, floor);
+                        Some(match guard {
+                            Some(g) => self.s.m.bin(c, Bin::And, g, above),
+                            None => above,
+                        })
+                    }
+                    None => guard,
+                }
+            }
+            _ => guard,
+        };
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
             // 4 bytes, so the dword that holds the value is read and
@@ -11603,10 +11995,24 @@ impl<'a> Lower<'a> {
                 // AMD driver.)
                 let cond = if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
-                    self.s.m.bin(self.cur, Bin::And, cond, ok)
+                    let both = self.s.m.bin(self.cur, Bin::And, cond, ok);
+                    if self.count_cuts {
+                        // (Going on by its own condition, stopped by the count.)
+                        let no = self.s.m.bool(false);
+                        let cut = self.s.m.select(self.cur, ok, no, cond);
+                        self.count_cut_at_back_edge(b, taken, cut);
+                    }
+                    both
                 } else if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
-                    self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                    let either = self.s.m.bin(self.cur, Bin::Or, cond, stop);
+                    if self.count_cuts {
+                        // (Leaving by the count, not by its own condition.)
+                        let no = self.s.m.bool(false);
+                        let cut = self.s.m.select(self.cur, cond, no, stop);
+                        self.count_cut_at_back_edge(b, not_taken, cut);
+                    }
+                    either
                 } else {
                     cond
                 };
@@ -11661,23 +12067,13 @@ impl<'a> Lower<'a> {
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         self.s.m.tag(phi, Tag::Counter);
         self.s.m.tag(next, Tag::Counter);
-        // Per stage unless the switch names one: a loop that never meets its
-        // exit (a count read from a buffer the host has not got yet, say)
-        // runs to the limit in every lane. A million iterations a pixel
-        // hung the GPU for seconds a draw until Windows reset it
-        // (PS_Textured_Eight, 2026-11-24, run 12).
-        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
-        // past 256 or a compute loop past 4,096 is cut short. (They were
-        // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
-        // 14-25 frames in, in a minimap or shadow mesh draw; with every
-        // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
+        let limit = iteration_limit(
+            super::loop_limit(),
+            self.s.pixel,
+            self.s.mesh.is_some() || self.s.threads.is_none(),
+            if self.traversal.contains(&to) { super::bvh_loop_limit() } else { None },
+        );
+        self.limits.push(limit);
         let limit = self.s.m.i32(limit);
         self.counters
             .get_mut(&to)
@@ -11700,9 +12096,43 @@ impl<'a> Lower<'a> {
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
+        self.count_cut(a);
         self.s.m.terminate(a, Term::Ret);
         self.abort = Some(a);
         a
+    }
+
+    /// Diagnostics ([`count_cuts`]): in DXIL block `at`, which only lanes a
+    /// loop limit stopped run, adds 1 to dword 0 of
+    /// [`super::SLOT_LOOP_CUTS`].
+    fn count_cut(&mut self, at: usize) {
+        if !self.count_cuts {
+            return;
+        }
+        let h = self.s.root_uav_handle(super::SLOT_LOOP_CUTS);
+        let (add, zero, one) = (self.s.m.i32(0), self.s.m.i32(0), self.s.m.i32(1));
+        let iu = self.s.m.undef(self.s.t.i32);
+        let i32t = self.s.t.i32;
+        self.s
+            .op(at, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, add, zero, iu, iu, one]);
+    }
+
+    /// Diagnostics ([`count_cuts`]): at a loop's conditional back edge,
+    /// where `cut` says the limit (not the loop's own condition) ends the
+    /// loop in this lane, [`Lower::count_cut`]. The branch goes on from a
+    /// block of its own then: the count of iterations into header `to`
+    /// comes from there, and IR block `b` ends there.
+    fn count_cut_at_back_edge(&mut self, b: usize, to: usize, cut: V) {
+        if !self.count_cuts {
+            return;
+        }
+        let at = self.begin_guarded(Some(cut));
+        self.count_cut(self.cur);
+        self.end_guarded(at, &[]);
+        if let Some(last) = self.counters.get_mut(&to).and_then(|c| c.1.last_mut()) {
+            last.1 = self.cur;
+        }
+        self.tail[b] = Some(self.cur);
     }
 
     /// The DXIL block a branch from IR block `from` to `to` goes to.
@@ -11738,6 +12168,10 @@ impl<'a> Lower<'a> {
                 .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                // (a lifted query's header has no back edge left)
+                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
+                    continue;
+                }
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
@@ -11787,6 +12221,9 @@ impl<'a> Lower<'a> {
                     .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
+                    continue;
+                }
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
@@ -11862,6 +12299,22 @@ impl<'a> Lower<'a> {
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);
+        }
+        // A merged query's selector: which query brought each edge (none: a miss).
+        for (midx, phi_v) in std::mem::take(&mut self.rq_merge_phis) {
+            let mq = &self.rq.merged_queries[midx];
+            let b = mq.merge_block;
+            let mut incoming = Vec::new();
+            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
+                    continue;
+                }
+                let Some(qb) = self.tail[q] else { continue };
+                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let tag = mq.pred_query[n].map_or(u32::MAX, |qi| qi as u32);
+                incoming.push((self.s.m.i32(tag), qb));
+            }
+            self.s.m.set_phi(phi_v, incoming);
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);

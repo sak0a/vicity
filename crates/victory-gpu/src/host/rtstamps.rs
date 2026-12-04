@@ -13,6 +13,12 @@
 //! timing run's commands are: with the builder's waits between its stages
 //! that is its own time; a trace that overlaps the draws before it counts
 //! only its tail.
+//!
+//! The programs that run the ray-tracing node test also count the lanes a
+//! loop limit stopped (`victory_shader::emit::count_cuts`, on with the
+//! stamps): each timed dispatch adds them up in a dword of its own of the
+//! list's counts (`super::loopcuts`, which reads them back), and its pair
+//! notes which.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -35,8 +41,13 @@ pub(crate) fn on() -> bool {
 pub(crate) enum Kind {
     /// A stage of the structure builder.
     Builder,
-    /// A program that reads title memory by address (walks structures).
+    /// A program that reads title memory by address (walks structures),
+    /// or traces host structures with ray queries (hardware ray tracing).
     Traces,
+    /// Hardware ray tracing (`VICTORY_HW_RT=1`): the host's structure work
+    /// of one title build call (`crate::hwrt`): its builds, refits and
+    /// copies with what they need (instance remap, input sanitising).
+    HostBuild,
 }
 
 /// A list's timestamps, made when it first times a dispatch.
@@ -45,11 +56,13 @@ struct Made {
     back: ID3D12Resource,
 }
 
-/// Per host list: its timestamps and what each pair timed.
+/// Per host list: its timestamps and what each pair timed (and the place
+/// of the dispatch's count of cut lanes in the list's counts, if it has
+/// one, `super::loopcuts`).
 #[derive(Default)]
 pub(crate) struct Noted {
     made: OnceLock<Option<Made>>,
-    marks: Mutex<Vec<(Kind, Arc<str>)>>,
+    marks: Mutex<Vec<(Kind, Arc<str>, Option<u32>)>>,
 }
 
 impl Noted {
@@ -81,10 +94,14 @@ impl Noted {
 /// What the stamps read add up to since the last line.
 #[derive(Default)]
 struct Sums {
-    /// Per kind: dispatches and ticks.
-    kinds: [(u64, u64); 2],
-    /// Per program: its kind, dispatches and ticks.
-    programs: HashMap<Arc<str>, (Kind, u64, u64)>,
+    /// Per kind ([`Kind`] order): dispatches and ticks.
+    kinds: [(u64, u64); 3],
+    /// Per program: its kind, dispatches, ticks and lanes cut at a loop
+    /// limit.
+    programs: HashMap<Arc<str>, (Kind, u64, u64, u64)>,
+    /// Whether lanes cut at a loop limit were counted; how many.
+    counted: bool,
+    cuts: u64,
     /// Lists whose stamps were read; pairs not written (a list reset
     /// without having run).
     lists: u64,
@@ -118,8 +135,10 @@ pub(crate) fn name_of(key: usize, make: impl FnOnce() -> String) -> Arc<str> {
 
 impl HostList {
     /// A timestamp ahead of a dispatch of `kind` about to be recorded (with
-    /// the stamps on); the place to pass to [`HostList::rt_end`] after it.
-    pub(crate) fn rt_begin(&self, kind: Kind, name: Arc<str>) -> Option<u32> {
+    /// the stamps on), which counts its cut lanes at `place` of the list's
+    /// counts if it has one; the place to pass to [`HostList::rt_end`]
+    /// after it.
+    pub(crate) fn rt_begin(&self, kind: Kind, name: Arc<str>, place: Option<u32>) -> Option<u32> {
         let made = self.rt.made()?;
         let mut marks = self.rt.marks.lock().unwrap_or_else(|e| e.into_inner());
         let at = marks.len() as u32;
@@ -132,7 +151,7 @@ impl HostList {
         }
         // SAFETY: an open list and our query heap.
         unsafe { self.list.EndQuery(&made.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * at) };
-        marks.push((kind, name));
+        marks.push((kind, name, place));
         Some(at)
     }
 
@@ -161,8 +180,10 @@ impl HostList {
         };
     }
 
-    /// At the list's reset (it has run): the stamps are read and summed.
-    pub(super) fn rt_ran(&self) {
+    /// At the list's reset (it has run): the stamps are read and summed,
+    /// with the counts of cut lanes `cuts` the list's counts held by place
+    /// (`super::loopcuts`; `None`: none read).
+    pub(super) fn rt_ran(&self, cuts: Option<&[u32]>) {
         let marks = std::mem::take(&mut *self.rt.marks.lock().unwrap_or_else(|e| e.into_inner()));
         let Some(made) = self.rt.made.get().and_then(Option::as_ref) else {
             return;
@@ -186,13 +207,22 @@ impl HostList {
             made.back.Unmap(0, Some(&range));
             read
         };
-        add(&marks, &stamps);
+        // Each pair's count of cut lanes, when some translation counts
+        // them (0 for a dispatch without a place, or with none read).
+        let counted = super::loopcuts::counting().then(|| {
+            marks
+                .iter()
+                .map(|m| m.2.and_then(|at| cuts?.get(at as usize).copied()).unwrap_or(0))
+                .collect::<Vec<u32>>()
+        });
+        let marks: Vec<(Kind, Arc<str>)> = marks.into_iter().map(|(kind, name, _)| (kind, name)).collect();
+        add(&marks, &stamps, counted.as_deref());
     }
 }
 
-/// Adds a list's pairs of `stamps` for `marks`, and writes the line when it
-/// is time.
-fn add(marks: &[(Kind, Arc<str>)], stamps: &[u64]) {
+/// Adds a list's pairs of `stamps` for `marks` (and its counts of cut
+/// lanes, when they are counted), and writes the line when it is time.
+fn add(marks: &[(Kind, Arc<str>)], stamps: &[u64], cuts: Option<&[u32]>) {
     let mut lines = LINES.lock().unwrap_or_else(|e| e.into_inner());
     let l = match lines.as_mut() {
         Some(l) => l,
@@ -209,7 +239,7 @@ fn add(marks: &[(Kind, Arc<str>)], stamps: &[u64]) {
             })
         }
     };
-    sum(&mut l.sums, marks, stamps);
+    sum(&mut l.sums, marks, stamps, cuts);
     if l.since.elapsed() < std::time::Duration::from_secs(5) {
         return;
     }
@@ -224,21 +254,25 @@ fn add(marks: &[(Kind, Arc<str>)], stamps: &[u64]) {
 }
 
 /// Adds one list's pairs.
-fn sum(s: &mut Sums, marks: &[(Kind, Arc<str>)], stamps: &[u64]) {
+fn sum(s: &mut Sums, marks: &[(Kind, Arc<str>)], stamps: &[u64], cuts: Option<&[u32]>) {
     s.lists += 1;
-    for ((kind, name), pair) in marks.iter().zip(stamps.chunks_exact(2)) {
+    s.counted |= cuts.is_some();
+    for (n, ((kind, name), pair)) in marks.iter().zip(stamps.chunks_exact(2)).enumerate() {
         let (start, end) = (pair[0], pair[1]);
         if start == 0 || end < start {
             s.unwritten += 1;
             continue;
         }
         let ticks = end - start;
-        let k = &mut s.kinds[usize::from(*kind == Kind::Traces)];
+        let cut = u64::from(cuts.and_then(|c| c.get(n)).copied().unwrap_or(0));
+        let k = &mut s.kinds[*kind as usize];
         k.0 += 1;
         k.1 += ticks;
-        let p = s.programs.entry(name.clone()).or_insert((*kind, 0, 0));
+        s.cuts += cut;
+        let p = s.programs.entry(name.clone()).or_insert((*kind, 0, 0, 0));
         p.1 += 1;
         p.2 += ticks;
+        p.3 += cut;
     }
 }
 
@@ -246,20 +280,52 @@ fn sum(s: &mut Sums, marks: &[(Kind, Arc<str>)], stamps: &[u64]) {
 fn line(s: &Sums, frames: f64, ticks_per_ms: f64) -> String {
     let ms = |ticks: u64| ticks as f64 / ticks_per_ms / frames;
     let per = |n: u64| n as f64 / frames;
-    let mut programs: Vec<(&Arc<str>, &(Kind, u64, u64))> = s.programs.iter().collect();
+    let mut programs: Vec<(&Arc<str>, &(Kind, u64, u64, u64))> = s.programs.iter().collect();
     programs.sort_by(|a, b| b.1.2.cmp(&a.1.2).then_with(|| a.0.cmp(b.0)));
     let top: Vec<String> = programs
         .iter()
         .take(12)
-        .map(|(name, (kind, n, ticks))| {
-            let k = if *kind == Kind::Builder { "builder" } else { "reads" };
+        .map(|(name, (kind, n, ticks, _))| {
+            let k = match kind {
+                Kind::Builder => "builder",
+                Kind::Traces => "reads",
+                Kind::HostBuild => "host structures",
+            };
             format!("{name} ({k}) {:.2} ms in {:.1}", ms(*ticks), per(*n))
         })
         .collect();
+    // The lanes cut at a loop limit, the programs that cut most first.
+    let cuts = if s.counted {
+        programs.sort_by(|a, b| b.1.3.cmp(&a.1.3).then_with(|| a.0.cmp(b.0)));
+        let most: Vec<String> = programs
+            .iter()
+            .filter(|p| p.1.3 > 0)
+            .take(8)
+            .map(|(name, p)| format!("{name} {:.1}", per(p.3)))
+            .collect();
+        format!(
+            "; lanes cut at the loop limit {:.1} per frame; most: {}",
+            per(s.cuts),
+            if most.is_empty() { "none".to_owned() } else { most.join(", ") }
+        )
+    } else {
+        String::new()
+    };
+    // Hardware ray tracing: the host's structure work, said only when there
+    // was some (without it the line is as before).
+    let host = if s.kinds[2].0 > 0 {
+        format!(
+            ", the host's structure work (hardware ray tracing) {:.2} ms in {:.1} build calls",
+            ms(s.kinds[2].1),
+            per(s.kinds[2].0)
+        )
+    } else {
+        String::new()
+    };
     format!(
         "ray tracing on the card per frame (VICTORY_RT_STAMPS): the structure builder {:.2} ms in {:.1} dispatches, \
-         programs reading structures by address {:.2} ms in {:.1}; costliest: {}; ({:.1} lists read, {:.1} pairs not written, \
-         {:.1} dispatches past {PAIRS} in a list not timed)",
+         programs reading structures by address {:.2} ms in {:.1}{host}; costliest: {}; ({:.1} lists read, {:.1} pairs not written, \
+         {:.1} dispatches past {PAIRS} in a list not timed){cuts}",
         ms(s.kinds[0].1),
         per(s.kinds[0].0),
         ms(s.kinds[1].1),
@@ -288,8 +354,9 @@ mod tests {
         ];
         // 100 ticks, 300, 50, and one never written.
         let stamps = [1000, 1100, 1200, 1500, 1500, 1550, 0, 0];
-        sum(&mut l, &marks, &stamps);
-        assert_eq!(l.kinds, [(2, 150), (1, 300)]);
+        sum(&mut l, &marks, &stamps, None);
+        assert_eq!(l.kinds, [(2, 150), (1, 300), (0, 0)]);
+        assert!(!line(&l, 1.0, 100.0).contains("host's structure work"));
         assert_eq!(l.unwritten, 1);
         // 100 ticks a millisecond, over one frame.
         let text = line(&l, 1.0, 100.0);
@@ -298,5 +365,40 @@ mod tests {
         // The costliest first.
         let at = |s: &str| text.find(s).unwrap();
         assert!(at("CS_RaytraceVBuffer (reads) 3.00 ms") < at("CS_Refit (builder) 1.50 ms"), "{text}");
+        // Cut lanes not counted: nothing said of them.
+        assert!(!text.contains("lanes cut"), "{text}");
+    }
+
+    #[test]
+    fn lanes_cut_at_the_loop_limit_add_up_by_program() {
+        let builder: Arc<str> = "CS_Refit".into();
+        let trace: Arc<str> = "CS_RaytraceVBuffer".into();
+        let shadows: Arc<str> = "CS_RaytraceShadows_Mixed".into();
+        let mut l = Sums::default();
+        let marks = [
+            (Kind::Builder, builder.clone()),
+            (Kind::Traces, trace.clone()),
+            (Kind::Traces, shadows.clone()),
+            (Kind::Traces, trace.clone()),
+        ];
+        // The last pair never written: its count is not taken.
+        let stamps = [1000, 1100, 1200, 1500, 1500, 1550, 0, 0];
+        sum(&mut l, &marks, &stamps, Some(&[0, 3000, 500, 7]));
+        sum(&mut l, &marks, &stamps, Some(&[0, 1000, 0, 0]));
+        assert_eq!(l.cuts, 4500);
+        // Over two frames.
+        let text = line(&l, 2.0, 100.0);
+        assert!(
+            text.ends_with(
+                "; lanes cut at the loop limit 2250.0 per frame; most: CS_RaytraceVBuffer 2000.0, \
+                 CS_RaytraceShadows_Mixed 250.0"
+            ),
+            "{text}"
+        );
+        // None cut.
+        let mut none = Sums::default();
+        sum(&mut none, &marks, &stamps, Some(&[0, 0, 0, 0]));
+        let text = line(&none, 1.0, 100.0);
+        assert!(text.ends_with("; lanes cut at the loop limit 0.0 per frame; most: none"), "{text}");
     }
 }

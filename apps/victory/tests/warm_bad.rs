@@ -30,8 +30,10 @@ fn parse_fingerprint(stdout: &str) -> String {
     let (_, after) = stdout
         .split_once("made before (")
         .unwrap_or_else(|| panic!("missing fingerprint prefix in:\n{stdout}"));
+    // `<fingerprint>/kept`: warm.rs counts only what a warm that kept to the
+    // driver's cache parts made (its `KEPT`).
     let (fp, _) = after
-        .split_once(')')
+        .split_once("/kept)")
         .unwrap_or_else(|| panic!("missing fingerprint suffix in:\n{stdout}"));
     assert_eq!(fp.len(), 16, "unexpected fingerprint {fp:?} in:\n{stdout}");
     assert!(
@@ -82,25 +84,25 @@ fn warm_bad_fingerprint_override_again_and_help() {
 
     let out_default = run_warm(root.path(), &cache, &[], &[]);
     assert!(
-        out_default.contains(&format!("4 pipelines known, 0 made before ({fp_base}), 2 bad; 2 to make")),
+        out_default.contains(&format!("4 pipelines known, 0 made before ({fp_base}/kept), 2 bad; 2 to make")),
         "{out_default}"
     );
 
     let out_repeat = run_warm(root.path(), &cache, &[], &[]);
     assert!(
-        out_repeat.contains(&format!("4 pipelines known, 2 made before ({fp_base}), 2 bad; 0 to make")),
+        out_repeat.contains(&format!("4 pipelines known, 2 made before ({fp_base}/kept), 2 bad; 0 to make")),
         "{out_repeat}"
     );
 
     let out_override = run_warm(root.path(), &cache, &[("VICTORY_WARM_BAD", "0")], &[]);
     assert!(
-        out_override.contains(&format!("4 pipelines known, 2 made before ({fp_base}), 0 bad; 2 to make")),
+        out_override.contains(&format!("4 pipelines known, 2 made before ({fp_base}/kept), 0 bad; 2 to make")),
         "{out_override}"
     );
 
     let out_again = run_warm(root.path(), &cache, &[], &["--again", "--used"]);
     assert!(
-        out_again.contains(&format!("4 pipelines known, 4 made before ({fp_base}), 2 bad; 2 to make")),
+        out_again.contains(&format!("4 pipelines known, 4 made before ({fp_base}/kept), 2 bad; 2 to make")),
         "{out_again}"
     );
 
@@ -109,15 +111,16 @@ fn warm_bad_fingerprint_override_again_and_help() {
     let fp_new = parse_fingerprint(&out_new_fp);
     assert_ne!(fp_new, fp_base);
     assert!(
-        out_new_fp.contains(&format!("4 pipelines known, 0 made before ({fp_new}), 1 bad; 3 to make")),
+        out_new_fp.contains(&format!("4 pipelines known, 0 made before ({fp_new}/kept), 1 bad; 3 to make")),
         "{out_new_fp}"
     );
 
     let done = fs::read_to_string(pipelines.join("warm-done.txt")).unwrap();
+    let kept_new = format!("{fp_new}/kept");
     let new_fp_keys: Vec<_> = done
         .lines()
         .filter_map(|line| line.split_once(' '))
-        .filter(|(fp, _)| *fp == fp_new)
+        .filter(|(fp, _)| *fp == kept_new)
         .map(|(_, key)| key)
         .collect();
     assert_eq!(

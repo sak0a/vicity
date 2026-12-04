@@ -186,9 +186,21 @@ pub(crate) fn hang_after(value: Option<&str>) -> Option<Duration> {
     (seconds > 0.0).then(|| Duration::try_from_secs_f64(seconds).ok()).flatten()
 }
 
+/// What says more of a hang, after its dump ([`report_hangs_with`]).
+static HANG_REPORT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Sets what the hang watch calls after a hang dump and its line (the host
+/// renderer's fences and what is in the air, `victory_gpu::hang_report`).
+/// It runs on the watch's thread and must not wait for what the stuck
+/// threads may hold.
+pub fn report_hangs_with(report: fn()) {
+    let _ = HANG_REPORT.set(report);
+}
+
 /// Starts a thread that writes a `hang` dump (and says so in the crash log)
 /// when `progress` (the frames begun) stops moving for `VICTORY_HANG_DUMP`
-/// seconds. Does nothing when dumps are off.
+/// seconds, then calls what [`report_hangs_with`] set. Does nothing when
+/// dumps are off.
 pub fn watch_for_hangs(progress: fn() -> u64) {
     let Some(after) = hang_after(std::env::var("VICTORY_HANG_DUMP").ok().as_deref()) else {
         return;
@@ -219,6 +231,9 @@ pub fn watch_for_hangs(progress: fn() -> u64) {
             };
             tracing::warn!("{text}");
             crate::crash::log_crash(&text);
+            if let Some(report) = HANG_REPORT.get() {
+                report();
+            }
         }
     });
     if let Err(e) = spawned {

@@ -41,6 +41,10 @@ fn state() -> u8 {
             decided |= 4;
         }
     }
+    // (Before the decision is seen: nothing keeps a block until then.)
+    if let Some(mb) = env_number("VICTORY_BIGALLOC_KEEP_MB") {
+        KEPT_MOST.store(mb.saturating_mul(1 << 20), Relaxed);
+    }
     // The first reader decides; every later call sees that.
     let _ = ON.compare_exchange(0, decided, Relaxed, Relaxed);
     ON.load(Relaxed)
@@ -86,6 +90,40 @@ fn switched_off(_: &str) -> bool {
     true
 }
 
+/// `name=N` in the environment, a decimal number, read without allocating.
+#[cfg(windows)]
+fn env_number(name: &str) -> Option<usize> {
+    use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+    let mut wide = [0u16; 64];
+    for (to, from) in wide.iter_mut().take(63).zip(name.encode_utf16()) {
+        *to = from;
+    }
+    let mut value = [0u16; 16];
+    // SAFETY: a terminated name and a buffer of the size given.
+    let n = unsafe { GetEnvironmentVariableW(wide.as_ptr(), value.as_mut_ptr(), value.len() as u32) } as usize;
+    if n == 0 || n >= value.len() {
+        return None;
+    }
+    let mut number = 0usize;
+    let mut digits = 0;
+    for &unit in &value[..n] {
+        match unit {
+            0x30..=0x39 => {
+                number = number.checked_mul(10)?.checked_add(usize::from(unit - 0x30))?;
+                digits += 1;
+            }
+            0x20 => {}
+            _ => return None,
+        }
+    }
+    (digits > 0).then_some(number)
+}
+
+#[cfg(not(windows))]
+fn env_number(_: &str) -> Option<usize> {
+    None
+}
+
 /// The size a block of `size` bytes (at least [`BIG`]) is made at: rounded
 /// up to a quarter of its power of two.
 fn class(size: usize) -> usize {
@@ -94,8 +132,11 @@ fn class(size: usize) -> usize {
     size.div_ceil(step) * step
 }
 
-/// Bytes of kept blocks at most, and the largest block kept.
+/// Bytes of kept blocks at most (`VICTORY_BIGALLOC_KEEP_MB`, 256 unless set;
+/// read with the other switches, at the first big allocation), and the
+/// largest block kept.
 const KEPT_BYTES: usize = 256 << 20;
+static KEPT_MOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(KEPT_BYTES);
 const KEPT_LARGEST: usize = 64 << 20;
 /// Places for kept blocks.
 const KEPT_PLACES: usize = 128;
@@ -117,6 +158,17 @@ fn kept() -> std::sync::MutexGuard<'static, Kept> {
     KEPT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// For the memory line: the blocks kept now and their bytes, the most kept
+/// ([`KEPT_MOST`]), and whether blocks are asked directly and kept at all.
+pub(crate) fn kept_now() -> (usize, usize, usize, bool, bool) {
+    let (blocks, bytes) = {
+        let kept = kept();
+        (kept.blocks.iter().filter(|&&(at, _)| at != 0).count(), kept.bytes)
+    };
+    let state = state();
+    (blocks, bytes, KEPT_MOST.load(std::sync::atomic::Ordering::Relaxed), state & 2 != 0, state & 4 != 0)
+}
+
 /// A kept block of exactly `size` bytes (a class size), if there is one.
 fn take_kept(size: usize) -> Option<*mut u8> {
     let mut kept = kept();
@@ -132,7 +184,7 @@ fn keep(at: *mut u8, size: usize) -> bool {
         return false;
     }
     let mut kept = kept();
-    if kept.bytes + size > KEPT_BYTES {
+    if kept.bytes + size > KEPT_MOST.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
     let Some(place) = kept.blocks.iter().position(|&(at, _)| at == 0) else {

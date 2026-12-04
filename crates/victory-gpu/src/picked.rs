@@ -263,6 +263,9 @@ pub(crate) struct Ranges {
     pub(crate) written: Vec<Range>,
     /// To be compared only.
     pub(crate) looked: Vec<Range>,
+    /// Given back by `crate::cardowns` and `crate::cardall` (not of this
+    /// file): declared, and whether fetched whole (every piece, no compare).
+    pub(crate) owned: Vec<(Range, bool)>,
 }
 
 /// Of a submission that is about to go to the card, its refreshes done: what
@@ -291,9 +294,57 @@ pub(crate) fn declare(runs: &[&HostList]) -> Ranges {
             .filter_map(|(id, at, len)| Some((state.shown.get(&id)?.copy.upgrade()?, at as usize, len as usize)))
             // Of memory only the GPU uses nothing is put back to compare.
             .filter(|(copy, _, _)| !copy.gpu_only())
+            .flat_map(card_owned)
             .collect()
     };
-    Ranges { written: of(written, 0), looked: of(looked, 1) }
+    Ranges { written: of(written, 0), looked: of(looked, 1), owned: Vec::new() }
+}
+
+impl Ranges {
+    /// The ranges given back by `crate::cardowns`.
+    pub(crate) fn owned_ranges(&self) -> Vec<Range> {
+        self.owned.iter().map(|(range, _)| range.clone()).collect()
+    }
+
+    /// What is declared written: found, and given back.
+    pub(crate) fn declared(&self) -> Vec<Range> {
+        self.written.iter().cloned().chain(self.owned_ranges()).collect()
+    }
+
+    /// Whether `[from, to)` of `copy` meets a range given back to be fetched
+    /// whole.
+    pub(crate) fn owned_whole(&self, copy: &Arc<Shadow>, from: usize, to: usize) -> bool {
+        self.owned.iter().any(|((c, at, len), whole)| *whole && Arc::ptr_eq(c, copy) && *at < to && from < at + len)
+    }
+}
+
+/// A range less what of it `crate::cardowns`'s list, and the general rule of
+/// `crate::cardall`, leave on the card.
+fn card_owned((copy, at, len): Range) -> Vec<Range> {
+    if !copy.carded() {
+        return vec![(copy, at, len)];
+    }
+    let mut parts = match crate::cardowns::cut_declared(at as u64, len as u64) {
+        None => vec![(at as u64, len as u64)],
+        Some((kept, _)) => {
+            copy.card_owns_now();
+            kept
+        }
+    };
+    if crate::cardall::on() {
+        let mut rest = Vec::with_capacity(parts.len());
+        for (a, n) in parts {
+            match crate::cardall::cut_declared(&copy, a, n) {
+                Some((kept, _)) => {
+                    copy.card_owns_parts();
+                    rest.extend(kept);
+                }
+                None => rest.push((a, n)),
+            }
+        }
+        parts = rest;
+    }
+    parts.into_iter().map(|(a, n)| (copy.clone(), a as usize, n as usize)).collect()
 }
 
 /// The compare found a piece changed (it begins at offset `at` of `copy`)

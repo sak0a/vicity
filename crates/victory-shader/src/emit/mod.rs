@@ -121,6 +121,8 @@ pub mod validator;
 #[cfg(all(test, windows))]
 mod probe_tests;
 #[cfg(all(test, windows))]
+mod rayquery_tests;
+#[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
 mod typed_half_tests;
@@ -138,10 +140,13 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, legacy_mul_key, set_host_max_wave, set_host_rdna, set_thread_max_wave};
+pub use lower::{
+    count_cuts, count_loop_cuts, host_heap_tlas, host_inline_rt, host_settings, legacy_mul_key, set_count_cuts, set_count_loop_cuts,
+    set_host_inline_rt, set_host_max_wave, set_host_rdna, set_thread_max_wave,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_LOOP_CUTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, VIEW_SIZES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_MESH_SPLIT, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, size_from_table, view_heap_limit,
 };
@@ -153,7 +158,8 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///
 /// With the `diagnostics` feature, `VICTORY_SHADER_LOOP_LIMIT` (decimal or
-/// `0x` hex, at least 1) sets it instead. A loop that hits the limit in
+/// `0x` hex, at least 1) sets it instead, for every loop of every stage
+/// (over [`bvh_loop_limit`] too). A loop that hits the limit in
 /// every lane of a full-screen pass still runs for seconds (2^20 times a
 /// 4K screen is about 10^13 iterations); a much lower limit shows whether
 /// such loops are what makes a frame slow. The value is part of the
@@ -167,6 +173,58 @@ pub fn loop_limit() -> u32 {
             lower::LOOP_LIMIT
         }
     })
+}
+
+/// The iteration limit of a loop that runs the ray-tracing node test,
+/// without `VICTORY_BVH_LOOP_LIMIT`: 256.
+pub const DEFAULT_BVH_LOOP_LIMIT: u32 = 256;
+
+/// The iteration limit of a compute loop that runs the ray-tracing node test
+/// (`image_bvh*_intersect_ray`) in its body or in a loop inside it: a loop
+/// that walks a structure. `None`: the compute limit, as other loops.
+/// `VICTORY_BVH_LOOP_LIMIT`, in every build: unset, [`DEFAULT_BVH_LOOP_LIMIT`];
+/// a number (decimal or `0x` hex, at least 16) that many iterations; `0` or
+/// `off` the compute limit (4,096). `VICTORY_SHADER_LOOP_LIMIT`
+/// ([`loop_limit`]) overrides it when set.
+///
+/// The trace programs' card time swung between 3.6 and 36 ms a frame from
+/// run to run with the same settings, on long plateaus; with every loop cut
+/// at 256 it stayed at 0.8-7.9 ms with the same picture (gate runs ab5-ab7,
+/// 2026-12-02, `docs/ray-tracing-cost.md`): a varying share of rays never
+/// meets its traversal loop's exit and ran to 4,096.
+/// shortcut: a traversal that needs more node visits than this ends early
+/// (the lane leaves the loop as at any limit). Why rays loop is not known.
+///
+/// Part of the translation: the shader cache keys on it.
+pub fn bvh_loop_limit() -> Option<u32> {
+    static LIMIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| parse_bvh_loop_limit(std::env::var("VICTORY_BVH_LOOP_LIMIT").ok().as_deref()))
+}
+
+/// The limit in effect for a loop that walks a structure: [`bvh_loop_limit`]
+/// unless [`loop_limit`] overrides it, the compute limit when it is off.
+pub fn traversal_loop_limit() -> u32 {
+    lower::iteration_limit(loop_limit(), false, false, bvh_loop_limit())
+}
+
+/// `VICTORY_BVH_LOOP_LIMIT`'s value: `None` for `0` or `off`; the default
+/// when it is unset, unreadable or below 16. Pure, for testing.
+fn parse_bvh_loop_limit(value: Option<&str>) -> Option<u32> {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Some(DEFAULT_BVH_LOOP_LIMIT);
+    };
+    if v.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    let parsed = match v.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => v.parse().ok(),
+    };
+    match parsed {
+        Some(0) => None,
+        Some(n) if n >= 16 => Some(n.min(lower::LOOP_LIMIT)),
+        _ => Some(DEFAULT_BVH_LOOP_LIMIT),
+    }
 }
 
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
@@ -202,6 +260,201 @@ pub fn group_sync() -> u8 {
         Some("1") => 1,
         _ => 2,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt`], for its thread only.
+    pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HW_RT=1` (off by default; being measured): hardware ray tracing.
+/// The console's traversal loops of the title's ray-tracing compute programs
+/// (`image_bvh64_intersect_ray`, `image_bvh_intersect_ray` pairs) are lifted
+/// to DXR 1.1 `RayQuery` where every value they leave behind is accounted for
+/// (`rayquery.rs`); a loop that is not misses every node ([`bvh_miss`]), or,
+/// beside the title's own builder ([`hw_rt_beside`]), keeps its software
+/// walk. Only on a host that said it runs inline ray tracing
+/// ([`set_host_inline_rt`], `victory-gpu` `hwrt.rs` once its device has it).
+/// Part of the translation: the shader cache keys on it when it is on.
+/// (Ported from mandy, itself from Leslie-d-a/VIctory-NVIDIA-HWRT
+/// 570a7f7c/61e389e0; original by dakisback2 85b0b11b, ecc49d5b and 72f8316a.)
+pub fn hw_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // (and only on a host with inline ray tracing, `set_host_inline_rt`)
+    *ASKED.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1")) && lower::host_inline_rt()
+}
+
+/// Whether a ray's node test misses every node (`intersect.rs` `bvh_miss`):
+/// always with [`hw_rt`], else `VICTORY_BVH_MISS=1` while the title's
+/// builder is off. Part of the translation: the shader cache keys on it
+/// when it is on.
+pub fn bvh_miss() -> bool {
+    lower::intersect::bvh_miss()
+}
+
+/// The 32-bit FNV-1a hash of a container's bytes: how hardware ray tracing's
+/// log names a program (`victory-gpu` `hwrt.rs`, a later stage).
+pub fn rq_program_key(container: &[u8]) -> u32 {
+    container.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_lift`], for its thread only.
+    pub(crate) static TEST_HW_RT_LIFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HW_RT_LIFT=0` (a diagnostic; unset or any other value: the loops
+/// are lifted): with [`hw_rt`], no traversal loop is lifted to `RayQuery`, so
+/// every ray takes the forced miss ([`bvh_miss`]), while the host keeps the
+/// rest of the hardware path (structure builds and refits). It tells a device
+/// removal in the structure building from one in the lifted traversal. The
+/// loops are still found and counted (`lifted 0 of N`, reason
+/// `VICTORY_HW_RT_LIFT=0`). Part of the translation: the shader cache keys on
+/// it when it is 0 and [`hw_rt`] is on.
+pub fn hw_rt_lift() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_LIFT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0"))
+}
+
+/// What became of a compute program's ray queries with [`hw_rt`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RayQueries {
+    /// Root `RaytracingAccelerationStructure` SRVs of the lifted queries:
+    /// `(tlas_root_slot, table_root_slot, table_dword)`, `tlas_root_slot` in
+    /// `SLOT_TLAS_BASE..=SLOT_TLAS_MAX` (also in `root_srvs`). The host binds
+    /// there the host structure of the console structure whose address is in
+    /// the buffer descriptor at dword `table_dword` of the table of root
+    /// parameter `table_root_slot`.
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Traversal loops found: per-lane (`image_bvh64_intersect_ray`), and
+    /// wave-shared pairs (`image_bvh_intersect_ray`).
+    pub found: [u16; 2],
+    /// Of those, lifted to `RayQuery` (the others miss).
+    pub lifted: [u16; 2],
+    /// Why the first loop not lifted was not (short).
+    pub why: Option<String>,
+}
+
+impl RayQueries {
+    /// Traversal loops found.
+    pub fn found(&self) -> u32 {
+        u32::from(self.found[0]) + u32::from(self.found[1])
+    }
+
+    /// Of those, lifted.
+    pub fn lifted(&self) -> u32 {
+        u32::from(self.lifted[0]) + u32::from(self.lifted[1])
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_beside`], for its thread only.
+    pub(crate) static TEST_HW_RT_BESIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Hardware ray tracing with the title's own structure builder kept
+/// (`VICTORY_HW_RT=1` and `VICTORY_BVH_BUILDER=1`, "beside"): the console
+/// structures are still built, so a traversal loop that is not lifted keeps
+/// its software walk instead of missing ([`bvh_miss`]), and the host builds
+/// its structures beside the title's (`victory-gpu` `hwrt.rs`). Part of the
+/// translation with [`hw_rt`]: the shader cache keys on it then.
+pub fn hw_rt_beside() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_BESIDE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_HW_RT_PROGRAMS=<a,b,..>` (hardware ray tracing only; unset: every
+/// program): the programs whose loops are lifted, by name (the start of it:
+/// `CS_RaytraceVBuffer_` names them all) or by the first hex digits of the
+/// FNV key [`rq_program_key`] the host's log names a program by. The others
+/// keep every loop on the software walk. The text joins the shader cache key
+/// with [`hw_rt`].
+pub fn hw_rt_programs() -> Option<&'static str> {
+    static LIST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        std::env::var("VICTORY_HW_RT_PROGRAMS").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+    })
+    .as_deref()
+}
+
+/// The most `Proceed` iterations of a lifted loop without
+/// `VICTORY_HW_RT_PROCEED_LIMIT`.
+pub const DEFAULT_HW_RT_PROCEED_LIMIT: u32 = 1024;
+
+/// `VICTORY_HW_RT_PROCEED_LIMIT=<n>` (hardware ray tracing only; unset:
+/// [`DEFAULT_HW_RT_PROCEED_LIMIT`]; at least 16): the most iterations of a
+/// lifted loop's `while (Proceed())`, one per candidate handed to the
+/// program. At the bound the query is aborted (what was committed stays)
+/// and the lane goes on, so a structure that yields candidates without end
+/// cannot hang the card; lanes stopped there are counted with the loop cuts
+/// (diagnostics, `VICTORY_RT_STAMPS`). The traversal inside one `Proceed`
+/// is the driver's and has no bound of ours. Part of the translation with
+/// [`hw_rt`]: the shader cache keys on it then.
+pub fn hw_rt_proceed_limit() -> u32 {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| parse_proceed_limit(std::env::var("VICTORY_HW_RT_PROCEED_LIMIT").ok().as_deref()))
+}
+
+/// [`hw_rt_proceed_limit`]'s value. Pure, for testing.
+fn parse_proceed_limit(value: Option<&str>) -> u32 {
+    let parsed = value.map(str::trim).and_then(|v| match v.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => v.parse().ok(),
+    });
+    match parsed {
+        Some(n) => n.clamp(16, lower::LOOP_LIMIT),
+        None => DEFAULT_HW_RT_PROCEED_LIMIT,
+    }
+}
+
+/// The program's name as its container carries it (`<name>_<8 hex>_Wrapped`),
+/// or "unnamed".
+pub fn program_name(container: &[u8]) -> String {
+    for run in container.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_')) {
+        if run.len() > 8 && run.ends_with(b"_Wrapped") {
+            let text = String::from_utf8_lossy(&run[..run.len() - 8]).into_owned();
+            return match text.rsplit_once('_') {
+                Some((name, hash)) if hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => name.to_owned(),
+                _ => text,
+            };
+        }
+    }
+    "unnamed".to_owned()
+}
+
+/// Whether `list` ([`hw_rt_programs`]) names the program `name` with key
+/// `key`.
+fn named_in(list: &str, name: &str, key: u32) -> bool {
+    let hex = format!("{key:08x}");
+    list.split(',').map(str::trim).filter(|n| !n.is_empty()).any(|n| {
+        name.starts_with(n) || (n.len() >= 4 && hex.starts_with(&n.to_ascii_lowercase()))
+    })
+}
+
+thread_local! {
+    /// Whether the program being translated on this thread may have its
+    /// loops lifted ([`hw_rt_programs`]); set by [`translate`].
+    static PROGRAM_LIFTS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// See [`PROGRAM_LIFTS`].
+pub(crate) fn program_lifts() -> bool {
+    PROGRAM_LIFTS.get()
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
@@ -266,6 +519,48 @@ pub fn with_zero_mip_loads<T>(f: impl FnOnce() -> T) -> T {
 
 fn zero_mip_loads() -> bool {
     ZERO_MIP_LOADS.get()
+}
+
+std::thread_local! {
+    /// ([`with_store_floor`]) The byte of its table the view's descriptor
+    /// is loaded from, and the floor.
+    static STORE_FLOOR: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+    /// The stores given the check since [`with_store_floor`] began.
+    static STORE_FLOOR_SITES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While `f` translates, the program's raw stores and atomic operations
+/// through one view are bounded from below: the view whose descriptor the
+/// program loads from byte `table_byte` of a table, at bytes of the view
+/// from `floor` on. A lane whose byte lies below the floor skips the
+/// operation as a lane that is switched off does (the check joins the
+/// operation's lane guard; an atomic then leaves its register as it was).
+/// Loads and every other view are as they were. Also gives how many stores
+/// got the check (over every try of the translation), so that the caller
+/// can tell when none did.
+///
+/// For a program that writes through a view far wider than what it means
+/// to write, at addresses it computes, where a wrong address does harm:
+/// `victory-gpu` names the title's batch culling programs
+/// (`VICTORY_CULL_STORE_FLOOR`). The view is told by where its descriptor
+/// is loaded from, as a program has no other name for it. Only an
+/// operation whose byte address is in hand gets the check (no index, or an
+/// index in bytes); one indexed in elements is left alone and not counted.
+/// (After upstream PR #24, staticman256.)
+pub fn with_store_floor<T>(table_byte: u32, floor: u32, f: impl FnOnce() -> T) -> (T, u32) {
+    STORE_FLOOR.set(Some((table_byte, floor)));
+    STORE_FLOOR_SITES.set(0);
+    let out = f();
+    STORE_FLOOR.set(None);
+    (out, STORE_FLOOR_SITES.get())
+}
+
+fn store_floor() -> Option<(u32, u32)> {
+    STORE_FLOOR.get()
+}
+
+fn store_floor_given() {
+    STORE_FLOOR_SITES.set(STORE_FLOOR_SITES.get() + 1);
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -365,6 +660,9 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
+    out.extend_from_slice(&bvh_loop_limit().unwrap_or(0).to_le_bytes());
+    // (0 none, 1 the programs that run the node test, 2 every compute program)
+    out.push(if count_loop_cuts() { 2 } else { u8::from(count_cuts()) });
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
     out
@@ -421,6 +719,14 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Diagnostics ([`count_loop_cuts`]): the iteration limits of a compute
+    /// program's loops, each once, smallest first, whether or not it counts
+    /// the lanes they cut ([`SLOT_LOOP_CUTS`] in [`HostShader::root_uavs`]).
+    /// Empty in every other translation, and for a program without loops.
+    pub loop_limits: Vec<u32>,
+    /// With [`hw_rt`]: its ray queries (empty otherwise, and for programs
+    /// without any).
+    pub ray_queries: RayQueries,
 }
 
 impl HostShader {
@@ -466,6 +772,21 @@ pub struct UserData {
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // Hardware ray tracing: only the programs `VICTORY_HW_RT_PROGRAMS` names
+    // have their loops lifted (nothing is looked at without the switch).
+    if hw_rt()
+        && let Some(list) = hw_rt_programs()
+    {
+        let lifts = named_in(list, &program_name(container), rq_program_key(container));
+        let before = PROGRAM_LIFTS.replace(lifts);
+        let out = translate_named(container);
+        PROGRAM_LIFTS.set(before);
+        return out;
+    }
+    translate_named(container)
+}
+
+fn translate_named(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -876,49 +1197,101 @@ fn emit_program(
     };
     // The resource kinds the console compiler noted for the descriptor loads
     // (it notes some of them): what tells a cube array's 2D-array accesses.
-    let view_kinds = c
+    let view_kinds: Vec<(u32, u8)> = c
         .part(FourCC::DXIL)
         .and_then(|d| crate::native::program_notes(d.data).ok())
         .and_then(|notes| notes.into_iter().find(|n| n.stage == native.stage))
         .map(|n| n.descriptor_loads.iter().map(|d| (d.at, d.kind)).collect())
         .unwrap_or_default();
-    let l = lower::with_view_kinds(view_kinds, || {
-        lower::lower(&lower::Parts {
-            native,
-            p,
-            st,
-            io,
-            res,
-            inputs,
-            outputs,
-            prims,
-            mesh_stride,
-        })
-    })?;
-    let wave_size = l.wave_size;
-    let shader = HostShader {
-        stage: native.stage,
-        dxil: l.dxil,
-        user_data: l.user_data,
-        static_samplers: l
-            .samplers
-            .iter()
-            .enumerate()
-            .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
-            })
-            .collect(),
-        samplers: l.samplers,
-        root_cbvs: l.root_cbvs,
-        root_srvs: l.root_srvs,
-        root_uavs: l.root_uavs,
-        root_indexed_views: res.root_indexed_views.clone(),
+    let parts = lower::Parts {
+        native,
+        p,
+        st,
+        io,
+        res,
+        inputs,
+        outputs,
+        prims,
+        mesh_stride,
     };
+    let lowered = || lower::with_view_kinds(view_kinds.clone(), || lower::lower(&parts));
+    let host_shader = |l: lower::Lowered| {
+        let wave_size = l.wave_size;
+        let shader = HostShader {
+            stage: native.stage,
+            dxil: l.dxil,
+            user_data: l.user_data,
+            static_samplers: l
+                .samplers
+                .iter()
+                .enumerate()
+                .map(|(n, &w)| {
+                    let mut s = StaticSampler::from_words(w);
+                    if l.cmp_samplers >> n & 1 != 0 {
+                        s.filter |= 0x80;
+                    }
+                    s
+                })
+                .collect(),
+            samplers: l.samplers,
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: res.root_indexed_views.clone(),
+            loop_limits: reported_loop_limits(native.stage, &l.loop_limits),
+            ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
+        };
+        (shader, wave_size)
+    };
+    let (shader, wave_size) = host_shader(lowered()?);
+    if !counter_has_room(&shader) {
+        // Diagnostics: the counter of lanes cut at a loop limit is a root
+        // descriptor of its own (2 dwords), and the host's root signature
+        // holds 64 (a structure builder stage takes most of them, `lower.rs`
+        // `user_first`): a program it would not fit is lowered again
+        // without it, so it still runs. Its loop limits stay: the host says
+        // it has loops that were not counted.
+        return Ok(host_shader(lower::without_cut_counts(lowered)?));
+    }
     Ok((shader, wave_size))
+}
+
+/// Diagnostics ([`count_loop_cuts`]): what a compute program says of its
+/// loops' limits (`each`, one per back edge): each once, smallest first.
+/// Nothing for another stage or without the switch.
+pub(crate) fn reported_loop_limits(stage: HwStage, each: &[u32]) -> Vec<u32> {
+    if stage != HwStage::Cs || !count_loop_cuts() {
+        return Vec::new();
+    }
+    let mut limits = each.to_vec();
+    limits.sort_unstable();
+    limits.dedup();
+    limits
+}
+
+/// The dwords of the host's root signature for `s` as `victory-gpu` lays it
+/// out (`pipeline/host.rs` `HostPipeline::new`): its user data as
+/// constants; a root CBV, and each of our own root views (the table of
+/// strides, the memory directory, its fault notes, the counter of lanes cut
+/// at a loop limit) a root descriptor, 2; the title's root SRVs and UAVs a
+/// one-view table each, 1.
+/// shortcut: with `VICTORY_ROOT_SRV_DIRECT=1` those are root descriptors
+/// too and take 2: a program near the limit may then not fit with the
+/// counter (it may not fit without it either).
+fn root_dwords(s: &HostShader) -> u32 {
+    let ours_srv = |&slot: &u8| slot == SLOT_STRIDES || slot == SLOT_MEMORY;
+    let ours_uav = |&slot: &u8| slot == SLOT_FAULTS || slot == SLOT_LOOP_CUTS;
+    let views = |slots: &[u8], ours: &dyn Fn(&u8) -> bool| {
+        slots.iter().map(|slot| if ours(slot) { 2 } else { 1 }).sum::<u32>()
+    };
+    s.user_data_dwords() + 2 * s.root_cbvs.len() as u32 + views(&s.root_srvs, &ours_srv) + views(&s.root_uavs, &ours_uav)
+}
+
+/// Whether a compute program's counter of lanes cut at a loop limit fits in
+/// the host's root signature of 64 dwords ([`root_dwords`]); true for a
+/// program without one.
+fn counter_has_room(s: &HostShader) -> bool {
+    s.stage != HwStage::Cs || !s.root_uavs.contains(&SLOT_LOOP_CUTS) || root_dwords(s) <= 64
 }
 
 /// Refuses a geometry program whose pipeline state the host stage cannot
@@ -1264,6 +1637,108 @@ mod tests {
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_traversal_loop_limit_switch_parses_or_falls_back() {
+        use super::{DEFAULT_BVH_LOOP_LIMIT, parse_bvh_loop_limit};
+        assert_eq!(DEFAULT_BVH_LOOP_LIMIT, 256);
+        assert_eq!(parse_bvh_loop_limit(None), Some(256));
+        assert_eq!(parse_bvh_loop_limit(Some("1024")), Some(1024));
+        assert_eq!(parse_bvh_loop_limit(Some(" 0x40 ")), Some(64));
+        assert_eq!(parse_bvh_loop_limit(Some("16")), Some(16));
+        // Beyond the limit of every loop: that limit.
+        assert_eq!(parse_bvh_loop_limit(Some("0x7fffffff")), Some(LOOP_LIMIT));
+        for off in ["0", "0x0", "off", "OFF", " off "] {
+            assert_eq!(parse_bvh_loop_limit(Some(off)), None, "{off:?}");
+        }
+        for bad in ["", "15", "1", "-5", "lots", "0x", "4294967296"] {
+            assert_eq!(parse_bvh_loop_limit(Some(bad)), Some(256), "{bad:?}");
+        }
+    }
+
+    /// Hardware ray tracing: `VICTORY_HW_RT_PROCEED_LIMIT`.
+    #[test]
+    fn the_proceed_limit_switch_parses_clamps_or_falls_back() {
+        use super::{DEFAULT_HW_RT_PROCEED_LIMIT, parse_proceed_limit};
+        assert_eq!(DEFAULT_HW_RT_PROCEED_LIMIT, 1024);
+        assert_eq!(parse_proceed_limit(None), 1024);
+        assert_eq!(parse_proceed_limit(Some("4096")), 4096);
+        assert_eq!(parse_proceed_limit(Some(" 0x100 ")), 256);
+        assert_eq!(parse_proceed_limit(Some("1")), 16);
+        assert_eq!(parse_proceed_limit(Some("0")), 16);
+        assert_eq!(parse_proceed_limit(Some("0x7fffffff")), LOOP_LIMIT);
+        for bad in ["", "lots", "0x", "-5", "4294967296"] {
+            assert_eq!(parse_proceed_limit(Some(bad)), 1024, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_named_loop_limit_overrides_the_traversal_limit_and_the_stages() {
+        use super::lower::iteration_limit;
+        // Unnamed: per stage, a compute loop that walks a structure at its own.
+        assert_eq!(iteration_limit(LOOP_LIMIT, true, false, Some(256)), 128);
+        assert_eq!(iteration_limit(LOOP_LIMIT, false, true, Some(256)), 256);
+        assert_eq!(iteration_limit(LOOP_LIMIT, false, true, None), 256);
+        assert_eq!(iteration_limit(LOOP_LIMIT, false, false, None), 4096);
+        assert_eq!(iteration_limit(LOOP_LIMIT, false, false, Some(256)), 256);
+        assert_eq!(iteration_limit(LOOP_LIMIT, false, false, Some(8192)), 8192);
+        // `VICTORY_SHADER_LOOP_LIMIT` named: every loop, a traversal too.
+        for traversal in [None, Some(256), Some(8192)] {
+            for (pixel, vertex) in [(true, false), (false, true), (false, false)] {
+                assert_eq!(iteration_limit(1000, pixel, vertex, traversal), 1000);
+            }
+        }
+    }
+
+    /// A compute program's counter of cut lanes goes only where the host's
+    /// root signature has room for it (64 dwords, our own views 2 each, the
+    /// title's root views 1); a program without one always has room.
+    #[test]
+    fn the_loop_cut_counter_needs_room_in_the_root_signature() {
+        use super::{SLOT_FAULTS, SLOT_LOOP_CUTS, SLOT_MEMORY, counter_has_room, root_dwords};
+        // User data to dword 55: 56 dwords.
+        let user_data = vec![UserData { index: 55, slot: 0, root: RootType::Constants, dword: 0 }];
+        let mut s = HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![1, SLOT_MEMORY],
+            root_uavs: vec![2, SLOT_FAULTS, SLOT_LOOP_CUTS],
+            root_indexed_views: Vec::new(),
+            loop_limits: vec![4096],
+            ray_queries: Default::default(),
+        };
+        // 56 + 1 + 2 + 1 + 2 + 2.
+        assert_eq!(root_dwords(&s), 64);
+        assert!(counter_has_room(&s));
+        s.root_cbvs.push(3);
+        assert_eq!(root_dwords(&s), 66);
+        assert!(!counter_has_room(&s));
+        // Without the counter, or not a compute program: nothing to drop.
+        let mut uncounted = s.clone();
+        uncounted.root_uavs.retain(|&slot| slot != SLOT_LOOP_CUTS);
+        assert!(counter_has_room(&uncounted));
+        s.stage = HwStage::Ps;
+        assert!(counter_has_room(&s));
+    }
+
+    /// A compute program says its loops' limits, each once, smallest first,
+    /// only in the translation that counts every program's cut lanes.
+    #[test]
+    fn loop_limits_are_said_only_when_every_program_counts() {
+        use super::lower::TEST_COUNT_LOOP_CUTS;
+        assert!(reported_loop_limits(HwStage::Cs, &[4096, 256, 4096]).is_empty() || count_loop_cuts());
+        TEST_COUNT_LOOP_CUTS.set(true);
+        let said = reported_loop_limits(HwStage::Cs, &[4096, 256, 4096]);
+        let pixel = reported_loop_limits(HwStage::Ps, &[128]);
+        let none = reported_loop_limits(HwStage::Cs, &[]);
+        TEST_COUNT_LOOP_CUTS.set(false);
+        assert_eq!(said, [256, 4096]);
+        assert!(pixel.is_empty() && none.is_empty());
     }
     use super::container::SigElement;
     use super::shader::Shader;
@@ -1896,6 +2371,8 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            loop_limits: Vec::new(),
+            ray_queries: Default::default(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1908,6 +2385,8 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                loop_limits: Vec::new(),
+                ray_queries: Default::default(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2517,6 +2996,8 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            loop_limits: Vec::new(),
+            ray_queries: Default::default(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2652,6 +3133,8 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                loop_limits: Vec::new(),
+                ray_queries: Default::default(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -2799,6 +3282,8 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                loop_limits: Vec::new(),
+                ray_queries: Default::default(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3215,6 +3700,8 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            loop_limits: Vec::new(),
+            ray_queries: Default::default(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

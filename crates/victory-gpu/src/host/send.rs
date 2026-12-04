@@ -27,6 +27,13 @@ pub(super) fn own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
 }
 
+/// Whether the sends come from the submission's own memory ([`own`]), and
+/// its pass of pairs is there: the card never reads the copies' CPU sides
+/// then (`crate::shadow::arena_staging`).
+pub(crate) fn sends_own() -> bool {
+    own() && host().is_some_and(|h| pass(h).is_some())
+}
+
 /// Runs up to this many bytes go as pairs.
 const SHORT: usize = 256;
 
@@ -236,7 +243,20 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    let mut arenas = [0u64; 2];
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
+        // An arena with no staging buffer (`crate::shadow::arena_staging`):
+        // what that buffer would hold, under the arena's lock.
+        if shadow.own_sided() {
+            let words: Vec<(usize, usize)> = ranges.iter().filter(|r| short(r)).copied().collect();
+            let runs: Vec<(usize, usize, usize)> = copy.runs.iter().map(|&(a, to, n)| (a, to as usize, n)).collect();
+            // SAFETY: the memory has room for the copy's runs and pairs at
+            // their places; the ranges lie in the copy.
+            unsafe { shadow.arena_send(&runs, memory.data, &words, memory.data + copy.pairs.0 as usize) };
+            arenas[0] += runs.iter().map(|r| r.2 as u64).sum::<u64>();
+            arenas[1] += runs.len() as u64;
+            continue;
+        }
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         // (80,000 runs of some words a frame: in pieces of work.)
@@ -267,8 +287,8 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
     };
     crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum::<u64>() + arenas[0], Ordering::Relaxed);
+    STATS[1].fetch_add(moves.len() as u64 + arenas[1], Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
     crate::shadow::copy_all(moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);

@@ -8,7 +8,8 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -30,11 +31,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::SHCreateMemStream;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use victory_hle::modules::gameinput::controls::{self as ctl, BINDINGS, Controls};
+
 use super::choices::{
-    CAPS, Choices, INPLACE_MODES, PROFILES, THREAD_PROFILES, extra, logical_cpus, thread_counts, threads_for,
+    CAPS, Choices, INPLACE_MODES, OUTPUTS, PROFILES, THREAD_PROFILES, extra, logical_cpus, thread_counts, threads_for,
 };
 use super::{
-    BUSY, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, fmt_num, home, keep, kept, probe_cache, start, wide,
+    BUSY, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, fmt_num, home, keep, keep_controls, kept,
+    kept_controls, probe_cache, start, wide,
 };
 
 /// A job is over: its exit code, and what it was.
@@ -86,11 +90,12 @@ enum Tab {
     Home,
     Graphics,
     Performance,
+    Controls,
     Tools,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Home, Tab::Graphics, Tab::Performance, Tab::Tools];
+    const ALL: [Tab; 5] = [Tab::Home, Tab::Graphics, Tab::Performance, Tab::Controls, Tab::Tools];
 
     fn prev(self) -> Tab {
         let i = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
@@ -115,6 +120,7 @@ enum What {
     TabHome,
     TabGraphics,
     TabPerformance,
+    TabControls,
     TabTools,
     Minimize,
     Close,
@@ -129,6 +135,7 @@ enum What {
     Console,
     Borderless,
     RayTracing,
+    Output,
     // Performance tab
     Fast,
     Stream,
@@ -139,6 +146,12 @@ enum What {
     Threads,
     Safe,
     Defaults,
+    // Controls tab: a row of `CONTROL_ROWS`, and the mouse
+    Bind(u8),
+    MouseSens,
+    InvertY,
+    MouseLook,
+    ResetControls,
     // Game & Tools tab
     Browse,
     Prepare,
@@ -163,6 +176,8 @@ enum Kind {
     Switch,
     Button,
     BottomLink,
+    /// A row of the Controls tab: what a pad input does and its keys.
+    Bind,
 }
 
 struct Widget {
@@ -186,12 +201,91 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 33] = [
+/// A part of the drawn pad a row of the Controls tab points at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Part {
+    LeftTrigger,
+    LeftBumper,
+    RightTrigger,
+    RightBumper,
+    View,
+    Menu,
+    LeftStick,
+    RightStick,
+    PadUp,
+    PadDown,
+    PadLeft,
+    PadRight,
+    FaceY,
+    FaceX,
+    FaceB,
+    FaceA,
+}
+
+/// A row of the Controls tab: what the pad input does on foot, the pad's
+/// name for it, its bindings (`controls::BINDINGS`; a stick's four are up,
+/// down, left, right), the part of the drawn pad it is, and its leader
+/// line: from the row's edge along its middle to the first point, then on
+/// through the others (from the pad's middle, [`PAD_CENTER`]). The rows of a
+/// column go down in the order their lines reach the pad, so that none
+/// crosses another.
+struct ControlRow {
+    action: &'static str,
+    tag: &'static str,
+    bindings: &'static [usize],
+    part: Part,
+    route: &'static [(i32, i32)],
+}
+
+const fn control(action: &'static str, tag: &'static str, bindings: &'static [usize], part: Part, route: &'static [(i32, i32)]) -> ControlRow {
+    ControlRow { action, tag, bindings, part, route }
+}
+
+/// Left column, then right, each from the top of the pad down.
+const CONTROL_ROWS: [ControlRow; 18] = [
+    control("Aim", "LT", &[6], Part::LeftTrigger, &[(-198, -150), (-167, -136)]),
+    control("Holster", "LB", &[4], Part::LeftBumper, &[(-198, -114), (-177, -108)]),
+    control("Map", "VIEW", &[10], Part::View, &[(-44, -78), (-30, -63)]),
+    control("Run", "L3", &[8], Part::LeftStick, &[(-198, -42), (-134, -40)]),
+    control("Move", "L STICK", &[16, 17, 18, 19], Part::LeftStick, &[(-166, -6), (-126, -20)]),
+    control("D-pad Up", "D-PAD \u{2191}", &[12], Part::PadUp, &[(-152, 30), (-118, 0), (-67, 0)]),
+    control("D-pad Left", "D-PAD \u{2190}", &[14], Part::PadLeft, &[(-146, 66), (-83, 20)]),
+    control("D-pad Down", "D-PAD \u{2193}", &[13], Part::PadDown, &[(-126, 102), (-62, 43)]),
+    control("D-pad Right", "D-PAD \u{2192}", &[15], Part::PadRight, &[(-76, 138), (-38, 27)]),
+    control("Shoot", "RT", &[7], Part::RightTrigger, &[(198, -150), (167, -136)]),
+    control("Cover", "RB", &[5], Part::RightBumper, &[(198, -114), (177, -108)]),
+    control("Pause", "MENU", &[11], Part::Menu, &[(44, -78), (30, -63)]),
+    control("Interact", "Y", &[3], Part::FaceY, &[(184, -42), (120, -53)]),
+    control("Crouch", "B", &[1], Part::FaceB, &[(184, -6), (144, -29)]),
+    control("Melee", "X", &[2], Part::FaceX, &[(168, 30), (120, -18), (95, -29)]),
+    control("Jump / Climb", "A", &[0], Part::FaceA, &[(184, 66), (116, 2)]),
+    control("Look behind", "R3", &[9], Part::RightStick, &[(144, 102), (70, 30)]),
+    control("Look", "R STICK", &[20, 21, 22, 23], Part::RightStick, &[(114, 138), (60, 44)]),
+];
+
+/// The drawn pad's middle on the Controls tab.
+const PAD_CENTER: (i32, i32) = (576, 262);
+/// A stick row's four bindings, in its order.
+const DIRECTIONS: [&str; 4] = ["UP", "DOWN", "LEFT", "RIGHT"];
+/// Mouse look speeds the stepper goes through.
+const SENS_STEPS: [f32; 12] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0];
+
+const BIND_HELP: &str = "Click, then press a key or mouse button: it becomes the first key. Right-click adds an extra key (three at most), middle-click puts the default back. Esc cancels, Delete keeps only the first key.";
+const STICK_HELP: &str = "Click, then press the keys for up, down, left and right in turn. Right-click adds extra keys the same way, middle-click puts the defaults back. Esc stops, Delete keeps only the first keys.";
+
+const fn bind_row(i: usize) -> Widget {
+    let (x, y) = if i < 9 { (30, 96 + 36 * i as i32) } else { (786, 96 + 36 * (i as i32 - 9)) };
+    let help = if CONTROL_ROWS[i].bindings.len() == 4 { STICK_HELP } else { BIND_HELP };
+    Widget { what: What::Bind(i as u8), scope: Scope::Tab(Tab::Controls), kind: Kind::Bind, label: CONTROL_ROWS[i].action, help, at: [x, y, 336, 32] }
+}
+
+const WIDGETS: [Widget; 57] = [
     // --- Global top bar ---
-    Widget { what: What::TabHome, scope: Scope::Global, kind: Kind::Tab, label: "HOME", help: "Launcher home screen.", at: [331, 12, 96, 28] },
-    Widget { what: What::TabGraphics, scope: Scope::Global, kind: Kind::Tab, label: "GRAPHICS", help: "Upscaling, frame generation, frame cap, and display options.", at: [429, 12, 116, 28] },
-    Widget { what: What::TabPerformance, scope: Scope::Global, kind: Kind::Tab, label: "PERFORMANCE", help: "Renderer optimizations, presets, and launch overrides.", at: [547, 12, 136, 28] },
-    Widget { what: What::TabTools, scope: Scope::Global, kind: Kind::Tab, label: "GAME & TOOLS", help: "Game executable location, shader translation, and pipeline warming.", at: [685, 12, 136, 28] },
+    Widget { what: What::TabHome, scope: Scope::Global, kind: Kind::Tab, label: "HOME", help: "Launcher home screen.", at: [280, 12, 92, 28] },
+    Widget { what: What::TabGraphics, scope: Scope::Global, kind: Kind::Tab, label: "GRAPHICS", help: "Upscaling, frame generation, frame cap, and display options.", at: [374, 12, 112, 28] },
+    Widget { what: What::TabPerformance, scope: Scope::Global, kind: Kind::Tab, label: "PERFORMANCE", help: "Renderer optimizations, presets, and launch overrides.", at: [488, 12, 132, 28] },
+    Widget { what: What::TabControls, scope: Scope::Global, kind: Kind::Tab, label: "CONTROLS", help: "Keyboard and mouse: which keys press which button of the game's pad, mouse look and its speed.", at: [622, 12, 116, 28] },
+    Widget { what: What::TabTools, scope: Scope::Global, kind: Kind::Tab, label: "GAME & TOOLS", help: "Game executable location, shader translation, and pipeline warming.", at: [740, 12, 132, 28] },
     Widget { what: What::Minimize, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2014}", help: "Minimize launcher.", at: [1068, 12, 34, 28] },
     Widget { what: What::Close, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2715}", help: "Save settings and close launcher.", at: [1106, 12, 34, 28] },
     // --- Home tab ---
@@ -205,6 +299,7 @@ const WIDGETS: [Widget; 33] = [
     row(What::Console, Tab::Graphics, Kind::Step, "Console", 362, "The console the game believes it runs on: it picks its resolution and memory by it."),
     row(What::Borderless, Tab::Graphics, Kind::Switch, "Borderless full screen", 404, "The picture over the whole screen, without a window frame."),
     row(What::RayTracing, Tab::Graphics, Kind::Switch, "Ray-traced lighting", 446, "The game's own ray-traced indirect light: better lit interiors, about a third slower."),
+    row(What::Output, Tab::Graphics, Kind::Step, "FSR output", 488, "The size the FSR upscaler makes the picture at, and the swap chain's: 4K as the console, or 1440p for a 1440p screen (the game is given Series S's video settings for it, its menus at their size). Needs the FSR upscaler."),
     // --- Performance tab ---
     perf_row(What::Fast, Kind::Switch, "Fast renderer", 90, "The renderer settings measured to save time. Recommended."),
     perf_row(What::Stream, Kind::Switch, "Larger streaming limits", 128, "The game's streaming limits raised from the console's. Recommended."),
@@ -215,6 +310,29 @@ const WIDGETS: [Widget; 33] = [
     perf_row(What::Threads, Kind::Step, "Worker threads", 318, "Command-list translator (thin) and host-copy refresh (wide) threads. Auto scales to your CPU core count."),
     button(What::Safe, Scope::Tab(Tab::Performance), "SAFE SETTINGS", [42, 392, 312, 36], "Turns the newer, faster ways off: the first thing to try when something is wrong."),
     button(What::Defaults, Scope::Tab(Tab::Performance), "RESTORE DEFAULTS", [370, 392, 312, 36], "Everything as it is recommended. The game's place stays."),
+    // --- Controls tab ---
+    bind_row(0),
+    bind_row(1),
+    bind_row(2),
+    bind_row(3),
+    bind_row(4),
+    bind_row(5),
+    bind_row(6),
+    bind_row(7),
+    bind_row(8),
+    bind_row(9),
+    bind_row(10),
+    bind_row(11),
+    bind_row(12),
+    bind_row(13),
+    bind_row(14),
+    bind_row(15),
+    bind_row(16),
+    bind_row(17),
+    Widget { what: What::MouseSens, scope: Scope::Tab(Tab::Controls), kind: Kind::Step, label: "Mouse sensitivity", help: "How far a move of the mouse turns the camera. The game's own look sensitivity (its settings) applies on top.", at: [30, 472, 336, 36] },
+    Widget { what: What::InvertY, scope: Scope::Tab(Tab::Controls), kind: Kind::Switch, label: "Invert mouse Y", help: "Moving the mouse forward looks down.", at: [382, 472, 190, 36] },
+    Widget { what: What::MouseLook, scope: Scope::Tab(Tab::Controls), kind: Kind::Switch, label: "Mouse look", help: "A click in the game's window gives it the mouse to look around with (the cursor hides); Esc, F1 or leaving the window gives it back. Off: the mouse only presses its buttons.", at: [580, 472, 190, 36] },
+    button(What::ResetControls, Scope::Tab(Tab::Controls), "RESET CONTROLS", [786, 472, 336, 36], "Every key and mouse setting back to its default: the game's pad layout on foot, the PC way."),
     // --- Game & Tools tab ---
     button(What::Browse, Scope::Tab(Tab::Tools), "BROWSE", [572, 106, 110, 40], "Where the game is. Found by itself if this program is in the game's folder."),
     row(What::Prepare, Tab::Tools, Kind::Switch, "Translate and warm before playing", 198, "Does both before every start. Quick when there is nothing new."),
@@ -280,7 +398,29 @@ struct State {
     status: String,
     cache: CacheHealth,
     progress: Option<Progress>,
+    /// The Controls tab's keys and mouse settings, as in controls.txt.
+    controls: Controls,
+    /// A row of the Controls tab waiting for a key.
+    capture: Option<Capture>,
+    /// What the last change on the Controls tab did.
+    controls_note: String,
 }
+
+/// A row of the Controls tab waiting for a key or mouse button.
+#[derive(Clone, Copy)]
+struct Capture {
+    /// Of [`CONTROL_ROWS`].
+    row: usize,
+    /// Which of the row's bindings is next (a stick has four).
+    step: usize,
+    /// The key is added to the binding's keys, not made its first.
+    extra: bool,
+    since: Instant,
+}
+
+/// A key's up (and its characters) after a key a capture took: not for the
+/// window menu.
+static SWALLOW_KEY: AtomicBool = AtomicBool::new(false);
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static DPI: AtomicU32 = AtomicU32::new(96);
@@ -310,6 +450,7 @@ fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
         What::Fsr => fixed(&PROFILES.map(|(_, name)| name), c.fsr),
         What::FsrVersion => fixed(&["FSR 4", "FSR 3.1"], usize::from(!c.fsr4)),
         What::FramegenVersion => fixed(&["FSR 4", "FSR 3.1"], usize::from(c.framegen_3)),
+        What::Output => fixed(&OUTPUTS.map(|(_, name)| name), c.output.min(OUTPUTS.len() - 1)),
         What::Console => fixed(&["Xbox Series X", "Xbox Series S"], usize::from(c.series_s)),
         What::Inplace => fixed(&INPLACE_MODES, usize::from(c.inplace.min(2))),
         What::Threads => {
@@ -347,6 +488,7 @@ fn choose(what: What, at: usize, c: &mut Choices) {
         What::Fsr => c.fsr = at.min(PROFILES.len() - 1),
         What::FsrVersion => c.fsr4 = at == 0,
         What::FramegenVersion => c.framegen_3 = at == 1,
+        What::Output => c.output = at.min(OUTPUTS.len() - 1),
         What::Console => c.series_s = at == 1,
         What::Inplace => c.inplace = at.min(2) as u8,
         What::Threads => c.threads = at.min(THREAD_PROFILES.len() - 1),
@@ -380,7 +522,7 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
 fn usable(what: What, c: &Choices, has_progress: bool) -> bool {
     match what {
         What::Fsr => !c.series_s,
-        What::FsrVersion | What::Framegen => !c.series_s && c.fsr != 0,
+        What::FsrVersion | What::Framegen | What::Output => !c.series_s && c.fsr != 0,
         What::FramegenVersion => !c.series_s && c.fsr != 0 && c.framegen,
         What::Threads => c.fast,
         What::Play => !BUSY.load(Ordering::Acquire) || has_progress,
@@ -613,6 +755,41 @@ impl Canvas {
         }
     }
 
+    fn ring_argb(&self, cx: i32, cy: i32, r: i32, width: f32, argb: u32) {
+        let (cx, cy, r) = (px(cx) as f32, px(cy) as f32, px(r) as f32);
+        let mut pen = null_mut();
+        // SAFETY: a pen of ours on a live canvas.
+        unsafe {
+            GdipCreatePen1(argb, width * DPI.load(Ordering::Relaxed) as f32 / 96.0, UnitPixel, &mut pen);
+            GdipDrawEllipse(self.graphics, pen, cx - r, cy - r, r * 2.0, r * 2.0);
+            GdipDeletePen(pen);
+        }
+    }
+
+    /// A smooth closed shape through `pts` (logical), filled from `top` to
+    /// `bottom` and outlined with `stroke`.
+    fn curve_argb(&self, pts: &[(f32, f32)], top: u32, bottom: u32, stroke: u32) {
+        let scale = DPI.load(Ordering::Relaxed) as f32 / 96.0;
+        let poly: Vec<PointF> = pts.iter().map(|&(x, y)| PointF { X: x * scale, Y: y * scale }).collect();
+        let (y0, y1) = pts.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
+        let (from, to) = (PointF { X: 0.0, Y: y0 * scale - 0.5 }, PointF { X: 0.0, Y: y1 * scale + 0.5 });
+        let mut path = null_mut();
+        let mut brush = null_mut();
+        let mut pen = null_mut();
+        // SAFETY: a path, brush and pen of ours on a live canvas, released here.
+        unsafe {
+            GdipCreatePath(FillModeAlternate, &mut path);
+            GdipAddPathClosedCurve2(path, poly.as_ptr(), poly.len() as i32, 0.5);
+            GdipCreateLineBrush(&from, &to, top, bottom, WrapModeTileFlipXY, &mut brush);
+            GdipFillPath(self.graphics, brush.cast(), path);
+            GdipDeleteBrush(brush.cast());
+            GdipCreatePen1(stroke, 1.5 * scale, UnitPixel, &mut pen);
+            GdipDrawPath(self.graphics, pen, path);
+            GdipDeletePen(pen);
+            GdipDeletePath(path);
+        }
+    }
+
     fn triangle_argb(&self, pts: [(f32, f32); 3], argb: u32) {
         let scale = DPI.load(Ordering::Relaxed) as f32 / 96.0;
         let poly = pts.map(|(x, y)| PointF { X: x * scale, Y: y * scale });
@@ -675,6 +852,22 @@ impl Canvas {
             DeleteObject(font);
         }
     }
+
+    /// How wide [`Canvas::text`] draws `text` on one line (logical pixels).
+    fn text_width(&self, text: &str, size: i32, weight: i32) -> i32 {
+        let mut rect = RECT::default();
+        let mut line = wide(text);
+        line.pop();
+        // SAFETY: as in `text`; only measured.
+        unsafe {
+            let font = CreateFontW(-px(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            let old = SelectObject(self.dc, font);
+            DrawTextW(self.dc, line.as_mut_ptr(), line.len() as i32, &mut rect, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(self.dc, old);
+            DeleteObject(font);
+        }
+        (rect.right - rect.left) * 96 / DPI.load(Ordering::Relaxed) as i32
+    }
 }
 
 const LINE: DRAW_TEXT_FORMAT = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
@@ -684,6 +877,7 @@ fn tab_of(what: What) -> Option<Tab> {
         What::TabHome => Some(Tab::Home),
         What::TabGraphics => Some(Tab::Graphics),
         What::TabPerformance => Some(Tab::Performance),
+        What::TabControls => Some(Tab::Controls),
         What::TabTools => Some(Tab::Tools),
         _ => None,
     }
@@ -823,6 +1017,15 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
                 meta.push(("REQUIRES", "FSR + Frame generation".into(), SUBTEXT));
             }
         }
+        What::Output => {
+            if s.choices.series_s {
+                meta.push(("REQUIRES", "Xbox Series X mode".into(), AMBER));
+            } else if s.choices.fsr == 0 {
+                meta.push(("REQUIRES", "The FSR upscaler".into(), SUBTEXT));
+            } else {
+                meta.push(("SWAP CHAIN", OUTPUTS.get(s.choices.output).map_or(OUTPUTS[0].0, |(k, _)| *k).into(), TEAL));
+            }
+        }
         What::Fast | What::Stream | What::Soft | What::GpuOpt | What::Safe | What::Defaults => {
             let mode = if s.choices.safe() { ("SAFE MODE", AMBER) } else { ("FAST MODE", TEAL) };
             meta.push(("RENDERER MODE", mode.0.into(), mode.1));
@@ -901,7 +1104,7 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
         Tab::Graphics => "Click a row to toggle or step. Right-click a stepper to step back.",
         Tab::Performance => "Click a row to toggle or step. Right-click a stepper to step back.",
         Tab::Tools => "Enter launches the game  \u{00b7}  Esc returns Home.",
-        Tab::Home => "",
+        Tab::Home | Tab::Controls => "",
     };
     c.text(footer_hint, [x, BOTTOM_Y - 56, w, 34], 11, 400, FAINT, DT_WORDBREAK);
 }
@@ -934,7 +1137,7 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
             c.text(&summary, [306, 306, 376, 22], 12, 600, scol, LINE | DT_RIGHT);
             c.text("DIAGNOSTICS", [42, 408, 640, 22], 13, 700, INK, LINE);
         }
-        Tab::Home => return,
+        Tab::Home | Tab::Controls => return,
     }
 
     // Determine which widget is highlighted (hovered tab widget, else remembered selection).
@@ -1049,6 +1252,281 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
     draw_inspector(c, s, active_idx);
 }
 
+/// How a key is shown on a key cap.
+fn shown(vk: u8) -> String {
+    match vk {
+        0x01 => "LMB".into(),
+        0x02 => "RMB".into(),
+        0x04 => "MMB".into(),
+        0x05 => "MB4".into(),
+        0x06 => "MB5".into(),
+        0x25 => "\u{2190}".into(),
+        0x26 => "\u{2191}".into(),
+        0x27 => "\u{2192}".into(),
+        0x28 => "\u{2193}".into(),
+        _ => ctl::key_name(vk).unwrap_or("?").into(),
+    }
+}
+
+/// The key caps of a row: each key of a button, or each direction's first
+/// key of a stick ("-" for none) as keyboards have them: up, left, down,
+/// right (W A S D).
+fn row_keys(row: &ControlRow, c: &Controls) -> Vec<String> {
+    if row.bindings.len() == 4 {
+        [0, 2, 1, 3].iter().map(|&i| c.keys[row.bindings[i]].first().map_or_else(|| "-".into(), |&vk| shown(vk))).collect()
+    } else {
+        c.keys[row.bindings[0]].iter().map(|&vk| shown(vk)).collect()
+    }
+}
+
+/// Where a leader line leaves row `r`: its edge toward the pad, at its middle.
+fn row_edge(r: usize) -> (i32, i32) {
+    let [x, y, w, h] = bind_row(r).at;
+    (if r < 9 { x + w } else { x }, y + h / 2)
+}
+
+/// An original outline of a pad (no artwork of anyone's): body and grips,
+/// bumpers and triggers, sticks, D-pad, four face buttons, View and Menu;
+/// leader lines from the rows, the row in use (`lit`) in rose.
+fn draw_pad(c: &Canvas, lit: Option<usize>) {
+    let (cx, cy) = PAD_CENTER;
+    let at = |(dx, dy): (i32, i32)| (cx + dx, cy + dy);
+    let part = lit.and_then(|r| CONTROL_ROWS.get(r)).map(|row| row.part);
+    let glow = |p: Part| part == Some(p);
+    const LIT: u32 = 0xff00_0000 | ROSE_BRIGHT;
+    // Triggers, then bumpers, behind the body.
+    for (side, trigger_part, bumper_part) in [(-1, Part::LeftTrigger, Part::LeftBumper), (1, Part::RightTrigger, Part::RightBumper)] {
+        let trigger = [cx + side * 136 - 32, cy - 150, 64, 34];
+        c.round_argb(trigger, 12, if glow(trigger_part) { 0xff4a2448 } else { 0xff2a1c3c });
+        let (width, edge) = if glow(trigger_part) { (2.0, LIT) } else { (1.0, 0x66ffffff) };
+        c.stroke_round_argb(trigger, 12, width, edge);
+        let bumper = [cx + side * 132 - 46, cy - 120, 92, 24];
+        c.round_argb(bumper, 10, if glow(bumper_part) { 0xff55294f } else { 0xff352548 });
+        let (width, edge) = if glow(bumper_part) { (2.0, LIT) } else { (1.0, 0x80ffffff) };
+        c.stroke_round_argb(bumper, 10, width, edge);
+    }
+    const BODY: [(i32, i32); 26] = [
+        (0, -90), (70, -94), (118, -100), (152, -88), (172, -60), (184, -16), (192, 40), (196, 92), (184, 124),
+        (156, 130), (132, 108), (108, 74), (76, 58), (0, 58), (-76, 58), (-108, 74), (-132, 108), (-156, 130),
+        (-184, 124), (-196, 92), (-192, 40), (-184, -16), (-172, -60), (-152, -88), (-118, -100), (-70, -94),
+    ];
+    let body = BODY.map(|(dx, dy)| ((cx + dx) as f32, (cy + dy) as f32));
+    c.curve_argb(&body, 0xf6402a5a, 0xf6221530, 0xa0ffffff);
+    // A faint inner rim.
+    let inner = BODY.map(|(dx, dy)| ((cx as f32) + dx as f32 * 0.93, (cy as f32) + dy as f32 * 0.9 - 2.0));
+    c.curve_argb(&inner, 0x14ffffff, 0x00ffffff, 0x18ffffff);
+
+    // Leader lines, under the parts they end at; the lit one last, on top,
+    // with a dot where it ends.
+    let mut order: Vec<usize> = (0..CONTROL_ROWS.len()).filter(|&r| Some(r) != lit).collect();
+    order.extend(lit.filter(|&r| r < CONTROL_ROWS.len()));
+    for r in order {
+        let mut from = row_edge(r);
+        let (width, argb) = if lit == Some(r) { (1.6, LIT) } else { (1.0, 0x48ffffff) };
+        for (i, &point) in CONTROL_ROWS[r].route.iter().enumerate() {
+            // The first point is level with the row.
+            let to = if i == 0 { (cx + point.0, from.1) } else { at(point) };
+            c.line_argb(from.0, from.1, to.0, to.1, width, argb);
+            from = to;
+        }
+        let dot = if lit == Some(r) { 0xff00_0000 | ROSE_BRIGHT } else { 0x90ffffff };
+        c.circle_argb(from.0, from.1, 2, dot);
+    }
+
+    // Sticks.
+    for ((dx, dy), p) in [((-108, -38), Part::LeftStick), ((58, 18), Part::RightStick)] {
+        let (x, y) = at((dx, dy));
+        c.circle_argb(x, y, 25, 0xff160e22);
+        let (width, edge) = if glow(p) { (2.0, LIT) } else { (1.0, 0x70ffffff) };
+        c.ring_argb(x, y, 25, width, edge);
+        c.circle_argb(x, y, 16, if glow(p) { 0xff57304f } else { 0xff3d2b55 });
+        c.ring_argb(x, y, 16, 1.0, 0x50ffffff);
+        c.ring_argb(x, y, 10, 1.0, 0x24ffffff);
+    }
+    // D-pad: the arm in use lit.
+    let (x, y) = at((-58, 18));
+    c.circle_argb(x, y, 27, 0x50000000);
+    c.round_argb([x - 24, y - 8, 48, 16], 3, 0xff4a3862);
+    c.round_argb([x - 8, y - 24, 16, 48], 3, 0xff4a3862);
+    let (xf, yf) = (x as f32, y as f32);
+    for ((dx, dy), p) in [((0, -1), Part::PadUp), ((0, 1), Part::PadDown), ((-1, 0), Part::PadLeft), ((1, 0), Part::PadRight)] {
+        if glow(p) {
+            c.round_argb([x + dx * 16 - 8, y + dy * 16 - 8, 16, 16], 3, 0xff00_0000 | ROSE_BRIGHT);
+        }
+        let (dx, dy) = (dx as f32, dy as f32);
+        let (tx, ty) = (xf + dx * 17.0, yf + dy * 17.0);
+        let (px_, py_) = (dy, -dx);
+        let tip = (tx + dx * 4.0, ty + dy * 4.0);
+        let arrow = if glow(p) { 0xffffffff } else { 0xa0ffffff };
+        c.triangle_argb([tip, (tx + px_ * 4.0, ty + py_ * 4.0), (tx - px_ * 4.0, ty - py_ * 4.0)], arrow);
+    }
+    // Face buttons, each in a colour of ours.
+    for (label, (dx, dy), rgb, p) in [
+        ("Y", (108, -54), AMBER, Part::FaceY),
+        ("X", (84, -30), ORANGE, Part::FaceX),
+        ("B", (132, -30), ROSE_BRIGHT, Part::FaceB),
+        ("A", (108, -6), TEAL, Part::FaceA),
+    ] {
+        let (x, y) = at((dx, dy));
+        c.circle_argb(x, y, 11, 0xff1c1228);
+        c.circle_argb(x, y, 11, if glow(p) { 0x7000_0000 | rgb } else { 0x3000_0000 | rgb });
+        c.ring_argb(x, y, 11, 1.4, 0xd000_0000 | rgb);
+        if glow(p) {
+            c.ring_argb(x, y, 15, 2.0, LIT);
+        }
+        c.text(label, [x - 11, y - 11, 22, 22], 11, 700, if glow(p) { INK } else { rgb }, LINE | DT_CENTER);
+    }
+    // View and Menu, and the middle button with our monogram.
+    for (dx, p) in [(-28, Part::View), (28, Part::Menu)] {
+        let (x, y) = at((dx, -56));
+        let key = [x - 9, y - 6, 18, 12];
+        c.round_argb(key, 5, if glow(p) { 0xff00_0000 | ROSE_BRIGHT } else { 0xff2a1c3c });
+        c.stroke_round_argb(key, 5, 1.0, if glow(p) { LIT } else { 0x80ffffff });
+    }
+    let (x, y) = at((0, -78));
+    c.circle_argb(x, y, 13, 0xff1c1228);
+    c.ring_argb(x, y, 13, 1.4, 0xc000_0000 | ROSE);
+    c.draw_vi_monogram(x as f32 - 6.5, y as f32 - 5.0, 10.0, 0xee00_0000 | ROSE);
+}
+
+fn capture_prompt(k: &Capture) -> String {
+    let row = &CONTROL_ROWS[k.row];
+    let what = if row.bindings.len() == 4 {
+        format!("{} {} ({}/4)", row.action.to_ascii_uppercase(), DIRECTIONS[k.step.min(3)], k.step + 1)
+    } else {
+        format!("{} ({})", row.action.to_ascii_uppercase(), row.tag)
+    };
+    let how = if k.extra { "press a key or mouse button to add" } else { "press a key or mouse button" };
+    format!("{what}: {how}  \u{00b7}  Esc cancels  \u{00b7}  Delete keeps only the first key")
+}
+
+fn draw_controls_stage(c: &Canvas, s: &State) {
+    c.gradient_diag_argb([0, TOP_H, WIDTH, BOTTOM_Y - TOP_H], SHELL_TOP_ARGB, SHELL_BOT_ARGB);
+    c.text("KEYBOARD & MOUSE", [30, 64, 400, 22], 13, 700, INK, LINE);
+    c.text("The game's pad on the keyboard and mouse, beside any controller.", [430, 64, 692, 22], 11, 400, DIM, LINE | DT_RIGHT);
+
+    let capture_row = s.capture.map(|k| k.row);
+    let hot_row = s.hot.and_then(|n| match WIDGETS[n].what {
+        What::Bind(r) => Some(usize::from(r)),
+        _ => None,
+    });
+    draw_pad(c, capture_row.or(hot_row));
+
+    for (n, w) in WIDGETS.iter().enumerate() {
+        if w.scope != Scope::Tab(Tab::Controls) {
+            continue;
+        }
+        let hot = s.hot == Some(n);
+        let [x, y, wide, h] = w.at;
+        match w.what {
+            What::Bind(r) => {
+                let r = usize::from(r);
+                let row = &CONTROL_ROWS[r];
+                let capturing = capture_row == Some(r);
+                let fill = if capturing { 0x3800_0000 | ROSE } else if hot { 0x2affffff } else { 0x14ffffff };
+                let border = if capturing { 0xd000_0000 | ROSE_BRIGHT } else if hot { 0x66ffffff } else { HAIRLINE_SOFT_ARGB };
+                c.round_argb(w.at, 3, fill);
+                c.stroke_round_argb(w.at, 3, 1.0, border);
+                let chip = [x + 6, y + 6, 58, h - 12];
+                c.round_argb(chip, 3, 0x2800_0000 | ROSE);
+                c.text(row.tag, chip, 10, 700, ROSE_TOGGLE, LINE | DT_CENTER);
+                c.text(row.action, [x + 72, y, 130, h], 13, 600, INK, LINE);
+                let label_end = x + 72 + c.text_width(row.action, 13, 600) + 10;
+                let right = x + wide - 6;
+                if capturing {
+                    let k = s.capture.as_ref().map_or(0, |k| k.step);
+                    let prompt = if row.bindings.len() == 4 {
+                        format!("{}  ({}/4)", DIRECTIONS[k.min(3)], k + 1)
+                    } else {
+                        "PRESS A KEY".into()
+                    };
+                    c.text(&prompt, [label_end, y, right - label_end, h], 11, 700, ROSE_BRIGHT, LINE | DT_RIGHT);
+                    continue;
+                }
+                let names = row_keys(row, &s.controls);
+                if names.is_empty() {
+                    c.text("UNBOUND", [label_end, y, right - label_end, h], 11, 700, AMBER, LINE | DT_RIGHT);
+                    continue;
+                }
+                // Key caps from the right, as many as fit.
+                let mut cx = right;
+                let widths: Vec<i32> = names.iter().map(|n| (c.text_width(n, 11, 700) + 14).max(24)).collect();
+                for (name, cw) in names.iter().zip(&widths).rev() {
+                    if cx - cw < label_end {
+                        break;
+                    }
+                    cx -= cw;
+                    let cap = [cx, y + 5, *cw, h - 10];
+                    let mouse = name.ends_with("MB") || name.starts_with("MB");
+                    c.round_argb(cap, 4, if mouse { 0x2a00_0000 | ROSE } else { 0x2cffffff });
+                    c.stroke_round_argb(cap, 4, 1.0, if mouse { 0x9000_0000 | ROSE } else { 0x70ffffff });
+                    c.line_argb(cap[0] + 3, cap[1] + cap[3] - 1, cap[0] + cap[2] - 3, cap[1] + cap[3] - 1, 1.0, 0x30ffffff);
+                    c.text(name, cap, 11, 700, INK, LINE | DT_CENTER);
+                    cx -= 5;
+                }
+            }
+            What::MouseSens => {
+                c.round_argb(w.at, 3, if hot { 0x2affffff } else { 0x14ffffff });
+                c.stroke_round_argb(w.at, 3, 1.0, if hot { 0x66ffffff } else { HAIRLINE_SOFT_ARGB });
+                c.text(w.label, [x + 12, y, 180, h], 13, 600, INK, LINE);
+                let value = format!("{:.2}", s.controls.mouse_sens);
+                c.text(&value, [x + wide - 120, y, 66, h], 13, 700, INK, LINE | DT_RIGHT);
+                c.text("\u{2039}", [x + wide - 48, y - 2, 20, h], 19, 600, INK, LINE | DT_CENTER);
+                c.text("\u{203a}", [x + wide - 26, y - 2, 20, h], 19, 600, INK, LINE | DT_CENTER);
+            }
+            What::InvertY | What::MouseLook => {
+                let set = if w.what == What::InvertY { s.controls.invert_y } else { s.controls.mouse_look };
+                c.round_argb(w.at, 3, if hot { 0x2affffff } else { 0x14ffffff });
+                c.stroke_round_argb(w.at, 3, 1.0, if hot { 0x66ffffff } else { HAIRLINE_SOFT_ARGB });
+                c.text(w.label, [x + 12, y, wide - 70, h], 13, 600, INK, LINE);
+                let track = [x + wide - 48, y + (h - 18) / 2, 36, 18];
+                c.round_argb(track, 9, if set { 0xff00_0000 | ROSE_TOGGLE } else { 0x2effffff });
+                c.stroke_round_argb(track, 9, 1.0, if set { 0x902e1426 } else { 0x70ffffff });
+                let knob_cx = if set { track[0] + track[2] - 9 } else { track[0] + 9 };
+                c.circle_argb(knob_cx, track[1] + 9, 6, 0xffffffff);
+            }
+            What::ResetControls => {
+                let (fill, border, fg) = if hot { (0xffffffff, 0xffffffff, INK_DARK) } else { (0x1effffff, BORDER_CRISP_ARGB, INK) };
+                c.round_argb(w.at, 3, fill);
+                c.stroke_round_argb(w.at, 3, 1.0, border);
+                c.text(w.label, w.at, 12, 700, fg, LINE | DT_CENTER);
+            }
+            _ => {}
+        }
+    }
+
+    // What to do now, or what the last change did.
+    let band = [30, 428, 1092, 32];
+    if let Some(k) = &s.capture {
+        c.round_argb(band, 3, 0x3000_0000 | ROSE);
+        c.stroke_round_argb(band, 3, 1.0, 0x9000_0000 | ROSE_BRIGHT);
+        let mut text = capture_prompt(k);
+        if !s.controls_note.is_empty() {
+            text = format!("{text}  \u{00b7}  {}", s.controls_note);
+        }
+        c.text(&text, [band[0] + 14, band[1], band[2] - 28, band[3]], 12, 700, INK, LINE);
+    } else if s.controls_note.is_empty() {
+        c.text(
+            "Click a row and press a key or mouse button  \u{00b7}  Right-click adds an extra key  \u{00b7}  Middle-click puts the default back  \u{00b7}  Saved at once",
+            [44, 428, 1064, 32],
+            12,
+            400,
+            DIM,
+            LINE,
+        );
+    } else {
+        c.text(&s.controls_note, [44, 428, 1064, 32], 12, 600, TEAL, LINE);
+    }
+    c.text(
+        "Kept in %LOCALAPPDATA%\\revictory\\controls.txt (lines of your own stay)  \u{00b7}  The game reads it when it starts",
+        [30, 516, 1092, 24],
+        11,
+        400,
+        FAINT,
+        LINE,
+    );
+}
+
 fn draw_bottom_bar(c: &Canvas, s: &State) {
     c.fill_rect_argb([0, BOTTOM_Y, WIDTH, BOTTOM_H], BOTTOM_BAR_ARGB);
     c.line_argb(0, BOTTOM_Y, WIDTH, BOTTOM_Y, 1.0, HAIRLINE_ARGB);
@@ -1151,7 +1629,7 @@ fn draw_bottom_bar(c: &Canvas, s: &State) {
             let hovered_help = s
                 .hot
                 .map(|idx| &WIDGETS[idx])
-                .filter(|w| w.what != What::StatusArea && (w.scope == Scope::Global || s.tab == Tab::Home))
+                .filter(|w| w.what != What::StatusArea && (w.scope == Scope::Global || matches!(s.tab, Tab::Home | Tab::Controls)))
                 .map(|w| w.help);
 
             let (detail, detail_col): (String, u32) = if let Some(help) = hovered_help {
@@ -1224,6 +1702,7 @@ fn draw(c: &Canvas, s: &State) {
     match s.tab {
         Tab::Home => draw_home(c, s, a),
         Tab::Graphics | Tab::Performance | Tab::Tools => draw_settings_stage(c, s),
+        Tab::Controls => draw_controls_stage(c, s),
     }
 
     draw_top_bar(c, s);
@@ -1423,6 +1902,9 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
     if !with(|s| usable(w.what, &s.choices, s.progress.is_some())).unwrap_or(false) {
         return;
     }
+    if w.scope == Scope::Tab(Tab::Controls) {
+        return controls_pressed(window, n, x, back);
+    }
     match w.kind {
         Kind::Tab => {
             if let Some(tab) = tab_of(w.what) {
@@ -1489,8 +1971,163 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
             }
         }
         Kind::Button => act(window, w.what),
+        // (The Controls tab's, handled above.)
+        Kind::Bind => {}
     }
     again(window);
+}
+
+/// The next mouse look speed of [`SENS_STEPS`] up (or `back` down), round
+/// the ends; from one in between, the nearest that way.
+fn sens_step(now: f32, back: bool) -> f32 {
+    if back {
+        SENS_STEPS.iter().rev().find(|&&v| v < now - 0.001).copied().unwrap_or(SENS_STEPS[SENS_STEPS.len() - 1])
+    } else {
+        SENS_STEPS.iter().find(|&&v| v > now + 0.001).copied().unwrap_or(SENS_STEPS[0])
+    }
+}
+
+/// A click on the Controls tab: a row waits for a key, the mouse settings
+/// change and are saved.
+fn controls_pressed(window: HWND, n: usize, x: i32, back: bool) {
+    let w = &WIDGETS[n];
+    let save = with(|s| {
+        s.selected = Some(n);
+        let c = &mut s.controls;
+        let note = match w.what {
+            What::Bind(r) => {
+                s.capture = Some(Capture { row: usize::from(r), step: 0, extra: back, since: Instant::now() });
+                s.controls_note.clear();
+                return false;
+            }
+            What::MouseSens => {
+                let left_arrow = x >= w.at[0] + w.at[2] - 50 && x < w.at[0] + w.at[2] - 26;
+                c.mouse_sens = sens_step(c.mouse_sens, back || left_arrow);
+                format!("Mouse sensitivity {:.2}.", c.mouse_sens)
+            }
+            What::InvertY => {
+                c.invert_y = !c.invert_y;
+                if c.invert_y { "Mouse Y inverted.".into() } else { "Mouse Y not inverted.".into() }
+            }
+            What::MouseLook => {
+                c.mouse_look = !c.mouse_look;
+                if c.mouse_look {
+                    "Mouse look on: a click in the game's window takes the mouse.".into()
+                } else {
+                    "Mouse look off: the mouse only presses its buttons.".into()
+                }
+            }
+            What::ResetControls => {
+                *c = Controls::default();
+                s.capture = None;
+                "Every control is back to its default.".into()
+            }
+            _ => return false,
+        };
+        s.controls_note = note;
+        true
+    })
+    .unwrap_or(false);
+    if save {
+        save_controls(window);
+    }
+    again(window);
+}
+
+/// Saves the Controls tab's settings at once (the game reads them when it
+/// starts).
+fn save_controls(window: HWND) {
+    let Some(c) = with(|s| s.controls.clone()) else { return };
+    if let Err(e) = keep_controls(&c) {
+        with(|s| s.controls_note = format!("The controls could not be saved: {e:#}"));
+    }
+    again(window);
+}
+
+/// Whether a row of the Controls tab waits for a key.
+fn capturing() -> bool {
+    with(|s| s.capture.is_some()).unwrap_or(false)
+}
+
+/// A key or mouse button pressed while a row waits for one.
+fn capture_key(window: HWND, vk: u8) {
+    if with(|s| take_key(s, vk)).unwrap_or(false) {
+        save_controls(window);
+    }
+    again(window);
+}
+
+/// `vk` for the row that waits for a key: bound (taken from another
+/// binding that had it; a stick's row then waits for its next direction),
+/// or Esc cancels and Delete keeps only the first key. Whether the
+/// controls changed.
+fn take_key(s: &mut State, vk: u8) -> bool {
+    let Some(mut k) = s.capture else { return false };
+    let row = &CONTROL_ROWS[k.row];
+    match vk {
+        0x1B => {
+            s.capture = None;
+            s.controls_note = "Cancelled.".into();
+            false
+        }
+        0x2E => {
+            for &b in row.bindings {
+                s.controls.clear_extra(b);
+            }
+            s.capture = None;
+            s.controls_note = format!("{}: only the first key is kept.", row.action);
+            true
+        }
+        0x70 => {
+            s.controls_note = "F1 opens the menu in the game: it cannot be bound.".into();
+            false
+        }
+        _ if !ctl::bindable(vk) => {
+            s.controls_note = "That key cannot be bound; press another.".into();
+            false
+        }
+        _ => {
+            let b = row.bindings[k.step];
+            let from = if k.extra { s.controls.add_extra(b, vk) } else { s.controls.set_first(b, vk) };
+            let mut note = format!("{}: {}", BINDINGS[b].action, shown(vk));
+            if let Some(from) = from {
+                let left = if s.controls.keys[from].is_empty() { ", which has no key now" } else { "" };
+                note = format!("{note} (taken from {}{left})", BINDINGS[from].action);
+            }
+            s.controls_note = note;
+            k.step += 1;
+            s.capture = (k.step < row.bindings.len()).then_some(k);
+            true
+        }
+    }
+}
+
+/// Puts row `r`'s defaults back (a binding that had one of those keys
+/// loses it).
+fn reset_row(s: &mut State, r: usize) {
+    for &b in CONTROL_ROWS[r].bindings {
+        s.controls.reset(b);
+    }
+    s.capture = None;
+    s.controls_note = format!("{}: back to its default.", CONTROL_ROWS[r].action);
+}
+
+/// The key of a `WM_KEYDOWN`, with left and right Shift, Ctrl and Alt told
+/// apart (scan code and extended-key flag).
+fn typed_key(w: WPARAM, l: LPARAM) -> u8 {
+    let extended = (l >> 24) & 1 == 1;
+    match w as u8 {
+        0x10 => {
+            if (l >> 16) & 0xff == 0x36 { 0xA1 } else { 0xA0 }
+        }
+        0x11 => {
+            if extended { 0xA3 } else { 0xA2 }
+        }
+        0x12 => {
+            if extended { 0xA5 } else { 0xA4 }
+        }
+        vk => vk,
+    }
 }
 
 fn act(window: HWND, what: What) {
@@ -1551,6 +2188,57 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             0
         }
         WM_ERASEBKGND => 1,
+        // A row of the Controls tab waits for a key or mouse button: it
+        // gets every one, nothing else does.
+        WM_KEYDOWN | WM_SYSKEYDOWN if capturing() => {
+            SWALLOW_KEY.store(true, Ordering::Relaxed);
+            capture_key(window, typed_key(w, l));
+            0
+        }
+        WM_CHAR | WM_SYSCHAR if SWALLOW_KEY.load(Ordering::Relaxed) => 0,
+        WM_KEYUP | WM_SYSKEYUP if SWALLOW_KEY.swap(false, Ordering::Relaxed) => 0,
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK
+        | WM_XBUTTONDOWN | WM_XBUTTONDBLCLK
+            if capturing() =>
+        {
+            // A click on the top or bottom bar (another tab, Play, close)
+            // is no binding: it cancels, and does what it does.
+            let (_, y) = place();
+            if !(TOP_H..BOTTOM_Y).contains(&y) {
+                with(|s| {
+                    s.capture = None;
+                    s.controls_note = "Cancelled.".into();
+                });
+                again(window);
+                // SAFETY: as the system called us; no row waits for a key now.
+                return unsafe { procedure(window, message, w, l) };
+            }
+            let vk = match message {
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => 0x01,
+                WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => 0x02,
+                WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => 0x04,
+                _ if (w >> 16) & 0xffff == 2 => 0x06,
+                _ => 0x05,
+            };
+            // The second click of a double click on the row is no binding.
+            let echo = matches!(message, WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK)
+                && with(|s| s.capture.is_some_and(|k| k.step == 0 && k.since.elapsed() < Duration::from_millis(500)))
+                    .unwrap_or(false);
+            if !echo {
+                capture_key(window, vk);
+            }
+            if matches!(message, WM_XBUTTONDOWN | WM_XBUTTONDBLCLK) { 1 } else { 0 }
+        }
+        WM_ACTIVATEAPP if w == 0 => {
+            with(|s| {
+                if s.capture.take().is_some() {
+                    s.controls_note = "Cancelled.".into();
+                }
+            });
+            again(window);
+            // SAFETY: as the system called us.
+            unsafe { DefWindowProcW(window, message, w, l) }
+        }
         WM_MOUSEMOVE => {
             let (x, y) = place();
             let now = with(|s| under(s.tab, x, y)).flatten();
@@ -1590,7 +2278,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             let hit = with(|s| under(s.tab, x, y)).flatten();
             if let Some(n) = hit {
                 let back = message == WM_RBUTTONDOWN;
-                if !back || WIDGETS[n].kind == Kind::Step {
+                if !back || matches!(WIDGETS[n].kind, Kind::Step | Kind::Bind) {
                     pressed(window, n, x, back);
                 }
             } else if message == WM_LBUTTONDOWN && y < TOP_H {
@@ -1600,6 +2288,19 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     ReleaseCapture();
                     SendMessageW(window, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
                 }
+            }
+            0
+        }
+        // A middle click on a row of the Controls tab puts its defaults back.
+        WM_MBUTTONDOWN => {
+            let (x, y) = place();
+            let row = with(|s| under(s.tab, x, y)).flatten().and_then(|n| match WIDGETS[n].what {
+                What::Bind(r) => Some(usize::from(r)),
+                _ => None,
+            });
+            if let Some(r) = row {
+                with(|s| reset_row(s, r));
+                save_controls(window);
             }
             0
         }
@@ -1768,6 +2469,9 @@ pub(super) fn run() -> Result<()> {
         status: ready.to_owned(),
         cache: CacheHealth::Checking,
         progress: None,
+        controls: kept_controls(),
+        capture: None,
+        controls_note: String::new(),
     });
     let class = wide("ReVIctoryLauncher");
     // SAFETY: a window class and frameless launcher window; messages are handled on this thread.
@@ -1844,6 +2548,115 @@ mod tests {
     }
 
     #[test]
+    fn every_binding_has_one_row_of_the_controls_tab() {
+        let mut seen = vec![0; BINDINGS.len()];
+        for row in &CONTROL_ROWS {
+            assert!(row.bindings.len() == 1 || row.bindings.len() == 4, "{}", row.action);
+            for &b in row.bindings {
+                seen[b] += 1;
+            }
+        }
+        assert!(seen.iter().all(|&n| n == 1), "{seen:?}");
+        // A stick row's bindings are its up, down, left and right.
+        for row in CONTROL_ROWS.iter().filter(|r| r.bindings.len() == 4) {
+            let names: Vec<&str> = row.bindings.iter().map(|&b| BINDINGS[b].name).collect();
+            for (name, dir) in names.iter().zip(DIRECTIONS) {
+                assert!(name.ends_with(&dir.to_ascii_lowercase()), "{name} {dir}");
+            }
+        }
+        // Each row's pad tag is its binding's pad input.
+        for row in CONTROL_ROWS.iter().filter(|r| r.bindings.len() == 1) {
+            let pad = BINDINGS[row.bindings[0]].pad.to_ascii_uppercase();
+            let tag = row.tag.replace("D-PAD \u{2191}", "D-PAD UP").replace("D-PAD \u{2193}", "D-PAD DOWN");
+            let tag = tag.replace("D-PAD \u{2190}", "D-PAD LEFT").replace("D-PAD \u{2192}", "D-PAD RIGHT");
+            assert_eq!(pad, tag, "{}", row.action);
+        }
+        // The mouse look speeds: up and down through the steps, round the ends.
+        assert_eq!(sens_step(1.0, false), 1.25);
+        assert_eq!(sens_step(1.0, true), 0.75);
+        assert_eq!(sens_step(3.0, false), 0.25);
+        assert_eq!(sens_step(0.25, true), 3.0);
+        assert_eq!(sens_step(1.1, false), 1.25);
+        assert_eq!(sens_step(1.1, true), 1.0);
+        // Left and right modifiers are told apart.
+        assert_eq!(typed_key(0x10, 0x36 << 16), 0xA1);
+        assert_eq!(typed_key(0x10, 0x2A << 16), 0xA0);
+        assert_eq!(typed_key(0x11, 1 << 24), 0xA3);
+        assert_eq!(typed_key(0x12, 0), 0xA4);
+        assert_eq!(typed_key(usize::from(b'W'), 0), b'W');
+    }
+
+    #[test]
+    fn a_row_takes_the_keys_pressed_for_it() {
+        let mut s = State {
+            choices: Choices::default(),
+            tab: Tab::Controls,
+            hot: None,
+            selected: None,
+            status: String::new(),
+            cache: CacheHealth::Checking,
+            progress: None,
+            controls: Controls::default(),
+            capture: None,
+            controls_note: String::new(),
+        };
+        let row = |action: &str| CONTROL_ROWS.iter().position(|r| r.action == action).unwrap();
+        let wait = |s: &mut State, r: usize, extra: bool| s.capture = Some(Capture { row: r, step: 0, extra, since: Instant::now() });
+        let keys = |s: &State, name: &str| s.controls.keys[Controls::index(name).unwrap()].clone();
+
+        // A stick's row takes up, down, left and right in turn.
+        wait(&mut s, row("Move"), false);
+        for vk in [0x26, 0x28, 0x25] {
+            assert!(take_key(&mut s, vk));
+            assert!(s.capture.is_some());
+        }
+        assert!(take_key(&mut s, 0x27));
+        assert!(s.capture.is_none());
+        assert_eq!([keys(&s, "move_up"), keys(&s, "move_down"), keys(&s, "move_left"), keys(&s, "move_right")], [[0x26], [0x28], [0x25], [0x27]]);
+        // The arrows were the D-pad's: it has none now, and says so.
+        assert!(keys(&s, "up").is_empty());
+        assert!(s.controls_note.contains("taken from D-pad Right"), "{}", s.controls_note);
+
+        // Esc cancels, F1 and keys we do not name are refused (it waits on).
+        wait(&mut s, row("Aim"), false);
+        assert!(!take_key(&mut s, 0x70));
+        assert!(!take_key(&mut s, 0x07));
+        assert!(s.capture.is_some());
+        assert!(!take_key(&mut s, 0x1B));
+        assert!(s.capture.is_none());
+        assert_eq!(keys(&s, "lt"), [0x02]);
+
+        // A mouse button is a key like any: a click makes it the first key
+        // (in place of the first), right-click adds one after the first,
+        // Delete keeps the first only, Backspace is bound as itself.
+        wait(&mut s, row("Aim"), false);
+        assert!(take_key(&mut s, 0x05));
+        assert_eq!(keys(&s, "lt"), [0x05]);
+        wait(&mut s, row("Aim"), true);
+        assert!(take_key(&mut s, b'Z'));
+        wait(&mut s, row("Aim"), true);
+        assert!(take_key(&mut s, 0x02));
+        assert_eq!(keys(&s, "lt"), [0x05, 0x02, b'Z']);
+        wait(&mut s, row("Aim"), false);
+        assert!(take_key(&mut s, 0x2E));
+        assert_eq!(keys(&s, "lt"), [0x05]);
+        wait(&mut s, row("Jump / Climb"), false);
+        assert!(take_key(&mut s, 0x08));
+        assert_eq!(keys(&s, "a"), [0x08, 0x0D]);
+        assert!(keys(&s, "b").iter().all(|&vk| vk != 0x08));
+
+        // A middle click puts a row's defaults back (and takes them back).
+        reset_row(&mut s, row("Move"));
+        assert_eq!(keys(&s, "move_left"), [b'A']);
+        reset_row(&mut s, row("D-pad Up"));
+        assert_eq!(keys(&s, "up"), [0x26]);
+        assert_eq!(keys(&s, "move_up"), b"W");
+        reset_row(&mut s, row("Crouch"));
+        assert_eq!(keys(&s, "b"), [b'C', 0xA2, 0x08]);
+        assert_eq!(keys(&s, "a"), [0x0D]);
+    }
+
+    #[test]
     fn values_are_gone_through() {
         let mut c = Choices::default();
         for what in [
@@ -1866,6 +2679,75 @@ mod tests {
         assert_eq!(values(What::Cap, &c).0.last().unwrap(), "50 fps");
     }
 
+    /// Draws `state` the way the window does, into a 32-bit DIB; with a
+    /// `png` path, saves it there.
+    fn render(state: &State, png: Option<&Path>) {
+        // SAFETY: headless 32-bit DIB render via our exact `draw()` path; GDI+
+        // is started by the caller.
+        unsafe {
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: WIDTH,
+                    biHeight: -HEIGHT,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = null_mut();
+            let dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!dib.is_null() && !bits.is_null());
+            let old = SelectObject(dc, dib);
+            SetBkMode(dc, TRANSPARENT as i32);
+            let mut graphics = null_mut();
+            assert_eq!(GdipCreateFromHDC(dc, &mut graphics), Ok);
+            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+            GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
+            let canvas = Canvas { graphics, dc };
+            draw(&canvas, state);
+            GdipDeleteGraphics(graphics);
+            GdiFlush();
+
+            if let Some(path) = png {
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                // GDI+'s PNG encoder; 32 bits a pixel, the unused byte ignored.
+                let (mut count, mut size) = (0, 0);
+                assert_eq!(GdipGetImageEncodersSize(&mut count, &mut size), Ok);
+                let mut room = vec![0u64; (size as usize).div_ceil(8)];
+                let codecs = room.as_mut_ptr().cast::<ImageCodecInfo>();
+                assert_eq!(GdipGetImageEncoders(count, size, codecs), Ok);
+                let png = (0..count as usize)
+                    .map(|i| &*codecs.add(i))
+                    .find(|c| {
+                        let mime = std::slice::from_raw_parts(c.MimeType, (0..).take_while(|&n| *c.MimeType.add(n) != 0).count());
+                        String::from_utf16_lossy(mime) == "image/png"
+                    })
+                    .expect("GDI+ has a PNG encoder")
+                    .Clsid;
+                const RGB32: i32 = 0x0002_2009;
+                let mut bitmap = null_mut();
+                assert_eq!(GdipCreateBitmapFromScan0(WIDTH, HEIGHT, WIDTH * 4, RGB32, bits as *const u8, &mut bitmap), Ok);
+                let name = wide(&path.to_string_lossy());
+                let saved = GdipSaveImageToFile(bitmap.cast(), name.as_ptr(), &png, null());
+                assert_eq!(saved, Ok, "{}", path.display());
+                GdipDisposeImage(bitmap.cast());
+            }
+
+            SelectObject(dc, old);
+            DeleteObject(dib);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), screen);
+        }
+    }
+
+    /// `VICTORY_LAUNCHER_SHOTS=<dir>` saves each state drawn as a PNG there.
     #[test]
     fn embedded_assets_decode_and_tabs_render() {
         let mut token = 0;
@@ -1880,6 +2762,7 @@ mod tests {
         assert!(a.logo_w > 200 && a.logo_h > 100);
 
         let dump_dir = std::env::var_os("VICTORY_LAUNCHER_SHOTS").map(std::path::PathBuf::from);
+        let shot = |name: &str| dump_dir.as_ref().map(|d| d.join(format!("{name}.png")));
         let sample = Choices {
             exe: r"C:\Games\GTA6\game_scarlett_master.exe".into(),
             fsr: 1,
@@ -1888,140 +2771,85 @@ mod tests {
             cap: "16.667".into(),
             ..Choices::default()
         };
+        let state = |tab: Tab| State {
+            choices: sample.clone(),
+            tab,
+            hot: None,
+            selected: first_inspectable(tab),
+            status: "Ready.".into(),
+            cache: CacheHealth::Warm(crate::launcher::CacheCounts {
+                shaders_fresh: true,
+                shaders_any: true,
+                shaders_count: 15_000,
+                used_total: 2_100,
+                used_missing: 0,
+                known_total: 84_000,
+                known_missing: 81_900,
+            }),
+            progress: None,
+            controls: Controls::default(),
+            capture: None,
+            controls_note: String::new(),
+        };
 
         for tab in Tab::ALL {
-            let state = State {
-                choices: sample.clone(),
-                tab,
-                hot: None,
-                selected: first_inspectable(tab),
-                status: "Ready.".into(),
-                cache: CacheHealth::Warm(crate::launcher::CacheCounts {
-                    shaders_fresh: true,
-                    shaders_any: true,
-                    shaders_count: 15_000,
-                    used_total: 2_100,
-                    used_missing: 0,
-                    known_total: 84_000,
-                    known_missing: 81_900,
-                }),
-                progress: None,
-            };
-            // SAFETY: render into a 32-bit DIB section via our exact `draw()` path.
-            unsafe {
-                let screen = GetDC(null_mut());
-                let dc = CreateCompatibleDC(screen);
-                let bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: WIDTH,
-                        biHeight: -HEIGHT,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let mut bits: *mut c_void = null_mut();
-                let dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-                assert!(!dib.is_null() && !bits.is_null());
-                let old = SelectObject(dc, dib);
-                SetBkMode(dc, TRANSPARENT as i32);
-                let mut graphics = null_mut();
-                assert_eq!(GdipCreateFromHDC(dc, &mut graphics), Ok);
-                GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-                GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
-                let canvas = Canvas { graphics, dc };
-                draw(&canvas, &state);
-                GdipDeleteGraphics(graphics);
-                GdiFlush();
-
-                if let Some(dir) = &dump_dir {
-                    let _ = std::fs::create_dir_all(dir);
-                    let len = (WIDTH * HEIGHT * 4) as usize;
-                    let raw = std::slice::from_raw_parts(bits as *const u8, len);
-                    let name = format!("{tab:?}.bgra").to_ascii_lowercase();
-                    let _ = std::fs::write(dir.join(name), raw);
-                }
-
-                SelectObject(dc, old);
-                DeleteObject(dib);
-                DeleteDC(dc);
-                ReleaseDC(null_mut(), screen);
-            }
+            let name = if tab == Tab::Controls { "controls-tab".into() } else { format!("{tab:?}").to_ascii_lowercase() };
+            render(&state(tab), shot(&name).as_deref());
         }
 
-        // Also exercise the stale-cache alert and live progress bar + CANCEL button paths.
-        for extra_state in [
-            State {
-                choices: sample.clone(),
-                tab: Tab::Tools,
-                hot: None,
-                selected: first_inspectable(Tab::Tools),
-                status: "Ready.".into(),
-                cache: CacheHealth::NeedsWork(crate::launcher::CacheCounts {
-                    shaders_fresh: false,
-                    shaders_any: true,
-                    shaders_count: 0,
-                    used_total: 2_100,
-                    used_missing: 1_842,
-                    known_total: 84_000,
-                    known_missing: 84_000,
-                }),
-                progress: None,
-            },
-            State {
-                choices: sample,
-                tab: Tab::Home,
-                hot: None,
-                selected: None,
-                status: "Warming the pipelines you have used ...".into(),
-                cache: CacheHealth::Checking,
-                progress: Some(Progress {
-                    step: 2,
-                    steps: 2,
-                    title: "Warming the pipelines you have used".into(),
-                    done: 1_280,
-                    total: 2_000,
-                    detail: "1,280 / 2,000  \u{00b7}  420 cached, 860 compiled  \u{00b7}  14s".into(),
-                }),
-            },
-        ] {
-            // SAFETY: headless 32-bit DIB render of the extra UI states.
-            unsafe {
-                let screen = GetDC(null_mut());
-                let dc = CreateCompatibleDC(screen);
-                let bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: WIDTH,
-                        biHeight: -HEIGHT,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let mut bits: *mut c_void = null_mut();
-                let dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-                assert!(!dib.is_null() && !bits.is_null());
-                let old = SelectObject(dc, dib);
-                SetBkMode(dc, TRANSPARENT as i32);
-                let mut graphics = null_mut();
-                assert_eq!(GdipCreateFromHDC(dc, &mut graphics), Ok);
-                GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-                GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
-                let canvas = Canvas { graphics, dc };
-                draw(&canvas, &extra_state);
-                GdipDeleteGraphics(graphics);
-                GdiFlush();
-                SelectObject(dc, old);
-                DeleteObject(dib);
-                DeleteDC(dc);
-                ReleaseDC(null_mut(), screen);
-            }
-        }
+        // Also exercise the stale-cache alert and live progress bar + CANCEL
+        // button paths.
+        let stale = State {
+            cache: CacheHealth::NeedsWork(crate::launcher::CacheCounts {
+                shaders_fresh: false,
+                shaders_any: true,
+                shaders_count: 0,
+                used_total: 2_100,
+                used_missing: 1_842,
+                known_total: 84_000,
+                known_missing: 84_000,
+            }),
+            ..state(Tab::Tools)
+        };
+        render(&stale, shot("tools-stale").as_deref());
+        let busy = State {
+            selected: None,
+            status: "Warming the pipelines you have used ...".into(),
+            cache: CacheHealth::Checking,
+            progress: Some(Progress {
+                step: 2,
+                steps: 2,
+                title: "Warming the pipelines you have used".into(),
+                done: 1_280,
+                total: 2_000,
+                detail: "1,280 / 2,000  \u{00b7}  420 cached, 860 compiled  \u{00b7}  14s".into(),
+            }),
+            ..state(Tab::Home)
+        };
+        render(&busy, shot("home-progress").as_deref());
+
+        // The Controls tab: a stick row waiting for its second key, with a
+        // binding left with no key and one with three; a row hovered with
+        // a note of the last change.
+        let mut keys = Controls::default();
+        let view = Controls::index("view").unwrap();
+        let a_button = Controls::index("a").unwrap();
+        keys.set_first(a_button, b'M');
+        keys.add_extra(a_button, 0x05);
+        assert!(keys.keys[view].is_empty());
+        let capture = State {
+            controls: keys.clone(),
+            capture: Some(Capture { row: 4, step: 1, extra: false, since: Instant::now() }),
+            controls_note: "Move forward: W".into(),
+            ..state(Tab::Controls)
+        };
+        render(&capture, shot("controls-capture").as_deref());
+        let hovered = State {
+            controls: keys,
+            hot: WIDGETS.iter().position(|w| w.what == What::Bind(15)),
+            controls_note: "Jump / Climb: M (taken from Map, which has no key now)".into(),
+            ..state(Tab::Controls)
+        };
+        render(&hovered, shot("controls-hover").as_deref());
     }
 }

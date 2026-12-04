@@ -103,6 +103,46 @@ fn placed_order() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_ORDER"))
 }
 
+/// How the first level of the steps waits for what earlier lists' shaders
+/// wrote (`VICTORY_FILL_BARRIER`): `all` (the default) one barrier on every
+/// unordered access (`UAV(NULL)`), which drains every such write in the air;
+/// `sources` (from vesper 0.9.2) one barrier on each buffer the steps read and
+/// each they write that shaders can write ([`can_be_written`]): the host copies
+/// read, the host copies and fill buffers written, and our buffer between.
+///
+/// What a buffer left out would cause: a shader of an earlier list whose
+/// write to it is not done when the steps run, the steps reading the bytes
+/// from before it (a constant buffer or a copy with old values), or the
+/// shader's write landing after the copy's (the copy's bytes lost).
+fn fill_barrier_sources() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FILL_BARRIER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("sources")))
+}
+
+/// Whether shaders can write `buffer` (it allows unordered access).
+fn can_be_written(buffer: &ID3D12Resource) -> bool {
+    // SAFETY: a live resource.
+    let flags = unsafe { buffer.GetDesc() }.Flags;
+    flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
+}
+
+/// A wait for the unordered access writes to `resource` (`None`: to all).
+fn uav_barrier(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: match resource {
+                    // SAFETY: a borrowed pointer; the barrier never releases it.
+                    Some(resource) => unsafe { std::mem::transmute_copy(resource) },
+                    None => std::mem::ManuallyDrop::new(None),
+                },
+            }),
+        },
+    }
+}
+
 /// Why [`plan`] refuses for [`place`].
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
 
@@ -126,12 +166,16 @@ pub(super) enum FillTo {
 
 /// Title memory something in the air writes: the host copy it goes through
 /// (`None`: none, the bytes reach title memory when the flight lands), from,
-/// to, and whether it is the destination of a copy done here.
+/// to, and whether it is the destination of a copy done here; the copy's
+/// source (0: none) and the submission the write is in (0: not known), for
+/// `VICTORY_COPY_WAIT_TRACE`.
 pub(super) struct Writer {
     shadow: Option<Arc<Shadow>>,
     from: usize,
     to: usize,
     copy: bool,
+    src: usize,
+    number: u64,
 }
 
 impl Writer {
@@ -141,6 +185,25 @@ impl Writer {
 
     pub(super) fn range(&self) -> (usize, usize) {
         (self.from, self.to)
+    }
+}
+
+/// `w` as [`copy_wait`] names what wrote (`VICTORY_COPY_WAIT_TRACE`).
+pub(super) fn producer(w: &Writer) -> copy_wait::Producer {
+    copy_wait::Producer {
+        what: match (w.copy, &w.shadow) {
+            (true, _) => "a copy done on the card in front of a submission's lists (VICTORY_CARD_STEPS=2)",
+            (false, Some(_)) => "shaders of a flight (declared writes)",
+            (false, None) => "a read-back or a value written behind a flight",
+        },
+        dst: w.from,
+        len: w.to - w.from,
+        src: w.src,
+        number: w.number,
+        source: if w.copy || w.shadow.is_some() { "card" } else { "" },
+        by: String::new(),
+        copy: copy_wait::HostCopy::of_arc(w.shadow.as_ref()),
+        step: "",
     }
 }
 
@@ -156,6 +219,8 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         from,
                         to,
                         copy: false,
+                        src: 0,
+                        number: flight.number,
                     }));
                 }
                 for &i in &flight.order {
@@ -165,16 +230,20 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                             from: at,
                             to: at + rows.saturating_sub(1) * pitch + row,
                             copy: false,
+                            src: 0,
+                            number: flight.number,
                         });
                     }
                 }
-                out.extend(flight.own.iter().flat_map(Taken::copied));
+                out.extend(flight.own.iter().flat_map(|t| t.copied(flight.number)));
             }
             Late::Write(at, _, bytes) => out.push(Writer {
                 shadow: None,
                 from: *at,
                 to: *at + *bytes,
                 copy: false,
+                src: 0,
+                number: 0,
             }),
             Late::Signal(..) => {}
         }
@@ -188,14 +257,14 @@ pub(super) fn copies(line: &Line) -> Vec<Writer> {
         return Vec::new();
     }
     let flying = line.line.iter().filter_map(|l| match l {
-        Late::Run(flight) => flight.own.as_ref(),
+        Late::Run(flight) => flight.own.as_ref().map(|own| (own, flight.number)),
         _ => None,
     });
     let landing = line.landing.iter().filter(|w| w.copy).map(|w| Writer {
         shadow: w.shadow.clone(),
         ..*w
     });
-    flying.flat_map(Taken::copied).chain(landing).collect()
+    flying.flat_map(|(own, number)| own.copied(number)).chain(landing).collect()
 }
 
 /// Whether `runs` refresh another host copy of a destination in `copies`,
@@ -205,14 +274,36 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
     if copies.is_empty() {
         return false;
     }
-    runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
+    runs.iter().any(|list| copied_read_in(copies, &list.deferred().copies).is_some())
+}
+
+/// [`copied_read`] of one list's `steps`: the first step that reads so, and
+/// the first of `copies` it reads (their places).
+fn copied_read_in(copies: &[Writer], steps: &[Step]) -> Option<(usize, usize)> {
+    steps.iter().enumerate().find_map(|(i, step)| {
+        let w = match step {
             Step::Refresh(shadow, at, len) => copies
                 .iter()
-                .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
-            Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
-            _ => false,
-        })
+                .position(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
+            Step::Host(_, (from, to)) => copies.iter().position(|w| w.from < *to && *from < w.to),
+            _ => None,
+        };
+        w.map(|w| (i, w))
+    })
+}
+
+/// What [`copied_read`] matches, for `VICTORY_COPY_WAIT_TRACE` (`None` where
+/// it finds nothing).
+pub(super) fn copied_read_found(copies: &[Writer], runs: &[&HostList]) -> Option<copy_wait::Found> {
+    runs.iter().find_map(|list| {
+        let deferred = list.deferred();
+        let (i, w) = copied_read_in(copies, &deferred.copies)?;
+        let w = &copies[w];
+        let producer = producer(w);
+        let (refresh, consumer) = early::consumer(list, &deferred, i);
+        let branch = if refresh { "copied_read refresh" } else { "copied_read host step" };
+        let overlap = copy_wait::overlap((w.from, w.to), (consumer.at, consumer.at + consumer.len));
+        Some(copy_wait::Found { branch, producer, consumer, overlap, refused: "", unforwarded: "" })
     })
 }
 
@@ -683,16 +774,22 @@ fn record(
     // its call) and are promoted by their first use.
     unsafe {
         if first {
-            // What earlier lists' shaders wrote, first.
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(None),
-                    }),
-                },
-            }]);
+            // What earlier lists' shaders wrote, first ([`fill_barrier_sources`]).
+            if fill_barrier_sources() {
+                let mut touched: Vec<&ID3D12Resource> = vec![between];
+                for &b in sources.iter().chain(&dests) {
+                    if !touched.iter().any(|t| t.as_raw() == b.as_raw()) {
+                        touched.push(b);
+                    }
+                }
+                let waits: Vec<D3D12_RESOURCE_BARRIER> =
+                    touched.into_iter().filter(|b| can_be_written(b)).map(|b| uav_barrier(Some(b))).collect();
+                if !waits.is_empty() {
+                    list.ResourceBarrier(&waits);
+                }
+            } else {
+                list.ResourceBarrier(&[uav_barrier(None)]);
+            }
         } else {
             list.ResourceBarrier(&[transition(between, constants, dest)]);
         }
@@ -733,7 +830,8 @@ static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::Ato
 pub(super) struct Taken {
     own: Own,
     steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
-    copied: Vec<(Arc<Shadow>, usize, usize)>,
+    /// Each copy's destination host copy, from, to, and its source.
+    copied: Vec<(Arc<Shadow>, usize, usize, usize)>,
 }
 
 impl Taken {
@@ -746,12 +844,20 @@ impl Taken {
         self.steps.contains(&(std::ptr::from_ref(list) as usize, i))
     }
 
-    fn copied(&self) -> impl Iterator<Item = Writer> {
-        self.copied.iter().map(|(shadow, from, to)| Writer {
+    /// Whether one of its copies writes title memory in `[from, to)`.
+    pub(super) fn copies_over(&self, from: usize, to: usize) -> bool {
+        self.copied.iter().any(|c| c.1 < to && from < c.2)
+    }
+
+    /// Its copies, in the submission numbered `number`.
+    fn copied(&self, number: u64) -> impl Iterator<Item = Writer> {
+        self.copied.iter().map(move |(shadow, from, to, src)| Writer {
             shadow: Some(shadow.clone()),
             from: *from,
             to: *to,
             copy: true,
+            src: *src,
+            number,
         })
     }
 
@@ -783,7 +889,18 @@ impl Host {
         let looked = crate::timeline::span("steps on the card: whether in the way");
         blocked_by(&written, runs, false)?;
         let read = copied_read(&copies, runs);
-        let elsewhere = early::read_elsewhere(&line(), runs);
+        // (The line's lock once, for the whole of it: see `late_blocked`.)
+        let (elsewhere, past) = {
+            let line = line();
+            if early::card_forward() {
+                // Reads that are all forwarded are none here; counted when the
+                // steps are taken past them.
+                let forwarded = !early::read_elsewhere(&line, runs);
+                (!forwarded, forwarded && early::read_elsewhere_strict(&line, runs))
+            } else {
+                (early::read_elsewhere_strict(&line, runs), false)
+            }
+        };
         looked.end();
         let taken = if read {
             Err("a copy done on the card is read through another host copy")
@@ -793,12 +910,17 @@ impl Host {
             self.take_steps(&written, runs)
         };
         match taken {
-            Ok(taken) => taken,
+            Ok(taken) => {
+                if past && taken.is_some() {
+                    early::FORWARDS[early::CARD_TAKEN].fetch_add(1, Ordering::Relaxed);
+                }
+                taken
+            }
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 refused(why);
-                let _ = why;
+                copy_wait::refused(why);
                 None
             }
         }
@@ -888,6 +1010,8 @@ impl Host {
                         from: dst,
                         to: dst + len,
                         copy: true,
+                        src,
+                        number: 0,
                     });
                     held.clear();
                     To::Copy(to, dst)
@@ -932,7 +1056,7 @@ impl Host {
         for op in &ops {
             if let To::Copy(to, dst) = &op.to {
                 to.gpu_writes(&own.list, *dst as u64, op.len as u64);
-                copied.push((to.clone(), *dst, *dst + op.len));
+                copied.push((to.clone(), *dst, *dst + op.len, op.from.1));
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -954,6 +1078,9 @@ impl Host {
                     To::Slot(..) => {}
                 }
             }
+            // (Stamped as copies if the level has any: `passes`.)
+            let copies = ops.iter().any(|op| op.level == level && matches!(op.to, To::Copy(..)));
+            let _step = own.list.pass_ours(if copies { passes::Ours::CardCopies } else { passes::Ours::Fills });
             record(level == 0, &own.list.list, &own.between, &reads, &writes);
         }
         own.list.close();
@@ -1317,11 +1444,42 @@ mod tests {
         assert!(!elsewhere(&does, 8, 200, 300));
     }
 
+    /// What [`copied_read`] waits for, and what the trace says it matched:
+    /// a refresh of another host copy over a copy's destination, or a step
+    /// of ours reading it; not a refresh of the destination's own copy.
+    #[test]
+    fn a_copy_done_on_the_card_is_read_through_another_host_copy() {
+        let mut side = vec![0u8; 0x4000];
+        let own = Shadow::unbacked(0x10_0000, side.as_mut_ptr(), 0x1000, false);
+        // SAFETY: inside `side`.
+        let other = Shadow::unbacked(0x10_0000, unsafe { side.as_mut_ptr().add(0x2000) }, 0x2000, false);
+        let w = |shadow: &Arc<Shadow>| Writer { shadow: Some(shadow.clone()), from: 0x10_0400, to: 0x10_0470, copy: true, src: 0x20_0000, number: 7 };
+        let copies = [w(&own)];
+        let host = |from: usize, to: usize| Step::Host(Box::new(|| {}), (from, to));
+        let steps = [
+            Step::Refresh(own.clone(), 0x10_0000, 0x1000),
+            Step::Refresh(other.clone(), 0x10_0800, 0x100),
+            Step::Refresh(other.clone(), 0x10_0000, 0x2000),
+            host(0x10_0460, 0x10_0480),
+        ];
+        // Its own copy, and another one beside the bytes: not.
+        assert_eq!(copied_read_in(&copies, &steps[..2]), None);
+        assert_eq!(copied_read_in(&copies, &steps), Some((2, 0)));
+        assert_eq!(copied_read_in(&copies, &steps[3..]), Some((0, 0)));
+        // A write through no host copy: any refresh over it reads it.
+        let none = [Writer { shadow: None, from: 0x10_0400, to: 0x10_0470, copy: true, src: 0, number: 0 }];
+        assert_eq!(copied_read_in(&none, &steps), Some((0, 0)));
+        let p = producer(&copies[0]);
+        assert_eq!((p.dst, p.len, p.src, p.number, p.source), (0x10_0400, 0x70, 0x20_0000, 7, "card"));
+        assert_eq!(p.copy.start, 0x10_0000);
+        drop(side);
+    }
+
     /// A value written behind a flight, or a read-back, is in no host copy
     /// before it lands.
     #[test]
     fn what_no_host_copy_holds_is_refused() {
-        let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
+        let writers = [Writer { shadow: None, from: 100, to: 108, copy: false, src: 0, number: 0 }];
         assert!(holder(&writers, 104, 120).is_err());
     }
 

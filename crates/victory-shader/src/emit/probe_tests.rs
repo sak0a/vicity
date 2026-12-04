@@ -34,6 +34,8 @@ fn probe() {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            loop_limits: Vec::new(),
+            ray_queries: Default::default(),
         };
         let (root, pso) = match host.compute_pipeline(&shader) {
             Ok(made) => made,

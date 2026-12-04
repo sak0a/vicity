@@ -1220,7 +1220,24 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Relaxed format casting (`VICTORY_ALIAS_CAST`, [`cast_list`]): how it
+    /// was made: 0 not with a castable list (not a texture that would have
+    /// one, or the switch off), [`CAST_MADE`] with it, [`CAST_REFUSED`] the
+    /// driver refused the list, [`CAST_WITHOUT`] made without it (an initial
+    /// state with no layout of its own). Set once, before it is shared.
+    pub(crate) cast: u8,
 }
+
+/// [`HostTexture::cast`]: made with the castable list.
+#[cfg(windows)]
+pub(crate) const CAST_MADE: u8 = 1;
+/// [`HostTexture::cast`]: the driver refused the castable list.
+#[cfg(windows)]
+pub(crate) const CAST_REFUSED: u8 = 2;
+/// [`HostTexture::cast`]: made without the list although it would have had
+/// one.
+#[cfg(windows)]
+pub(crate) const CAST_WITHOUT: u8 = 3;
 
 /// What a host copy was filled with last: the first level of it and the
 /// hash of the title memory it was read from.
@@ -1275,6 +1292,11 @@ struct Hosted {
     /// on the card (`crate::texture` `card_offer`); not held: it goes as
     /// any copy replaced does.
     replaced: std::sync::Mutex<Option<std::sync::Weak<HostTexture>>>,
+    /// Relaxed format casting (`VICTORY_ALIAS_CAST`): why this view placed
+    /// in a texture the host writes is no longer given that texture as its
+    /// host copy (`crate::texture::Uncast`; 0: it may be). Its views are
+    /// copied as before from then on.
+    uncast: std::sync::atomic::AtomicU8,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1981,6 +2003,149 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     same.then_some(other)
 }
 
+/// Relaxed format casting (`VICTORY_ALIAS_CAST`): the host copy that view
+/// `this` (resource `r`, not made yet) takes as its own, if it is a view the
+/// title placed in the memory of a texture the host writes ([`alias_of`]),
+/// in a format that texture's host copy was made castable to, and was not
+/// taken off the cast ([`uncast`]). That texture's copy is made now if it is
+/// not yet (the alias copy made it at the view's first read before).
+#[cfg(windows)]
+fn cast_copy(this: This, r: &Resource) -> Option<std::sync::Arc<HostTexture>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !r.host.placed.load(Relaxed)
+        || !fills(&r.desc)
+        || r.host.uncast.load(Relaxed) != 0
+        || !crate::texture::cast_read_format(pc_format(r.desc.format))
+        // (Only while it has none: asked on every use.)
+        || r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    {
+        return None;
+    }
+    let source = alias_of(this)?;
+    let copy = host_copy(source)?;
+    // SAFETY: a live texture.
+    let written = unsafe { copy.texture.GetDesc() }.Format.0 as u32;
+    let pair = crate::texture::cast_pair(written, pc_format(r.desc.format));
+    let fits = copy.tiled.is_none() && copy.base == 0 && !copy.filled;
+    (fits && crate::texture::cast_choice(pair, copy.cast, 0) == Ok(())).then_some(copy)
+}
+
+/// Whether `host`, the host copy of title texture `r`, is the host copy of
+/// another texture `r` is a view of ([`cast_copy`]): `r` takes its contents
+/// from title memory, its copy does not.
+#[cfg(windows)]
+fn is_cast(r: &Resource, host: &HostTexture) -> bool {
+    fills(&r.desc) && !host.filled
+}
+
+/// What view `placed` has of `source`, the texture the host writes in whose
+/// memory it lies ([`alias_of`]), with relaxed format casting.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CastNow {
+    /// Its host copy is `source`'s.
+    Shared,
+    /// Its host copy is another texture's, one that `source` replaced at that
+    /// memory (or one that went).
+    Stale,
+    /// It has a host copy of its own (or none can be made).
+    Own,
+}
+
+/// [`CastNow`] of `placed` and `source`; `placed`'s host copy is made if it
+/// is not yet (shared with `source`'s where [`cast_copy`] says so).
+#[cfg(windows)]
+pub(crate) fn cast_now(placed: This, source: This) -> CastNow {
+    let Some(mine) = host_copy(placed) else {
+        return CastNow::Own;
+    };
+    if !is_cast(resource(placed), &mine) {
+        return CastNow::Own;
+    }
+    match made_copy(source) {
+        Some(theirs) if std::sync::Arc::ptr_eq(&mine, &theirs) => CastNow::Shared,
+        _ => CastNow::Stale,
+    }
+}
+
+/// Whether title texture `this` has a host copy now that is another
+/// texture's, shared by relaxed format casting ([`cast_copy`]). Not a use.
+#[cfg(windows)]
+pub(crate) fn cast_shared(this: This) -> bool {
+    !this.is_null() && hosted_with(this, false, |(host, _)| is_cast(resource(this), host)).unwrap_or(false)
+}
+
+/// Why the copy behind view `placed` of `source` is made although relaxed
+/// format casting is on (`crate::texture::Uncast` as a number; 0: not a
+/// view that would be cast, or no reason known). Not a use.
+#[cfg(windows)]
+pub(crate) fn cast_why(placed: This, source: This) -> u8 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if placed.is_null() || source.is_null() {
+        return 0;
+    }
+    let r = resource(placed);
+    let uncast = r.host.uncast.load(Relaxed);
+    let Some((made, written)) = hosted_with(source, false, |(host, _)| {
+        // SAFETY: a live texture.
+        (host.cast, unsafe { host.texture.GetDesc() }.Format.0 as u32)
+    }) else {
+        return 0;
+    };
+    let pair = crate::texture::cast_pair(written, pc_format(r.desc.format));
+    match crate::texture::cast_choice(pair, made, uncast) {
+        Err(Some(why)) => why as u8,
+        _ => 0,
+    }
+}
+
+/// Takes view `this` off the cast ([`cast_copy`]) for `why`
+/// (`crate::texture::Uncast`): its host copy, the other texture's, is let go
+/// (held a while for lists about to name it, as a copy replaced by one with
+/// more levels is), its slots are made again at the next texture pass, and
+/// its next use makes it a copy of its own, filled by the alias copy as
+/// before. `sticky`: for good (else the next use may share again, with the
+/// texture that lies there now). True if it had such a copy.
+#[cfg(windows)]
+pub(crate) fn uncast(this: This, why: u8, sticky: bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    if sticky {
+        let _ = r.host.uncast.compare_exchange(0, why.max(1), Relaxed, Relaxed);
+    }
+    let old = {
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        if !made.as_ref().is_some_and(|(host, _)| is_cast(r, host)) {
+            return false;
+        }
+        // Under the lock, as in `want_level`.
+        crate::texture::unstage(this);
+        made.take()
+    };
+    if let Some(old) = old {
+        REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+    }
+    let at = r.data() as u64;
+    crate::descriptor::host::remapped(at as usize, footprint(&r.desc).map_or(1, |f| f.size) as usize);
+    crate::descriptor::host::levels_changed(at);
+    true
+}
+
+/// The format a shader view of title texture `this` is made in on `copy`,
+/// its host copy, if that is another texture's shared by relaxed format
+/// casting ([`cast_copy`]): `this`'s own (`None`: not such a copy).
+#[cfg(windows)]
+pub(crate) fn cast_view(this: This, copy: &HostTexture) -> Option<u32> {
+    if this.is_null() || copy.cast != CAST_MADE {
+        return None;
+    }
+    let r = resource(this);
+    is_cast(r, copy).then(|| pc_format(r.desc.format))
+}
+
 /// Whether host copies are made on first use. On by default;
 /// `VICTORY_LAZY_TEXTURES=0` makes each when the title creates its texture,
 /// as before.
@@ -2049,7 +2214,20 @@ fn hosted_with<T>(this: This, make: bool, f: impl FnOnce(&Made) -> T) -> Option<
     if r.desc.dimension == BUFFER {
         return None;
     }
+    // Relaxed format casting (`VICTORY_ALIAS_CAST`): a view the title placed
+    // in the memory of a texture the host writes, in a format that texture
+    // was made castable to, has that texture's host copy as its own: no
+    // texture of its own, no copy. Looked for before this texture's lock is
+    // taken (the other texture's is taken to find it).
+    let shared = if make && crate::texture::cast_on() { cast_copy(this, r) } else { None };
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    if made.is_none()
+        && !r.host.refused.load(Relaxed)
+        && let Some(shared) = shared
+    {
+        *made = Some((shared, None));
+        crate::descriptor::texture_made(this as usize);
+    }
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
@@ -2118,10 +2296,12 @@ fn hosted_with<T>(this: This, make: bool, f: impl FnOnce(&Made) -> T) -> Option<
             }
             note_pressed(&r.desc, if first == u32::MAX { 0 } else { first }, base);
         }
+        MADE_CAST.set(0);
         let texture = match texture {
             Some(texture) => Some(texture),
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
+        let cast = MADE_CAST.replace(0);
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
             return None;
@@ -2144,6 +2324,11 @@ fn hosted_with<T>(this: This, make: bool, f: impl FnOnce(&Made) -> T) -> Option<
             None => HostTexture::new(texture, state),
         };
         host.base = base;
+        host.cast = cast;
+        if cast == CAST_MADE {
+            CAST_TEXTURES[0].fetch_add(1, Relaxed);
+            CAST_TEXTURES[1].fetch_add(host.bytes, Relaxed);
+        }
         *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
         let grown = r.host.grown.swap(false, Relaxed);
         host.grown.store(grown, Relaxed);
@@ -3215,6 +3400,9 @@ pub(crate) fn let_go_idle() {
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
                 let (block, bytes, backing) = if drain {
                     match r.host.made.try_lock().ok().as_deref().and_then(Option::as_ref) {
+                        // (Another texture's copy, shared by relaxed format
+                        // casting, `cast_copy`: nothing of its own to give.)
+                        Some((host, _)) if !host.filled => return true,
                         // (Evacuating, one a slot or a list holds is no
                         // candidate: its block would not empty.)
                         Some((host, _))
@@ -3564,6 +3752,7 @@ impl HostTexture {
             read_at: Default::default(),
             after: Default::default(),
             flags,
+            cast: 0,
         }
     }
 
@@ -3595,6 +3784,7 @@ impl HostTexture {
             read_at: Default::default(),
             after: Default::default(),
             flags,
+            cast: 0,
         }
     }
 }
@@ -3608,6 +3798,10 @@ impl Drop for HostTexture {
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
+        }
+        if self.cast == CAST_MADE {
+            CAST_TEXTURES[0].fetch_sub(1, Relaxed);
+            CAST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         }
     }
 }
@@ -3778,7 +3972,28 @@ fn host_texture_as(
         return Some(t);
     }
     let mut texture: Option<ID3D12Resource> = None;
-    let made = if reserved {
+    // Relaxed format casting (`VICTORY_ALIAS_CAST`): a texture of a format
+    // the title also reads in another one through views it places in its
+    // memory is made with both in its castable list ([`cast_list`]); the
+    // views are then views of it, not copies (`crate::texture::alias`).
+    let state_now = crate::host::legal_for(d.flags, crate::host::texture_state(state));
+    let castable = if reserved {
+        None
+    } else {
+        crate::texture::cast_list(d.format, d.flags, d.sample_count, d.dimension == BUFFER)
+            .filter(|_| crate::texture::cast_on())
+    };
+    let cast = match castable {
+        Some(list) => {
+            let clear = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast::<D3D12_CLEAR_VALUE>());
+            committed_castable(&heap, &d, state_now, clear, list, &mut texture)
+        }
+        None => 0,
+    };
+    MADE_CAST.set(cast);
+    let made = if cast == CAST_MADE {
+        Ok(())
+    } else if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
         d.layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE.0 as u32;
@@ -3855,6 +4070,116 @@ fn host_texture_as(
         }
     }
     texture
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// How the last host texture [`host_texture_as`] made on this thread was
+    /// made as to its castable list ([`HostTexture::cast`]); read and cleared
+    /// by [`hosted_with`].
+    static MADE_CAST: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Textures made with a castable list alive, and their bytes
+/// (`VICTORY_ALIAS_CAST`, the line of aliased views).
+#[cfg(windows)]
+pub(crate) static CAST_TEXTURES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Since the start: textures the driver refused to make with the castable
+/// list, and those made without it for their initial state.
+#[cfg(windows)]
+pub(crate) static CAST_NOT_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The host device as `ID3D12Device10` (the creation calls that take a
+/// castable list), if the runtime has it. Asked once.
+#[cfg(windows)]
+pub(crate) fn device10() -> Option<&'static windows::Win32::Graphics::Direct3D12::ID3D12Device10> {
+    use windows::core::Interface;
+    static DEVICE: std::sync::OnceLock<Option<windows::Win32::Graphics::Direct3D12::ID3D12Device10>> =
+        std::sync::OnceLock::new();
+    DEVICE
+        .get_or_init(|| crate::host::host().and_then(|host| host.device.cast().ok()))
+        .as_ref()
+}
+
+/// The committed texture of [`host_texture_as`] (description `d`, legacy
+/// initial state `state`, clear value `clear`) made with the castable list
+/// `formats` through `ID3D12Device10::CreateCommittedResource3`, into `out`:
+/// the same heap, heap flags, description and clear value as the call it
+/// stands for. That call takes an initial layout, not a state: the texture is
+/// made in the layout the legacy state has ([`crate::texture::cast_layout`]:
+/// COMMON, RENDER_TARGET or UNORDERED_ACCESS, one layout each in the
+/// enhanced barriers' table), and every barrier on it is a legacy one from
+/// then on, as on every other texture (the runtime turns legacy barriers into
+/// enhanced ones for the driver). Returns how it went
+/// ([`HostTexture::cast`]): [`CAST_MADE`], or [`CAST_REFUSED`] /
+/// [`CAST_WITHOUT`] with `out` left empty, for the caller to make it as
+/// before.
+#[cfg(windows)]
+fn committed_castable(
+    heap: &windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES,
+    d: &ResourceDesc,
+    state: u32,
+    clear: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_VALUE>,
+    formats: [u32; 2],
+    out: &mut Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+) -> u8 {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    let (Some(layout), Some(device10)) = (crate::texture::cast_layout(state), device10()) else {
+        CAST_NOT_MADE[1].fetch_add(1, Relaxed);
+        return CAST_WITHOUT;
+    };
+    // SAFETY: the description has the host layout (as for
+    // `CreateCommittedResource`, which takes it as it is).
+    let old = unsafe { std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>().read_unaligned() };
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: old.Dimension,
+        Alignment: old.Alignment,
+        Width: old.Width,
+        Height: old.Height,
+        DepthOrArraySize: old.DepthOrArraySize,
+        MipLevels: old.MipLevels,
+        Format: old.Format,
+        SampleDesc: old.SampleDesc,
+        Layout: old.Layout,
+        Flags: old.Flags,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
+    let list = formats.map(|f| DXGI_FORMAT(f as i32));
+    // SAFETY: as `CreateCommittedResource` in `host_texture_as`; the list
+    // is ours and lives through the call.
+    let made = unsafe {
+        device10.CreateCommittedResource3(
+            heap,
+            crate::host::not_resident(),
+            &desc,
+            D3D12_BARRIER_LAYOUT(layout),
+            clear,
+            None::<&ID3D12ProtectedResourceSession>,
+            Some(&list[..]),
+            out,
+        )
+    };
+    match made {
+        Ok(()) if out.is_some() => CAST_MADE,
+        made => {
+            *out = None;
+            CAST_NOT_MADE[0].fetch_add(1, Relaxed);
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, Relaxed) < 8 {
+                tracing::warn!(
+                    error = ?made.err(),
+                    desc = ?d,
+                    ?formats,
+                    layout,
+                    "the driver refused a texture with a castable list (VICTORY_ALIAS_CAST): made without it, its aliased views copied as before"
+                );
+            }
+            CAST_REFUSED
+        }
+    }
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -4037,6 +4362,7 @@ fn hand_out_resource(
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
             replaced: std::sync::Mutex::new(None),
+            uncast: std::sync::atomic::AtomicU8::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).

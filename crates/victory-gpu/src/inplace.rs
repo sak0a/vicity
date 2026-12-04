@@ -54,7 +54,7 @@ const K64: usize = 64 << 10;
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
 /// `VICTORY_INPLACE_PROBE`: 0 (unset) nothing; 1 the probe on memory of
-/// its own at the first sweep, and the census 30 and 150 seconds later;
+/// its own at the first sweep, and the census 30, 150 and 170 seconds later;
 /// 2 also opens one part of the title's own memory for a moment at the
 /// first census.
 pub(crate) fn probe_level() -> u8 {
@@ -138,6 +138,30 @@ fn most() -> u64 {
 /// because of [`most`]; and what was let go because its memory changed.
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// Since the start, the asks [`place_for`] turned down as view memory or not
+/// private memory committed whole (`STATS[4]`, their sum), by reason: asks,
+/// then bytes asked for. The reasons after the first are what
+/// [`private_whole_why`] found at the first 64 KiB page.
+const DOWN_VIEW: usize = 0;
+/// No answer, or not committed there (reserved or free).
+const DOWN_NOT_COMMITTED: usize = 1;
+/// Committed, not private memory (a view of a section, an image).
+const DOWN_NOT_PRIVATE: usize = 2;
+/// Private, committed, but not read-write there: a guard of ours
+/// (`crate::watch`, read-only) or the title's own protection.
+const DOWN_NOT_READ_WRITE: usize = 3;
+/// Private, committed and read-write there, but the pages of that state end
+/// before the window does: a page not committed, or another protection (a
+/// guard of ours on a later block), inside it.
+const DOWN_ENDS_BEFORE: usize = 4;
+const DOWN_REASONS: usize = 5;
+static DOWN: [AtomicU64; 2 * DOWN_REASONS] = [const { AtomicU64::new(0) }; 2 * DOWN_REASONS];
+
+fn turned_down(why: usize, len: u64) {
+    DOWN[why].fetch_add(1, Ordering::Relaxed);
+    DOWN[DOWN_REASONS + why].fetch_add(len, Ordering::Relaxed);
+}
+
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
     pub(crate) buffer: ID3D12Resource,
@@ -152,14 +176,19 @@ pub(crate) struct Placed {
 /// as a heap of their own and places one buffer over all of them. `Err`
 /// with nothing if the memory is not private memory committed whole
 /// (nothing was asked of the host), with the host's error if it refused.
+#[cfg(test)]
 pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
+    place_part_why(device, start, len).map_err(|e| e.err())
+}
+
+/// [`place_part`], saying why nothing was asked of the host (`Err(Ok)`: the
+/// reason, as [`DOWN`] counts it) or what the host said (`Err(Err)`).
+fn place_part_why(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Result<usize, windows::core::Error>> {
     let at = start & !(K64 as u64 - 1);
     let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
-    if !private_whole(at as usize, bytes as usize) {
-        return Err(None);
-    }
-    let heap = open(device, From::Part(at as usize, bytes as usize)).map_err(Some)?;
-    let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
+    private_whole_why(at as usize, bytes as usize).map_err(Ok)?;
+    let heap = open(device, From::Part(at as usize, bytes as usize)).map_err(Err)?;
+    let buffer = place(device, &heap, 0, bytes).map_err(Err)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
     Ok(Placed { buffer, heap, gpu, bias: start - at })
@@ -175,6 +204,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     // View memory: known from the runtime without asking Windows.
     if cover(start as usize, len as usize) != Cover::None {
         STATS[4].fetch_add(1, Ordering::Relaxed);
+        turned_down(DOWN_VIEW, len);
         return None;
     }
     if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
@@ -182,18 +212,19 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         return None;
     }
     let host = crate::host::host()?;
-    match place_part(&host.device, start, len) {
+    match place_part_why(&host.device, start, len) {
         Ok(placed) => {
             let at = if window { 0 } else { 2 };
             STATS[at].fetch_add(1, Ordering::Relaxed);
             STATS[at + 1].fetch_add(len, Ordering::Relaxed);
             Some(placed)
         }
-        Err(None) => {
+        Err(Ok(why)) => {
             STATS[4].fetch_add(1, Ordering::Relaxed);
+            turned_down(why, len);
             None
         }
-        Err(Some(e)) => {
+        Err(Err(e)) => {
             if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
                 tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "title memory not opened in place: a copy instead");
             }
@@ -242,14 +273,28 @@ fn say() {
         return;
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    let d: Vec<u64> = DOWN.iter().map(|d| d.load(Ordering::Relaxed)).collect();
+    let mb = |why: usize| d[DOWN_REASONS + why] >> 20;
     tracing::info!(
-        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
-         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
+        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole \
+         ({} view memory {} MB, {} not committed at the first page {} MB, {} not private memory {} MB, {} not read-write at the first page (a guard of \
+         ours, or the title's protection) {} MB, {} private read-write but ending before the window's end (a page not committed or a guard of ours \
+         inside) {} MB; asks and the MB asked for, since the start), {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
         s[0],
         s[1] >> 20,
         s[2],
         s[3] >> 20,
         s[4],
+        d[DOWN_VIEW],
+        mb(DOWN_VIEW),
+        d[DOWN_NOT_COMMITTED],
+        mb(DOWN_NOT_COMMITTED),
+        d[DOWN_NOT_PRIVATE],
+        mb(DOWN_NOT_PRIVATE),
+        d[DOWN_NOT_READ_WRITE],
+        mb(DOWN_NOT_READ_WRITE),
+        d[DOWN_ENDS_BEFORE],
+        mb(DOWN_ENDS_BEFORE),
         s[5],
         s[6],
         s[7]
@@ -765,6 +810,24 @@ pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
     runs
 }
 
+/// For `crate::watch`'s runs of blocks (`VICTORY_GUARD_RUNS`): of `blocks`
+/// (numbers of blocks of `block` bytes), the start of the view that holds
+/// each block whole, as the census has it (`None`: none does). `None` if the
+/// census is being changed now: not waited for (the list may be a fault's,
+/// on a thread that touched title memory holding the census).
+pub(crate) fn views_holding(blocks: &[usize], block: usize) -> Option<Vec<Option<usize>>> {
+    let v = VIEWS.try_read().ok()?;
+    Some(
+        blocks
+            .iter()
+            .map(|&b| {
+                let (at, end) = (b * block, (b + 1) * block);
+                v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 >= end).map(|(base, _)| *base)
+            })
+            .collect(),
+    )
+}
+
 /// How the views cover `[at, at + len)`.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Cover {
@@ -799,6 +862,53 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
+}
+
+/// How title memory is mapped, for `crate::synctell`'s count of window bytes
+/// copied (`VICTORY_SYNC_TELL_COUNT=1`): [`mapped`].
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Mapped {
+    /// No view holds its first byte: private memory (`XMemVirtualAlloc`'s).
+    Private,
+    /// Views of more than one 64 KiB page each hold all of it: the page
+    /// pool's runs (`XMemMapPhysicalPages`).
+    Pool,
+    /// Views of one 64 KiB page each hold all of it: the runtime's table and
+    /// `XMemMapPhysicalPagesScatter` (also a pool map of a single page, which
+    /// the census cannot tell apart); `run`: their section offsets follow one
+    /// another as the addresses do (one run of one section).
+    Pages { run: bool },
+    /// Views hold a part of it only, or pool views and single pages both.
+    Other,
+}
+
+fn mapped_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize) -> Mapped {
+    let end = at + len.max(1);
+    let Some((&base, &(bytes, section, offset))) = views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at) else {
+        return Mapped::Private;
+    };
+    let first = offset + (at - base) as u64;
+    let (mut reached, mut run, mut single, mut pool) = (base + bytes, true, bytes <= K64, bytes > K64);
+    while reached < end {
+        let Some(&(bytes, s, o)) = views.get(&reached) else {
+            return Mapped::Other;
+        };
+        run &= s == section && o == first + (reached - at) as u64;
+        single |= bytes <= K64;
+        pool |= bytes > K64;
+        reached += bytes;
+    }
+    match (single, pool) {
+        (true, false) => Mapped::Pages { run },
+        (false, true) => Mapped::Pool,
+        _ => Mapped::Other,
+    }
+}
+
+/// [`Mapped`] of `[at, at + len)` by the title's views as they are now (the
+/// runtime tells each, the table's pages too: [`title_memory_view`]).
+pub(crate) fn mapped(at: usize, len: usize) -> Mapped {
+    mapped_in(&views().views, at, len)
 }
 
 /// The whole stretch of views around `[at, at + len)` that follow one
@@ -909,15 +1019,27 @@ pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
 /// one's state: a millisecond in the title's big blocks, so ask when a
 /// copy is made, not when it is used).
 pub(crate) fn private_whole(at: usize, len: usize) -> bool {
+    private_whole_why(at, len).is_ok()
+}
+
+/// [`private_whole`], with the first condition that fails as [`DOWN`]
+/// numbers it (the same one question to Windows, asked in the same order).
+fn private_whole_why(at: usize, len: usize) -> Result<(), usize> {
     // SAFETY: plain data filled in by the query.
     let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { mem::VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
-    n != 0
-        && info.State == mem::MEM_COMMIT
-        && info.Type == mem::MEM_PRIVATE
-        && info.Protect == mem::PAGE_READWRITE
-        && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at.saturating_add(len)
+    if n == 0 || info.State != mem::MEM_COMMIT {
+        Err(DOWN_NOT_COMMITTED)
+    } else if info.Type != mem::MEM_PRIVATE {
+        Err(DOWN_NOT_PRIVATE)
+    } else if info.Protect != mem::PAGE_READWRITE {
+        Err(DOWN_NOT_READ_WRITE)
+    } else if (info.BaseAddress as usize).saturating_add(info.RegionSize) < at.saturating_add(len) {
+        Err(DOWN_ENDS_BEFORE)
+    } else {
+        Ok(())
+    }
 }
 
 fn hr<T>(result: &windows::core::Result<T>) -> String {
@@ -1526,8 +1648,8 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 
 /// Called once a second by the thread that submits, before a submission
 /// (`host::sweep`): with [`probe_level`], the probe at the first call, the
-/// census (on a thread of its own: it asks Windows about every copy) 30
-/// and 150 seconds later.
+/// census (on a thread of its own: it asks Windows about every copy) 30,
+/// 150 and 170 seconds later.
 pub(crate) fn tick() {
     if level() > 0 {
         say();
@@ -1557,6 +1679,8 @@ pub(crate) fn tick() {
     let due = match DONE.load(Ordering::Relaxed) {
         0 => now >= started + 30_000,
         1 => now >= started + 150_000,
+        // After the scene load's windows exist (stage 0 of in place).
+        2 => now >= started + 170_000,
         _ => false,
     };
     if due {
@@ -1682,15 +1806,60 @@ pub(crate) mod tests {
             let base = mem::VirtualAlloc(std::ptr::null(), 8 * K64, mem::MEM_RESERVE, mem::PAGE_NOACCESS).cast::<u8>();
             assert!(!base.is_null());
             assert!(!private_whole(base as usize, K64), "reserved only");
+            assert_eq!(private_whole_why(base as usize, K64), Err(DOWN_NOT_COMMITTED));
             mem::VirtualAlloc(base.cast(), 4 * K64, mem::MEM_COMMIT, mem::PAGE_READWRITE);
             assert!(private_whole(base as usize, 4 * K64));
             assert!(private_whole(base as usize + K64, 2 * K64));
             assert!(!private_whole(base as usize, 5 * K64), "reaches into the reserved half");
+            assert_eq!(private_whole_why(base as usize, 5 * K64), Err(DOWN_ENDS_BEFORE));
             let mut old = 0;
             mem::VirtualProtect(base.cast(), K64, mem::PAGE_READONLY, &mut old);
             assert!(!private_whole(base as usize, 2 * K64), "a guarded page");
+            assert_eq!(private_whole_why(base as usize, 2 * K64), Err(DOWN_NOT_READ_WRITE));
+            // A guard on a later block cuts the pages of the first one's state.
+            assert_eq!(private_whole_why(base as usize + K64, 3 * K64), Ok(()));
+            mem::VirtualProtect(base.add(2 * K64).cast(), K64, mem::PAGE_READONLY, &mut old);
+            assert_eq!(private_whole_why(base as usize + K64, 3 * K64), Err(DOWN_ENDS_BEFORE));
             mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
+            // A view of a section: committed, not private.
+            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            let section = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE, 0, K64 as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = mem::MapViewOfFile(section, mem::FILE_MAP_WRITE, 0, 0, K64);
+            assert!(!view.Value.is_null());
+            assert_eq!(private_whole_why(view.Value as usize, K64), Err(DOWN_NOT_PRIVATE));
+            mem::UnmapViewOfFile(view);
+            windows_sys::Win32::Foundation::CloseHandle(section);
         }
+    }
+
+    /// How a window's title memory is mapped, for the count of window bytes
+    /// copied: private, the pool's runs, single pages in one run of the
+    /// section or scattered, and the rest.
+    #[test]
+    fn windows_are_told_apart_by_how_their_memory_is_mapped() {
+        let mut views = BTreeMap::new();
+        let at = 0x7_6000_0000usize;
+        // The pool: two runs of pages, the second from elsewhere.
+        views.insert(at, (4 * K64, 9, 16 * K64 as u64));
+        views.insert(at + 4 * K64, (2 * K64, 9, 40 * K64 as u64));
+        // Single pages: three in one run of the section, then one from
+        // elsewhere, then a gap, then one more.
+        let pages = at + 16 * K64;
+        for (k, o) in [(0usize, 100usize), (1, 101), (2, 102), (3, 7)] {
+            views.insert(pages + k * K64, (K64, 9, (o * K64) as u64));
+        }
+        views.insert(pages + 5 * K64, (K64, 9, 8 * K64 as u64));
+        assert_eq!(mapped_in(&views, at - K64, K64), Mapped::Private);
+        assert_eq!(mapped_in(&views, at + K64, 2 * K64), Mapped::Pool);
+        assert_eq!(mapped_in(&views, at, 6 * K64), Mapped::Pool, "two runs of the pool");
+        assert_eq!(mapped_in(&views, pages + 10, 3 * K64 - 10), Mapped::Pages { run: true });
+        assert_eq!(mapped_in(&views, pages, 4 * K64), Mapped::Pages { run: false });
+        assert_eq!(mapped_in(&views, pages + 3 * K64, 3 * K64), Mapped::Other, "the gap");
+        assert_eq!(mapped_in(&views, at + 5 * K64, 2 * K64), Mapped::Other, "a hole after the pool");
+        // Pool and single pages side by side.
+        views.insert(at + 6 * K64, (K64, 9, 42 * K64 as u64));
+        assert_eq!(mapped_in(&views, at + 5 * K64, 2 * K64), Mapped::Other, "pool and a single page");
     }
 
     pub(crate) fn warp() -> Option<ID3D12Device> {

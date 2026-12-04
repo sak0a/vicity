@@ -4,7 +4,9 @@
 //! Other profiles keep the title's own console DLLs. The PC DLL holds
 //! several upscaler versions; the context is made with the one
 //! `VICTORY_FSR_VERSION` asks for ([`FsrVersion`]: the newest FSR 3.1 by
-//! default, `4` for FSR 4.1.2 where the card has it).
+//! default, `4` for the highest FSR 4.x where the card has it).
+//! `VICTORY_FSR_SHARPNESS` replaces the title's sharpening, and
+//! `VICTORY_FSR_DEBUG` turns on the SDK's checks ([`FsrDebug`]).
 //!
 //! Both builds have the same API (the FidelityFX SDK's, MIT): five functions
 //! over chains of descriptions, each starting with a type id and the next
@@ -347,8 +349,8 @@ pub enum FsrVersion {
     /// The newest FSR 3.1.x the SDK offers (`3`, `3.1`; the default), even
     /// where the card has FSR 4. Without one the run stops, said why.
     Fsr3_1,
-    /// FSR 4.1.2 where the SDK offers it for the card (`4`), otherwise the
-    /// newest 3.1 (said so).
+    /// The highest FSR 4.x the SDK offers for the card (`4`; a driver's
+    /// newer one included), otherwise the newest 3.1 (said so).
     Fsr4,
 }
 
@@ -378,24 +380,192 @@ impl FsrVersion {
     }
 }
 
+/// `VICTORY_FSR_SHARPNESS=<0..1>`: the sharpening each upscaling asks for
+/// in place of the title's (0: none; the SDK's scale, 1 the most). Unset or
+/// empty: the title's own values, as before. `None` for those; an invalid
+/// value is said and left out.
+pub fn parse_sharpness(value: Option<&str>) -> Result<Option<f32>, String> {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    match value.parse::<f32>() {
+        Ok(s) if (0.0..=1.0).contains(&s) => Ok(Some(s)),
+        _ => Err(format!("VICTORY_FSR_SHARPNESS={value}: expected 0 to 1 (0: no sharpening); the title's own is used")),
+    }
+}
+
+/// [`parse_sharpness`] of the environment, read once.
+fn sharpness() -> Option<f32> {
+    static SHARPNESS: OnceLock<Option<f32>> = OnceLock::new();
+    *SHARPNESS.get_or_init(|| {
+        parse_sharpness(std::env::var("VICTORY_FSR_SHARPNESS").ok().as_deref()).unwrap_or_else(|e| {
+            tracing::warn!("{e}");
+            None
+        })
+    })
+}
+
+/// The title's sharpening (the dispatch's first value, a C bool in its
+/// first byte, and the second, the sharpness) replaced by `sharpness`;
+/// 0 turns it off.
+fn apply_sharpness(settings: &mut [u32; 10], sharpness: f32) {
+    settings[0] = (settings[0] & !0xff) | u32::from(sharpness > 0.0);
+    settings[1] = sharpness.to_bits();
+}
+
+/// Upscalings between two lines of the dispatch settings
+/// (`VICTORY_FSR_DEBUG`): about 10 s at 30 fps.
+const DEBUG_EVERY: u64 = 300;
+/// `FFX_UPSCALE_ENABLE_DEBUG_CHECKING`, `FFX_UPSCALE_ENABLE_DEBUG_VISUALIZATION`
+/// (creation flags) and `FFX_UPSCALE_FLAG_DRAW_DEBUG_VIEW` (a dispatch's).
+const CREATE_DEBUG_CHECKING: u32 = 1 << 7;
+const CREATE_DEBUG_VISUALIZATION: u32 = 1 << 9;
+const DISPATCH_DRAW_DEBUG_VIEW: u32 = 1 << 0;
+
+/// `VICTORY_FSR_DEBUG`: the SDK's own checks of what the title gives the
+/// upscaler, to turn its jitter, motion-vector scale and sign, frame time
+/// and the rest from guessed into seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsrDebug {
+    /// Unset or `0`: none of it, at no cost.
+    Off,
+    /// `1`: the context made with the SDK's debug checker, its messages in
+    /// this log; the dispatch settings logged every [`DEBUG_EVERY`]
+    /// upscalings (and the first).
+    Checking,
+    /// `2`: as 1, and the upscaler's debug view drawn into the output.
+    View,
+}
+
+impl FsrDebug {
+    pub fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim).unwrap_or("") {
+            "" | "0" => Ok(Self::Off),
+            "1" => Ok(Self::Checking),
+            "2" => Ok(Self::View),
+            other => Err(format!(
+                "VICTORY_FSR_DEBUG={other}: expected 0, 1 (the SDK's checker, its messages in the log) or 2 (and its debug view); off"
+            )),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Checking => "the SDK's checker",
+            Self::View => "the SDK's checker and debug view",
+        }
+    }
+}
+
+/// [`FsrDebug::parse`] of the environment, read once.
+fn fsr_debug() -> FsrDebug {
+    static DEBUG: OnceLock<FsrDebug> = OnceLock::new();
+    *DEBUG.get_or_init(|| {
+        FsrDebug::parse(std::env::var("VICTORY_FSR_DEBUG").ok().as_deref()).unwrap_or_else(|e| {
+            tracing::warn!("{e}");
+            FsrDebug::Off
+        })
+    })
+}
+
+/// The SDK's messages (`ffxApiMessage`: its type, 0 an error and 1 a
+/// warning, and a NUL-terminated wide text) into this log; the first 1000.
+extern "C" fn sdk_message(kind: u32, text: *const u16) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let n = COUNT.fetch_add(1, Relaxed);
+    if n >= 1000 {
+        if n == 1000 {
+            tracing::warn!("FidelityFX: further messages of the SDK are not logged");
+        }
+        return;
+    }
+    let text = if text.is_null() {
+        String::new()
+    } else {
+        let mut len = 0;
+        // SAFETY: a NUL-terminated wide text the SDK keeps for the call;
+        // read up to its NUL, at most 4096 units.
+        while len < 4096 && unsafe { *text.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: the `len` units just read.
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) })
+    };
+    match kind {
+        0 => tracing::warn!(text = %text.trim_end(), "FidelityFX: the SDK reports an error (VICTORY_FSR_DEBUG)"),
+        _ => tracing::info!(kind, text = %text.trim_end(), "FidelityFX: the SDK reports (VICTORY_FSR_DEBUG)"),
+    }
+}
+
+/// With [`FsrDebug`] on, a line of what the upscaling gets, every
+/// [`DEBUG_EVERY`] upscalings from the first.
+fn log_dispatch(dispatch: &DispatchUpscale, output: [u32; 2], create_flags: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static UPSCALINGS: AtomicU64 = AtomicU64::new(0);
+    let n = UPSCALINGS.fetch_add(1, Relaxed);
+    if !n.is_multiple_of(DEBUG_EVERY) {
+        return;
+    }
+    let s = &dispatch.settings;
+    let float = |i: usize| f32::from_bits(s[i]);
+    let sharpening = s[0] & 0xff != 0;
+    let reset = s[4] & 0xff != 0;
+    tracing::info!(
+        upscaling = n,
+        render = ?dispatch.render_size,
+        output = ?output,
+        jitter = ?dispatch.jitter,
+        motion_vector_scale = ?dispatch.motion_scale,
+        frame_time_ms = float(2),
+        sharpening,
+        sharpness = float(1),
+        pre_exposure = float(3),
+        reset,
+        near = float(5),
+        far = float(6),
+        fov = float(7),
+        meters_per_unit = float(8),
+        flags = format_args!("{:#x}", s[9]),
+        create_flags = format_args!("{create_flags:#x}"),
+        "FidelityFX: dispatch settings (VICTORY_FSR_DEBUG)"
+    );
+}
+
 /// Select the PC provider before the title's import registry is
 /// initialized, of the version `VICTORY_FSR_VERSION` asks for.
 pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     let wanted = FsrVersion::requested()?;
     let (host, version) = load(dir, wanted)?;
+    let offered: Vec<String> = host.offered.iter().map(|(_, name)| name.clone()).collect();
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
-    if wanted == FsrVersion::Fsr4 && !is_fsr_4_1_2(&version) {
+    if wanted == FsrVersion::Fsr4 && fsr_4_version(&version).is_none() {
         tracing::warn!(
             version,
-            "FidelityFX: FSR 4 was asked for (VICTORY_FSR_VERSION=4) but the SDK offers this adapter no FSR 4.1.2; FSR 3.1 is used in its place (its picture differs from 4's)"
+            ?offered,
+            "FidelityFX: FSR 4 was asked for (VICTORY_FSR_VERSION=4) but the SDK offers this adapter no FSR 4.x; FSR 3.1 is used in its place (its picture differs from 4's)"
         );
     }
+    let rule = match wanted {
+        FsrVersion::Fsr4 => "the highest 4.x offered (driver-provided included), else the newest 3.1",
+        FsrVersion::Fsr3_1 => "the newest 3.1 offered",
+    };
     tracing::info!(
         folder = %dir.display(),
         asked = wanted.label(),
         version,
+        ?offered,
+        rule,
         "FidelityFX: selected PC upscaler (in place of the title's console FidelityFX)"
+    );
+    // The upscaler's own switches, read once here.
+    let sharpness = sharpness().map_or_else(|| "the title's".to_owned(), |s| format!("{s}"));
+    tracing::info!(
+        sharpness = %sharpness,
+        debug = fsr_debug().name(),
+        "FidelityFX: upscaler settings (VICTORY_FSR_SHARPNESS: 0 to 1, unset the title's own; VICTORY_FSR_DEBUG: 1 the SDK's checker with its messages in this log and the dispatch settings every {DEBUG_EVERY} upscalings, 2 also its debug view)"
     );
     victory_gpu::overlay::set_upscaler(format!("AMD FSR {version} (PC FidelityFX)"));
     // FSR frame generation, if asked for (VICTORY_FSR_FRAMEGEN): its DLL from
@@ -488,10 +658,33 @@ fn version_number(name: &str) -> &str {
     name.strip_prefix(['v', 'V']).unwrap_or(name)
 }
 
-fn is_fsr_4_1_2(name: &str) -> bool {
-    version_number(name)
-        .strip_prefix("4.1.2")
-        .is_some_and(|suffix| !suffix.starts_with(|c: char| c.is_ascii_digit()))
+/// A whole number at the start of `text`, and what follows it.
+fn leading_number(text: &str) -> Option<(u32, &str)> {
+    let digits = text.len() - text.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if digits == 0 {
+        return None;
+    }
+    Some((text[..digits].parse().ok()?, &text[digits..]))
+}
+
+/// An FSR 4 provider's minor and patch numbers (`4.1.2` → (1, 2), `4.0.3 *`
+/// → (0, 3), `4.2` → (2, 0)); `None` for any other version (`3.1.5`,
+/// `40.1`, `4.`).
+fn fsr_4_version(name: &str) -> Option<(u32, u32)> {
+    let (minor, rest) = leading_number(version_number(name).strip_prefix("4.")?)?;
+    let patch = rest.strip_prefix('.').and_then(leading_number).map_or(0, |(patch, _)| patch);
+    Some((minor, patch))
+}
+
+/// The highest FSR 4.x of those offered, driver-provided ones (named with a
+/// ` *` by some SDK builds) included; of equal versions the first listed.
+fn newest_4(offered: &[(u64, String)]) -> Option<usize> {
+    offered
+        .iter()
+        .enumerate()
+        .filter_map(|(at, (_, name))| fsr_4_version(name).map(|version| (version, std::cmp::Reverse(at))))
+        .max()
+        .map(|(_, std::cmp::Reverse(at))| at)
 }
 
 /// The SDK supplies the version id to put in the context creation chain.
@@ -562,15 +755,14 @@ fn newest_3_1(offered: &[(u64, String)]) -> Option<usize> {
 }
 
 /// The provider to ask for, of those the SDK offers for the adapter: for
-/// 3.1 the newest FSR 3.1 (even where the card has FSR 4); for 4, FSR 4.1.2
-/// where there is one, otherwise the newest 3.1 (which runs on any D3D12
+/// 3.1 the newest FSR 3.1 (even where the card has FSR 4); for 4, the
+/// highest FSR 4.x offered (a driver's newer one included: pinning the
+/// entry named 4.1.2 would fall to 3.1 once a driver or SDK offers 4.1.3 or
+/// 4.2 in its place), otherwise the newest 3.1 (which runs on any D3D12
 /// card; AMD offers 4 on few). Without one, what was offered is said.
 fn choose(offered: Vec<(u64, String)>, wanted: FsrVersion) -> Result<(u64, String), String> {
     let at = match wanted {
-        FsrVersion::Fsr4 => offered
-            .iter()
-            .position(|(_, name)| is_fsr_4_1_2(name))
-            .or_else(|| newest_3_1(&offered)),
+        FsrVersion::Fsr4 => newest_4(&offered).or_else(|| newest_3_1(&offered)),
         FsrVersion::Fsr3_1 => newest_3_1(&offered),
     };
     if let Some(at) = at {
@@ -583,7 +775,7 @@ fn choose(offered: Vec<(u64, String)>, wanted: FsrVersion) -> Result<(u64, Strin
             "the SDK offers this adapter no FSR 3.1 (offered: {names}); try VICTORY_FSR_VERSION=4 (play.ps1 -FsrVersion 4), or run without -Fsr3/-Fsr4K (VICTORY_FSR_4K) for the title's own upscaling"
         ),
         FsrVersion::Fsr4 => format!(
-            "the SDK offers this adapter neither FSR 4.1.2 nor FSR 3.1 (offered: {names}); run without -Fsr3/-Fsr4K (VICTORY_FSR_4K) for the title's own upscaling"
+            "the SDK offers this adapter neither FSR 4.x nor FSR 3.1 (offered: {names}); run without -Fsr3/-Fsr4K (VICTORY_FSR_4K) for the title's own upscaling"
         ),
     })
 }
@@ -644,6 +836,25 @@ extern "C" fn ffxCreateContext(
     }
     // SAFETY: an upscaler description, by its type.
     let mut upscale = Box::new(unsafe { desc.cast::<CreateUpscale>().read() });
+    // VICTORY_FSR_DEBUG: the SDK's checker, its messages to our log (in
+    // place of the title's callback, if it has one).
+    let asked_debug = fsr_debug();
+    if asked_debug != FsrDebug::Off {
+        let title_flags = upscale.flags;
+        let title_callback = upscale.message != 0;
+        upscale.flags |= CREATE_DEBUG_CHECKING;
+        if asked_debug == FsrDebug::View {
+            upscale.flags |= CREATE_DEBUG_VISUALIZATION;
+        }
+        upscale.message = sdk_message as *const () as usize;
+        tracing::info!(
+            title_flags = format_args!("{title_flags:#x}"),
+            flags = format_args!("{:#x}", upscale.flags),
+            title_callback,
+            debug = asked_debug.name(),
+            "FidelityFX: the upscaler is made with the SDK's checks (VICTORY_FSR_DEBUG); its messages go to this log"
+        );
+    }
     let mut backend = Box::new(Backend {
         header: Header {
             kind: HOST_BACKEND,
@@ -865,6 +1076,27 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     if changed {
         // (A C bool: its first byte, the reset of the history.)
         dispatch.settings[4] |= 1;
+    }
+    if let Some(sharpness) = sharpness() {
+        let title_sharpening = dispatch.settings[0] & 0xff != 0;
+        let title_sharpness = f32::from_bits(dispatch.settings[1]);
+        once!(
+            info,
+            title_sharpening,
+            title_sharpness,
+            sharpness,
+            "FidelityFX: the title's sharpening replaced (VICTORY_FSR_SHARPNESS; 0: none)"
+        );
+        apply_sharpness(&mut dispatch.settings, sharpness);
+    }
+    match fsr_debug() {
+        FsrDebug::Off => {}
+        asked_debug => {
+            if asked_debug == FsrDebug::View {
+                dispatch.settings[9] |= DISPATCH_DRAW_DEBUG_VIEW;
+            }
+            log_dispatch(&dispatch, output_size, create.flags);
+        }
     }
     let list = dispatch.list.cast::<Object>().cast_const();
     victory_gpu::external::record(list, |list| {
@@ -1137,20 +1369,35 @@ mod tests {
         names.iter().zip(1..).map(|(name, id)| (id, name.to_string())).collect()
     }
 
-    /// Asked for 4: FSR 4.1.2 where the SDK offers it; otherwise the newest
-    /// 3.1, which is what a card without FSR 4 is offered; with neither,
-    /// said so.
+    /// Asked for 4: the highest FSR 4.x the SDK offers (a driver's included);
+    /// otherwise the newest 3.1, which is what a card without FSR 4 is
+    /// offered; with neither, said so.
     #[test]
-    fn asked_for_4_the_provider_is_4_1_2_or_else_the_newest_3_1() {
+    fn asked_for_4_the_provider_is_the_highest_4_or_else_the_newest_3_1() {
         let four = |names: &[&str]| choose(offered(names), FsrVersion::Fsr4);
+        // What SDK 2.4.0 offers the RX 9070 XT (gate logs).
+        assert_eq!(four(&["4.1.2", "3.1.6", "2.3.4"]), Ok((1, "4.1.2".into())));
         assert_eq!(four(&["3.1.5", "4.1.2", "2.3.4"]), Ok((2, "4.1.2".into())));
         assert_eq!(four(&["4.1.2 (ML)", "3.1.5"]), Ok((1, "4.1.2 (ML)".into())));
         assert_eq!(four(&["2.3.4", "3.1.4", "3.1.5"]), Ok((3, "3.1.5".into())));
         assert_eq!(four(&["3.1.10", "3.1.9"]), Ok((1, "3.1.10".into())));
-        // Other versions are not taken for either.
-        assert_eq!(four(&["4.1.20", "3.1.5", "3.10.0"]), Ok((2, "3.1.5".into())));
-        let none = four(&["2.3.4", "4.0.3"]).unwrap_err();
-        assert!(none.contains("2.3.4, 4.0.3") && none.contains("-Fsr4K"), "{none}");
+        // A newer 4 than 4.1.2, from the driver or a later SDK, is taken.
+        assert_eq!(four(&["4.1.2", "4.1.3 *", "3.1.6"]), Ok((2, "4.1.3 *".into())));
+        assert_eq!(four(&["4.1.9", "4.2", "3.1.6"]), Ok((2, "4.2".into())));
+        assert_eq!(four(&["4.1.20", "3.1.5", "4.1.3"]), Ok((1, "4.1.20".into())));
+        assert_eq!(four(&["4.0.3", "4.1.2", "4.0.2"]), Ok((2, "4.1.2".into())));
+        // An older 4 alone is still FSR 4.
+        assert_eq!(four(&["2.3.4", "4.0.3"]), Ok((2, "4.0.3".into())));
+        // Of equal versions the first listed.
+        assert_eq!(four(&["4.1.2", "4.1.2 *"]), Ok((1, "4.1.2".into())));
+        // Not FSR 4.
+        assert_eq!(four(&["40.1.0", "3.1.5", "3.10.0", "4."]), Ok((2, "3.1.5".into())));
+        assert_eq!(fsr_4_version("FSR 4.1.2"), Some((1, 2)));
+        assert_eq!(fsr_4_version("v4.2"), Some((2, 0)));
+        assert_eq!(fsr_4_version("4.1.3 *"), Some((1, 3)));
+        assert_eq!(fsr_4_version("3.1.5"), None);
+        let none = four(&["2.3.4", "3.10.0"]).unwrap_err();
+        assert!(none.contains("2.3.4, 3.10.0") && none.contains("-Fsr4K") && none.contains("4.x"), "{none}");
         assert!(four(&[]).unwrap_err().contains("nothing"));
         assert_eq!(fsr_3_1_patch("3.1.5"), Some(5));
         assert_eq!(fsr_3_1_patch("3.1.5-beta"), Some(5));
@@ -1189,6 +1436,31 @@ mod tests {
         for v in ["2", "3.0", "5", "quality", "3.1.5"] {
             assert!(FsrVersion::parse(Some(v)).unwrap_err().contains("expected 3"), "{v:?}");
         }
+    }
+
+    #[test]
+    fn the_sharpness_and_debug_switches() {
+        assert_eq!(parse_sharpness(None), Ok(None));
+        assert_eq!(parse_sharpness(Some(" ")), Ok(None));
+        assert_eq!(parse_sharpness(Some("0")), Ok(Some(0.0)));
+        assert_eq!(parse_sharpness(Some(" 0.5 ")), Ok(Some(0.5)));
+        assert_eq!(parse_sharpness(Some("1")), Ok(Some(1.0)));
+        for v in ["1.5", "-0.1", "NaN", "inf", "sharp"] {
+            assert!(parse_sharpness(Some(v)).unwrap_err().contains("expected 0 to 1"), "{v:?}");
+        }
+        // The title's values replaced; the padding after the bool kept.
+        let mut settings = [0xabcd_ef00, 0.2f32.to_bits(), 33.3f32.to_bits(), 0, 0, 0, 0, 0, 0, 0];
+        apply_sharpness(&mut settings, 0.7);
+        assert_eq!((settings[0], f32::from_bits(settings[1])), (0xabcd_ef01, 0.7));
+        apply_sharpness(&mut settings, 0.0);
+        assert_eq!((settings[0], f32::from_bits(settings[1])), (0xabcd_ef00, 0.0));
+        assert_eq!(f32::from_bits(settings[2]), 33.3, "the frame time stays");
+        assert_eq!(FsrDebug::parse(None), Ok(FsrDebug::Off));
+        assert_eq!(FsrDebug::parse(Some("0")), Ok(FsrDebug::Off));
+        assert_eq!(FsrDebug::parse(Some(" 1 ")), Ok(FsrDebug::Checking));
+        assert_eq!(FsrDebug::parse(Some("2")), Ok(FsrDebug::View));
+        assert!(FsrDebug::parse(Some("yes")).unwrap_err().contains("expected 0, 1"));
+        assert_eq!((CREATE_DEBUG_CHECKING, CREATE_DEBUG_VISUALIZATION, DISPATCH_DRAW_DEBUG_VIEW), (0x80, 0x200, 1));
     }
 
     /// Frame generation gets the upscaling's depth, motion vectors, frame

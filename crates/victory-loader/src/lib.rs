@@ -42,9 +42,11 @@ pub mod settings_hook;
 pub mod stream_pump;
 pub mod submit_merge;
 pub mod title_quality;
-#[cfg(all(windows, feature = "diagnostics"))]
+// (In any build: `VICTORY_PROFILE` samples the release build too, nothing
+// started without it.)
+#[cfg(windows)]
 mod profile;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod stacks;
 #[cfg(windows)]
 mod threads;
@@ -66,14 +68,14 @@ pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
 #[cfg(windows)]
-pub use minidump::{watch_for_hangs, write_dumps_to};
+pub use minidump::{report_hangs_with, watch_for_hangs, write_dumps_to};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub use profile::profile_on_schedule;
 #[cfg(windows)]
 pub use threads::{disable_thread_calls, set_before_thread_shutdown};

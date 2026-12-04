@@ -258,8 +258,11 @@ pub(crate) fn settle() {
             Some((own, _)) if part == Part::Lane => own,
             _ => &helpers,
         };
+        // (No sets, where the processors are all alike and the thread asked
+        // with `alike_note`: any processor.)
+        let at = if sets.is_empty() && alike_note() { null } else { sets.as_ptr() };
         // SAFETY: a handle kept open, and the system's own set ids.
-        unsafe { SetThreadSelectedCpuSets(thread as _, sets.as_ptr(), sets.len() as u32) };
+        unsafe { SetThreadSelectedCpuSets(thread as _, at, sets.len() as u32) };
         // (A thread beside the frame keeps what it has.)
         if part != Part::Beside {
             // SAFETY: as above.
@@ -321,8 +324,9 @@ fn ask(what: &str, from: u32) {
         // change while the title runs, and `settle` follows it)
         (fast_sets(&sets, false), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
+    // All alike (or nothing known): nothing to ask for. With `alike_note`
+    // the thread is still told its priority.
+    if fast.is_empty() && !alike_note() {
         return;
     }
     // SAFETY: our own thread; the handle stays open.
@@ -331,9 +335,45 @@ fn ask(what: &str, from: u32) {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
         return;
     }
-    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, part_of(what)));
+    let part = part_of(what);
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, part));
     settle();
-    tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    if fast.is_empty() {
+        let priority = if part == Part::Beside { "left as it is".to_string() } else { priority_of(part, lane_priority()).to_string() };
+        tracing::info!(
+            what,
+            of,
+            priority = %priority,
+            "the processors are all alike: the thread is told its priority only, any processor (VICTORY_CORES_ALIKE_NOTE=1, \
+             VICTORY_LANE_PRIORITY)"
+        );
+    } else {
+        tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+    }
+}
+
+/// Whether a thread that asks for the fast cores is still told its priority
+/// where the processors are all alike (`VICTORY_CORES_ALIKE_NOTE=1`; off:
+/// as before, such a thread asks nothing, and `VICTORY_LANE_PRIORITY` does
+/// nothing there). After `origin` pull request 9: on a processor whose cores
+/// are all alike (a 14-core Xeon E5 v4) the submitting thread and its
+/// helpers stayed under the title's job workers, which run at "highest".
+/// Read once.
+fn alike_note() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_CORES_ALIKE_NOTE").is_some_and(|v| v == "1");
+        tracing::info!(
+            "where the processors are all alike (VICTORY_CORES_ALIKE_NOTE={}): {}",
+            u8::from(on),
+            if on {
+                "our threads that ask for the fast cores are told their priority, on any processor"
+            } else {
+                "our threads ask nothing, as before"
+            }
+        );
+        on
+    })
 }
 
 /// Whether the title's threads run on any processor (`VICTORY_TITLE_FREE=1`;

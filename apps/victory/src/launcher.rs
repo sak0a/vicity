@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use choices::Choices;
+use victory_hle::modules::gameinput::controls::Controls;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -689,6 +690,21 @@ fn keep(c: &Choices) -> Result<()> {
     std::fs::create_dir_all(&home)?;
     std::fs::write(home.join("launcher.txt"), c.own())?;
     std::fs::write(home.join("overlay.txt"), c.menu(&read("overlay.txt")))?;
+    Ok(())
+}
+
+/// The keyboard and mouse controls, in the file the game reads when it
+/// starts (`%LOCALAPPDATA%\revictory\controls.txt`; a script run's
+/// `VICTORY_CONTROLS` is not the launcher's).
+fn kept_controls() -> Controls {
+    home().map(|h| choices::read_controls(&h.join("controls.txt"))).unwrap_or_default()
+}
+
+/// Keeps the controls (other lines of the file stay).
+fn keep_controls(c: &Controls) -> Result<()> {
+    let home = home()?;
+    std::fs::create_dir_all(&home)?;
+    choices::write_controls(&home.join("controls.txt"), c)?;
     Ok(())
 }
 

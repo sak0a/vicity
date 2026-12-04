@@ -37,7 +37,7 @@ const BEFORE: [u32; 4] = [1, 2, 3, 4];
 
 /// How the program names the nodes' memory.
 #[derive(Clone, Copy, PartialEq)]
-enum Descriptor {
+pub(super) enum Descriptor {
     /// The buffer's descriptor from the table.
     Table,
     /// Numbers, as the title builds it: dwords 0 and 1 (the base address
@@ -48,12 +48,12 @@ enum Descriptor {
 
 /// The descriptor the title builds for the 64-bit form: the whole address
 /// space, sorted boxes, barycentrics returned.
-const WHOLE: Descriptor = Descriptor::Numbers(0, bvh::BOX_SORT);
+pub(super) const WHOLE: Descriptor = Descriptor::Numbers(0, bvh::BOX_SORT);
 
 /// The program: per thread, the record's twelve operand dwords in v1-v12,
 /// the instruction's result in v13-v16 (under a lane mask of the threads
 /// whose record says so), stored to the UAV at 16 bytes a thread.
-fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
+pub(super) fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
     let mut w = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202,
@@ -115,7 +115,7 @@ fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
     w
 }
 
-fn native(words: &[u32]) -> NativeProgram {
+pub(super) fn native(words: &[u32]) -> NativeProgram {
     let table = |kind, at| UsedResource {
         kind,
         root: RootType::Table,
@@ -194,6 +194,8 @@ pub(super) fn build_compute_shader(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        loop_limits: super::reported_loop_limits(HwStage::Cs, &lowered.loop_limits),
+        ray_queries: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -307,6 +309,20 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
     empty[1] = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
     let ids3 = [0x105, bvh::NONE, 0x304, 0x400];
     box_nodes.push((s.add(nodes::box32(ids3, empty), 32), 5));
+    // Present children whose boxes are inverted ([`bvh::inverted_miss`]):
+    // on x, and on every axis with infinite bounds; then on y alone and z
+    // alone (nodes after ProjectLeonida/mandy PR #3036).
+    let mut turned = lined;
+    turned[0] = [31.0, -1.0, -1.0, 29.0, 1.0, 1.0];
+    let (up, down) = (f32::INFINITY, f32::NEG_INFINITY);
+    turned[2] = [up, up, up, down, down, down];
+    box_nodes.push((s.add(nodes::box32(ids, turned), 32), 5));
+    box_nodes.push((s.add(nodes::box16(ids, turned), 16), 4));
+    let mut alone = lined;
+    alone[1] = [9.0, 1.0, -1.0, 11.0, -1.0, 1.0];
+    alone[3] = [19.0, -1.0, 1.0, 21.0, 1.0, -1.0];
+    box_nodes.push((s.add(nodes::box32(ids, alone), 32), 5));
+    box_nodes.push((s.add(nodes::box16(ids, alone), 16), 4));
     // Random boxes.
     for n in 0..6 {
         let boxes: [[f32; 6]; 4] = std::array::from_fn(|_| {
@@ -869,4 +885,117 @@ fn mask_operations_on_a_joined_number_give_the_number() {
     if ran == 0 {
         eprintln!("not run on a device; lowered only");
     }
+}
+
+/// `program`'s 32-bit node test (nodes from the table) with a scalar loop
+/// of three iterations: around the node test (`around_test`), or around an
+/// add in its place, with the node test before the loop (`keep_test`) or
+/// gone.
+pub(super) fn looped(around_test: bool, keep_test: bool) -> Vec<u32> {
+    const TEST: u32 = 0xF198_9F07;
+    let words = program(false, Descriptor::Table);
+    let at = words.iter().position(|&w| w == TEST).expect("the node test");
+    let test = &words[at..at + 5];
+    let body: Vec<u32> = if around_test {
+        test.to_vec()
+    } else {
+        vec![0x4A1A_1B01] // v_add_nc_u32 v13, v1, v13
+    };
+    let mut out = words[..at].to_vec();
+    if keep_test && !around_test {
+        out.extend(test);
+    }
+    out.push(0xBE95_0383); // s_mov_b32 s21, 3
+    out.extend(&body);
+    out.extend([
+        0x8095_8115, // s_sub_u32 s21, s21, 1
+        0xBF07_8015, // s_cmp_lg_u32 s21, 0
+    ]);
+    // s_cbranch_scc1 to the body's first word
+    let back = -(body.len() as i32 + 3);
+    out.push(0xBF85_0000 | (back as u32 & 0xFFFF));
+    out.extend(&words[at + 5..]);
+    out
+}
+
+/// `words` lowered (validated when the validator is there), and the
+/// translation.
+fn lowered(words: &[u32]) -> (lower::Lowered, HostShader) {
+    let native = native(words);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("tracked");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let parts = lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    };
+    let l = lower::lower(&parts).expect("lowers");
+    let (shader, _) = build_compute_shader(&native).expect("lowers and validates");
+    (l, shader)
+}
+
+/// A loop that walks a structure (the node test in it) stops at the
+/// traversal limit (`VICTORY_BVH_LOOP_LIMIT`, 256 unset); a loop of a
+/// program without the node test, and one beside the node test, keep the
+/// compute limit (4,096).
+#[test]
+fn a_loop_around_the_node_test_has_the_traversal_limit() {
+    let compute = lower::iteration_limit(super::loop_limit(), false, false, None);
+    let traversal = super::traversal_loop_limit();
+    if super::loop_limit() == lower::LOOP_LIMIT && std::env::var_os("VICTORY_BVH_LOOP_LIMIT").is_none() {
+        assert_eq!((compute, traversal), (4096, 256));
+    }
+    for (around, keep, want, what) in [
+        (true, true, traversal, "around the node test"),
+        (false, false, compute, "in a program without the node test"),
+        (false, true, compute, "beside the node test"),
+    ] {
+        let (l, shader) = lowered(&looped(around, keep));
+        assert_eq!(l.loop_limits, [want], "a loop {what}");
+        assert!(!shader.root_uavs.contains(&super::SLOT_LOOP_CUTS), "{what}");
+    }
+}
+
+/// With the lanes a loop limit stops counted (`VICTORY_RT_STAMPS` in a
+/// diagnostics build), a program that runs the node test adds them up
+/// through its own root UAV, whichever of its loops stopped them; other
+/// programs do not.
+#[test]
+fn the_lanes_a_loop_limit_stops_are_counted_in_programs_with_the_node_test() {
+    lower::TEST_COUNT_CUTS.set(true);
+    let counted = [(true, true), (false, false), (false, true)].map(|(around, keep)| {
+        let (_, shader) = lowered(&looped(around, keep));
+        shader.root_uavs.contains(&super::SLOT_LOOP_CUTS)
+    });
+    lower::TEST_COUNT_CUTS.set(false);
+    assert_eq!(counted, [true, false, true]);
+}
+
+/// With every compute program's cut lanes counted (`VICTORY_LOOP_CUTS` in a
+/// diagnostics build), a program with a plain loop and no node test adds
+/// them up through its own root UAV and says its loop's limit; a program
+/// without a loop declares no counter. Without the switch neither.
+#[test]
+fn every_compute_program_with_a_loop_counts_its_cut_lanes_when_asked() {
+    let compute = lower::iteration_limit(super::loop_limit(), false, false, None);
+    let plain = looped(false, false);
+    let without = program(false, Descriptor::Table);
+    let counter = |s: &HostShader| s.root_uavs.contains(&super::SLOT_LOOP_CUTS);
+    lower::TEST_COUNT_LOOP_CUTS.set(true);
+    let (_, looping) = lowered(&plain);
+    let (_, straight) = lowered(&without);
+    lower::TEST_COUNT_LOOP_CUTS.set(false);
+    assert!(counter(&looping));
+    assert_eq!(looping.loop_limits, [compute]);
+    assert!(!counter(&straight) && straight.loop_limits.is_empty());
+    let (_, looping) = lowered(&plain);
+    assert!(!counter(&looping) && looping.loop_limits.is_empty());
 }

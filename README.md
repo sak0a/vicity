@@ -140,11 +140,12 @@ explained at the bottom; `Enter` plays, `Esc` closes.
 | Part | What is in it |
 |---|---|
 | **Game** | Where the game is. Found by itself if `victory.exe` is in its folder |
-| **Picture** | Upscaler and profile, FSR version, frame generation and which FSR makes it, frame cap, Series X or S, borderless, ray tracing |
+| **Picture** | Upscaler and profile, FSR version, frame generation and which FSR makes it, frame cap, Series X or S, borderless, ray tracing, FSR output (4K or 1440p) |
 | **Performance** | The fast renderer, larger streaming limits and software page table (all recommended), the log |
 | **Safe settings**, **Defaults** | The first thing to try when something is wrong; everything as recommended |
 | **Translate**, **Warm used**, **Warm all** | Shaders and pipelines ahead of time, in a window of their own. **Translate and warm before playing** does the first two before every start |
 | **More** | Any other setting, `VICTORY_NAME=value` with `;` between several. These win over the rest |
+| **Controls** | Keyboard and mouse ([Controls](#controls)): click a row, then press a key or mouse button for it (right-click a row to add an extra key, middle-click to put its default back; `Esc` cancels, `Delete` keeps only the first key), mouse sensitivity, invert Y, mouse look, **Reset controls**. Saved at once |
 | **Logs** | Opens `%LOCALAPPDATA%\revictory\logs`. What the game's process printed is in `launcher-output.txt` there |
 
 The window hides while the game runs and comes back with its exit code. The FSR profile
@@ -152,6 +153,58 @@ and version, frame generation and the cap are shared with the menu in the game (
 the rest is kept in `%LOCALAPPDATA%\revictory\launcher.txt`. All other commands
 (`victory run`, `shaders`, `warm`, ...) work as before. Settings left over in the
 environment are not passed on, as with the script.
+
+## Controls
+
+The game sees one Xbox pad. A controller drives it, and so do the keyboard and mouse,
+always, with the game's own pad layout on foot put on PC keys:
+
+| Pad (on foot) | Keys |
+|---|---|
+| Left stick (move) | `W` `A` `S` `D` |
+| Right stick (look) | the mouse, or `I` `J` `K` `L` |
+| A (jump / climb) | `Space`, `Enter` |
+| B (crouch) | `C`, `Left Ctrl`, `Backspace` |
+| X (melee) | `R` |
+| Y (interact) | `E` |
+| LB (holster) / RB (cover) | `Tab` / `Q` |
+| LT (aim) / RT (shoot) | right / left mouse button |
+| L3 (run) / R3 (look behind) | `Left Shift` / middle mouse button, `V` |
+| View (map) / Menu (pause) | `M` / `Esc` |
+| D-pad | arrow keys |
+
+`Enter` and `Backspace` are there for the game's menus (confirm, back). **Mouse look:** click
+(left, right or middle) in the game's window and the mouse turns the camera: the cursor hides and
+stays in the window, and that click presses nothing. `Esc` (or a key bound to Menu), `F1` (the
+overlay's menu), `Alt`+`Tab` or any other window in front gives the cursor back; click again to go
+on. The mouse buttons only count while mouse look has the cursor.
+
+The launcher's **Controls** tab changes them; they are kept in
+`%LOCALAPPDATA%\revictory\controls.txt`, which the game reads when it starts (also
+without the launcher; `VICTORY_CONTROLS` names another file). One line per pad input,
+up to three keys with `,` between, an empty value for none, `#` for comments; lines it
+does not know are left as they are:
+
+```text
+a=Space,Enter
+b=C,LCtrl,Backspace
+rt=Mouse1
+move_up=W
+mouse_sens=1.0
+invert_y=0
+mouse_look=1
+```
+
+Names: `a b x y lb rb lt rt l3 r3 view menu up down left right`, `move_up/down/left/right`,
+`look_up/down/left/right`; a name missing keeps its default. Keys: letters, digits, `F2`-`F12`
+(`F1` opens the overlay's menu and cannot be bound; `F3`, `F6`-`F9`, `F11` and `F12` can do
+things of ours too), `Space Enter Esc Tab Backspace`, `Shift LShift RShift Ctrl LCtrl RCtrl
+Alt LAlt RAlt CapsLock`, `Up Down Left Right Insert Delete Home End PgUp PgDn`,
+`Numpad0`-`Numpad9`, `Grave Minus Equals LBracket RBracket Backslash Semicolon Apostrophe
+Comma Period Slash`, `Mouse1`-`Mouse5` (left, right, middle, back, forward). A key that is no
+key name keeps that binding's default (the log says so). `mouse_sens` is 0.1 to 5 (1 as
+before there was a setting). `mouse_look=0` leaves the cursor alone; the mouse buttons then
+count from clicks in the window.
 
 ## Script options
 
@@ -167,10 +220,12 @@ the game was set to last.
 | `-NoSoftPages` | The 2026-11-27 11:55 streaming path instead of the software page table ([Streaming](#streaming)) |
 | `-NoFast`, `-NoStream` | Leave out the renderer switches or the raised streaming limits |
 | `-RayTracing` | The title's own ray-traced lighting ([Ray tracing](#ray-tracing)) |
-| `-Fsr3 quality\|balanced\|performance` | AMD's PC FSR 3.1 upscaler ([FSR](#amd-fsr-upscaling-and-frame-generation)) |
-| `-Fsr4K <profile> -FsrVersion 4` | FSR 4 where the card has it |
+| `-Fsr3 nativeaa\|quality\|balanced\|performance` | AMD's PC FSR 3.1 upscaler ([FSR](#amd-fsr-upscaling-and-frame-generation)); `native` is `nativeaa` |
+| `-Fsr4K <profile> -FsrVersion 4` | The highest FSR 4.x the card is offered |
+| `-Output 2560x1440` | With `-Fsr3`/`-Fsr4K`: FSR upscales to 1440p, the swap chain's size (default `3840x2160`) |
 | `-FrameGen` | With `-Fsr3`/`-Fsr4K`: AMD's FSR frame generation |
-| `-Borderless` | Full-screen window without a frame, the picture at its own size in the middle (black sides on a wider screen) |
+| `-Borderless` | Window without a frame over a whole monitor of the rendering adapter, at its size; the picture at its own size in the middle (black sides on a larger screen, pixel for pixel on one of its size) |
+| `-Tearing` | Frames shown when presented, not at the next refresh (for a variable-refresh screen; `VICTORY_TEARING=1`) |
 | `-Build release` | Runs `target\release\victory.exe` instead of `target\diag` |
 | `-Victory <path>` | Runs another `victory.exe` with the same settings (to compare builds) |
 | `-Shaders`, `-Warm`, `-WarmAll` | Prepare shaders and pipelines instead of playing ([Quick start](#quick-start)) |
@@ -183,13 +238,21 @@ Useful settings for `-More`:
 |---|---|
 | `VICTORY_FRAME_INTERVAL_MS = '0'` | Uncapped (`'16.667'` caps at 60); also live in the menu, which keeps it for later runs |
 | `VICTORY_FRAMEGEN_VERSION = '3'` | Frame generation by FSR 3.1 instead of FSR 4 |
+| `VICTORY_FRAMEGEN_CAMERA = '0'`, `VICTORY_FRAMEGEN_CUTS = '0'` | Frame generation with the fixed camera of before, or without its own camera cut detection (both on by default; see "Frame generation" below) |
+| `VICTORY_FRAMEGEN_PACING = 'b'` | AMD's "tuning set B" for frame generation's pacing (default: AMD's own defaults; more values below) |
+| `VICTORY_FSR_SHARPNESS = '0.5'` | FSR's sharpening, 0 (off) to 1, in place of the title's (unset: the title's) |
+| `VICTORY_FSR_DEBUG = '1'` | FSR's debug checking, the SDK's messages in the log, and a "dispatch settings" line every 300 upscalings; `'2'` also draws FSR's debug view |
+| `VICTORY_TEARING = '1'` | As `-Tearing` (default `0`) |
 | `VICTORY_TEXTURES_AT_ONCE = '0'`, `VICTORY_MOVED_LEVELS = '0'`, `VICTORY_SWEEP_FIRST = '0'` | Turn off the fixes of 2026-11-29 (gray textures, late scene data), to compare |
 | `VICTORY_SUBMIT_PREP = '1'` | Experimental: work prepared when the title submits it. No gain measured yet |
 | `VICTORY_AMBIENT = '0'` | Turns off the lighting stand-in (the title's own indirect light only) |
 | `VICTORY_REFLECT_STANDIN = '0'` | Turns off the reflection stand-in |
 | `VICTORY_STARTUP_CARD = '1'` | Shows the startup progress card (off by default) |
-| `VICTORY_KBM_GTA = '1'` | PC-style keyboard and mouse on the stand-in pad: `F2` or `` ` `` toggles mouse look. Sensitivity: `VICTORY_MOUSE_SENS`; invert: `VICTORY_MOUSE_INVERT_Y = '1'` |
-| `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Picks a GPU by index or part of its name (hybrid-graphics PCs) |
+| `VICTORY_CONTROLS = 'D:\keys.txt'` | Another [controls](#controls) file than `%LOCALAPPDATA%\revictory\controls.txt`. `VICTORY_MOUSE_SENS = '1.5'` and `VICTORY_MOUSE_INVERT_Y = '1'` go over its mouse settings. (`VICTORY_KBM_GTA` is no longer needed: the PC layout and mouse look are always on) |
+| `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Picks a GPU by index or part of its name (hybrid-graphics PCs); a number that is no adapter's index is read as part of a name (`'9070'`). `victory adapters` lists them, the one a run would take, and which owns the desktop's output: render on the adapter your display is connected to ([docs/gate.md](docs/gate.md)) |
+| `VICTORY_INPUT_RECORD = 'D:\runs\pad.txt'`, `VICTORY_INPUT_PLAY = 'D:\runs\pad.txt'` | Records the pad the title is given, or plays such a recording back; `F12` stops playing ([docs/input-scripts.md](docs/input-scripts.md)) |
+| `VICTORY_INPUT_SCRIPT = '5: START; [play]; 2-5: LS=0,1'` | A timed script (or its file): times from the first present, or after `[play]` from when gameplay is first drawn |
+| `VICTORY_INPUT_AUTOADVANCE = 'A,3'` | Taps the button every 3 s until gameplay is drawn, to get through the start screens (`VICTORY_INPUT_PLAY_DRAWS` sets what counts as gameplay) |
 
 Every `VICTORY_…` setting is described in a comment where the code reads it.
 
@@ -264,17 +327,27 @@ scripts set the folder in `victory-settings.cmd`.
 ```powershell
 .\scripts\play.ps1 -Exe <exe> -Log -Fsr3 quality
 .\scripts\play.ps1 -Exe <exe> -Log -Fsr3 quality -FrameGen
+.\scripts\play.ps1 -Exe <exe> -Log -Fsr4K nativeaa -FsrVersion 4 -Output 2560x1440 -Borderless -Tearing
 ```
 
-| Profile | The game renders | Output |
+| Profile | The game renders (4K output) | The game renders (`-Output 2560x1440`) |
 |---|---|---|
-| `quality` | 2560×1440 | 3840×2160 |
-| `balanced` | 2258×1270 | 3840×2160 |
-| `performance` | 1920×1080 | 3840×2160 |
+| `nativeaa` | 3840×2160 | 2560×1440 |
+| `quality` | 2560×1440 | 1706×960 |
+| `balanced` | 2258×1270 | 1505×847 |
+| `performance` | 1920×1080 | 1280×720 |
+
+The output is 3840×2160 by default, as on the console. With `-Output 2560x1440`
+(`VICTORY_OUTPUT`) FSR upscales to 1440p and the swap chain is 1440p: the game is given
+Series S's video settings for it (its menus drawn at 4K and scaled, as Series S does for
+its 1080p output; with Series X's the HUD comes out 1.5 times too big), and the display
+mode it is told stays 3840×2160. Only these two sizes are taken with the PC upscaler. The
+game may keep the size in its saved settings: back them up before trying it.
 
 **Version:** `-Fsr3` uses the newest FSR 3.1 the DLL offers, even on a card with FSR 4.
-`-Fsr4K <profile> -FsrVersion 4` uses FSR 4.1.2 where AMD's SDK offers it for the card,
-FSR 3.1 otherwise. The log names the version it picked ("selected PC upscaler").
+`-Fsr4K <profile> -FsrVersion 4` uses the highest FSR 4.x offered for the card (the
+driver's own included), FSR 3.1 otherwise. The log's "selected PC upscaler" line names
+what was offered and what was taken.
 
 **What changes while playing** (`F1` → Game Settings, and Runtime for the cap), in a run
 started with the PC upscaler:
@@ -303,9 +376,30 @@ is in most busy places now, the frame rate stays the same.
 - Needs `-Fsr3` or `-Fsr4K` (it takes the PC upscaler's depth and motion vectors) and the
   frame-generation DLL; without the DLL the log names the file and the run only upscales.
 - Made by FSR 4 where the card has it, otherwise by 3.1 (`VICTORY_FRAMEGEN_VERSION=3`:
-  always). `VICTORY_FRAMEGEN_DEBUG=1` shows AMD's debug view.
+  always). `VICTORY_FRAMEGEN_DEBUG=1` shows AMD's debug view; `2` shows marks where
+  its history starts anew (camera cuts), tear lines and pacing lines instead (FSR 4 has no
+  debug view).
 - The game's HUD is kept out of interpolation (`VICTORY_FRAMEGEN_HUDLESS`, on), so text
   and the minimap don't smear.
+- FSR 4 is given the game's camera (position and direction), read from the game's
+  velocity pass each frame, and a meters scale of 1 (`VICTORY_FRAMEGEN_CAMERA`, on; `0`:
+  the fixed camera of before). A frame where the camera jumps (more than
+  `VICTORY_FRAMEGEN_CUT_METERS`, default 2, plus 80 m/s of movement; or a turn of more than
+  `VICTORY_FRAMEGEN_CUT_DEGREES`, default 30, plus 360°/s; or the field of view changing
+  by more than a quarter) restarts frame generation's history, so no frame is made from
+  the two sides of a cut (`VICTORY_FRAMEGEN_CUTS`, on; `0`: only the game's own resets).
+  The log says each cut ("camera cut, history reset", the first 300).
+- `VICTORY_FRAMEGEN_PACING` tunes how FFX's swap chain paces the frames; unset it is
+  AMD's default. `b` is AMD's "tuning set B" (safety margin 0.01 ms, variance factor 0.3),
+  for a frame rate that stays low after a heavy scene. After it, comma separated:
+  `safety_margin_ms=<ms>`, `variance=<0..1>`, `hybrid_spin=1` (the pacing sleeps
+  instead of spinning; `hybrid_spin_time=<n>` sets how long it still spins),
+  `fence_wait=1` (it waits on the card's fence instead of spinning). Example:
+  `-More @{ VICTORY_FRAMEGEN_PACING = 'b,fence_wait=1' }`. The log says the values once.
+- Every 10 seconds the "frame generation: N of M frames generated" line also says the
+  time per real frame in the prepare pass, the configuration, the HUD-less copy and the
+  present (and in the generation inside it), how many presents took more than 2 ms,
+  and where the camera came from.
 - It adds about one frame of latency.
 - For even pacing, cap the game at half the display's refresh, e.g.
   `-More @{ VICTORY_FRAME_INTERVAL_MS = '16.667' }` on 120 Hz (the default cap is 30).
@@ -403,7 +497,8 @@ picture, what ran in it and what happened meanwhile. `VICTORY_REC_GB` sets how m
 it may hold (4).
 
 **Profiles:** `-More @{ VICTORY_PROFILE = '<from s>,<to s>,<ms>,<file>' }` samples the
-busiest threads' stacks. Keep `target\diag\victory.pdb` from the same build to read it.
+busiest threads' stacks, in a release build too (there every sample's frame phase is 0).
+Keep the `victory.pdb` from the same build to read it.
 
 ## How it works
 
@@ -434,6 +529,7 @@ offline, DirectStorage, audio) and translates its graphics:
 | [docs/streaming-paths.md](docs/streaming-paths.md) | The two streaming paths |
 | [docs/xbox-api-notes.md](docs/xbox-api-notes.md) | The GDK audits; the soft page table's invariant; residency |
 | [docs/replay.md](docs/replay.md) | Recording and replaying a frame |
+| [docs/input-scripts.md](docs/input-scripts.md) | Recorded, replayed and scripted pad input for unattended runs |
 | [docs/card-time.md](docs/card-time.md) | Where the GPU's time goes |
 | [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md), [docs/ray-tracing-cost.md](docs/ray-tracing-cost.md) | Ray tracing and the lighting stand-in |
 | [docs/title-patch-candidates.md](docs/title-patch-candidates.md) | Title-side patches: done, measured, candidates |

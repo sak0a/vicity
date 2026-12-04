@@ -417,6 +417,10 @@ pub(crate) struct HostPipeline {
     pub(crate) any_watched: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
+    /// The name its draws or dispatches are summed under with
+    /// `VICTORY_PASS_STAMPS` (`crate::host::passes::pipeline_name`), made
+    /// at the first.
+    pub(crate) pass_name: std::sync::OnceLock<std::sync::Arc<str>>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -554,12 +558,16 @@ impl HostPipeline {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
-                    // address and its fault notes.
+                    // address and its fault notes, and the count of lanes
+                    // loop limits stop (diagnostics).
                     let ours = if uav {
-                        slot == victory_shader::emit::SLOT_FAULTS
+                        slot == victory_shader::emit::SLOT_FAULTS || slot == victory_shader::emit::SLOT_LOOP_CUTS
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
+                            // (a host structure, hardware ray tracing: `VICTORY_HW_RT`)
+                            || (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX)
+                                .contains(&slot)
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
@@ -695,6 +703,7 @@ impl HostPipeline {
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
+                pass_name: std::sync::OnceLock::new(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -756,6 +765,7 @@ impl HostPipeline {
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
+                pass_name: std::sync::OnceLock::new(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -906,6 +916,7 @@ impl HostPipeline {
             root,
             stages: bound,
             name: format!("{shaders:?}"),
+            pass_name: std::sync::OnceLock::new(),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),

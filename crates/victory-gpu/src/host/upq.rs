@@ -334,6 +334,28 @@ pub(super) unsafe fn send(
     Some(slot)
 }
 
+/// For the hang report (`super::hang`): the up queue's fence, reached and
+/// signalled (`Some(None)`: no up queue made); `None` if the lock stays held
+/// (tried, never waited for).
+pub(super) fn state() -> Option<Option<(u64, u64)>> {
+    for _ in 0..20 {
+        let guard = match QUEUE.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+        };
+        let Some(Some(q)) = guard.as_ref() else {
+            return Some(None);
+        };
+        // SAFETY: a plain query of our fence.
+        return Some(Some((unsafe { q.fence.GetCompletedValue() }, q.sent)));
+    }
+    None
+}
+
 /// A plan's slot, back once its submission has run.
 pub(super) fn give_back(mut slot: Slot) {
     slot.used = super::now_ms();

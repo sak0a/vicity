@@ -314,7 +314,8 @@ pub(crate) static EVACUATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 ///
 /// Over the line ([`target_percent`] of the budget, `kept` counted as used):
 /// what is over less what is pending goes, of what has been unused for a
-/// second from 95 % of the budget and for 2.5 s below. Under it the rule of
+/// second from 95 % of the budget and for 2.5 s below (below 90 %:
+/// [`idle_below_90_ms`], 2.5 s by default too). Under it the rule of
 /// before (`host::vram_keep`) with only the usable room counted free: holes
 /// in sparse blocks are memory the system counts, not room.
 pub(crate) fn plan(budget: u64, used: u64, usable: u64, kept: u64, pending: u64, percent: u64) -> Plan {
@@ -324,11 +325,33 @@ pub(crate) fn plan(budget: u64, used: u64, usable: u64, kept: u64, pending: u64,
     let line = budget / 100 * percent;
     let wanted = used.saturating_add(kept);
     if wanted > line {
-        let idle_ms = if u128::from(used) * 100 >= u128::from(budget) * 95 { 1_000 } else { 2_500 };
+        let idle_ms = if u128::from(used) * 100 >= u128::from(budget) * 95 {
+            1_000
+        } else if u128::from(used) * 100 >= u128::from(budget) * 90 {
+            2_500
+        } else {
+            idle_below_90_ms()
+        };
         return Plan { idle_ms, most: (wanted - line).saturating_sub(pending), drain: true, empties_only: false };
     }
     let (idle_ms, most) = crate::host::vram_keep(budget, used.saturating_sub(usable).saturating_add(kept));
     Plan { idle_ms, most, drain: false, empties_only: false }
+}
+
+/// How long a texture is unused before the sweep over the policy's line
+/// lets it go while the card is under 90 % of its budget
+/// (`VICTORY_VRAM_IDLE_MS_BELOW_90`, ms: 2,500, as from 90 %; upstream
+/// `aefb79b` has 6,000). We run at 81-88 % of the budget (ab49-r12-all-1), so
+/// it holds all run: longer, fewer textures let go and uploaded again after
+/// a turn of the camera, more of the card's memory held. 1,000 to 60,000.
+fn idle_below_90_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_VRAM_IDLE_MS_BELOW_90")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(2_500, |ms| ms.clamp(1_000, 60_000))
+    })
 }
 
 /// Whether the sweep goes by what the title itself has let go
@@ -928,6 +951,16 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         pressed[2],
         pressed[3],
     );
+    // New windows outside buffers kept off the card by the gate.
+    let gated = crate::shadow::WINDOWS_GATED.each_ref().map(|n| n.swap(0, Relaxed));
+    if gated[0] > 0 {
+        tracing::info!(
+            "windows refused room on the card since the last line by the gate at {}% of the budget (VICTORY_WINDOWS_GATE_PERCENT): {} windows, {} MB",
+            crate::shadow::windows_gate_percent(),
+            gated[0],
+            mb(gated[1]),
+        );
+    }
     // (`VICTORY_VRAM_OTHERS`: what other programs hold of the card, the
     // budget's other side.)
     if let Some(sample) = crate::others::last() {
@@ -963,11 +996,12 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
             us / 1000
         );
         tracing::info!(
-            "buffers of ours given back as nothing needed them for {} s (VICTORY_TRIM_IDLE={}), since the start: {} MB of the card's memory, {} MB of the PC's; alive now of what views in another format are copied through: {} in {} buffers, of small textures placed at 64 KiB: {}",
+            "buffers of ours given back as nothing needed them for {} s (VICTORY_TRIM_IDLE={}), since the start: {} MB of the card's memory, {} MB of the PC's; host lists let go after waiting idle (VICTORY_IDLE_LISTS_S) {}; alive now of what views in another format are copied through: {} in {} buffers, of small textures placed at 64 KiB: {}",
             TRIM_AFTER_MS / 1000,
             u8::from(trim_idle()),
             mb(TRIMMED[0].load(Relaxed)),
             mb(TRIMMED[1].load(Relaxed)),
+            crate::list::IDLE_TRIMMED.load(Relaxed),
             format_args!("{} MB", mb(crate::texture::through_bytes().1)),
             crate::texture::through_bytes().0,
             crate::pool::small_line(),
@@ -980,7 +1014,7 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
             free,
             mb(free_bytes),
             crate::shadow::window_idle_s(),
-            mb(crate::shadow::WINDOWS_MANY),
+            mb(crate::shadow::windows_many()),
             crate::shadow::RULED_COUNTS[0].load(Relaxed),
             crate::shadow::RULED_COUNTS[1].load(Relaxed),
             crate::shadow::RULED_COUNTS[2].load(Relaxed) / 1000,
@@ -994,6 +1028,10 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
             mb(tails),
             mb(grid),
         );
+        // Of those, the windows over memory no longer mapped
+        // (`VICTORY_SYNC_TELL_COUNT=1` or `VICTORY_WINDOWS_UNMAPPED_GO=1`;
+        // a census on a thread of its own, which says its line when done).
+        crate::unmapped::census_tick();
     }
 }
 
@@ -1083,6 +1121,9 @@ mod tests {
         assert_eq!(plan(budget, 10_300 * MB, 0, 0, 4_096 * MB, 90).most, 0);
         // Over the line but under 95 %: 2.5 s unused.
         assert_eq!(plan(budget, 10_500 * MB, 0, 0, 0, 90).idle_ms, 2_500);
+        // Under 90 % (84 %, over a line of 85 %): `VICTORY_VRAM_IDLE_MS_BELOW_90`,
+        // 2.5 s unless set.
+        assert_eq!(plan(budget, 9_500 * MB, 0, 500 * MB, 0, 85).idle_ms, idle_below_90_ms());
     }
 
     #[test]

@@ -32,6 +32,7 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+mod giveback;
 mod legacy;
 mod soft;
 
@@ -430,6 +431,9 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Of a section of the pool's size: its pages' uses and writes, for the
+    /// census and the giving back of free pages (`giveback`).
+    give: Option<giveback::Pages>,
 }
 
 impl Section {
@@ -476,6 +480,11 @@ impl Section {
                 self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
             }
             page += run;
+        }
+        // Stamped before the caller writes; waits while a page is being
+        // given back (`giveback`).
+        if let Some(give) = &self.give {
+            give.written(index, n);
         }
         Some(base + index * PAGE)
     }
@@ -592,6 +601,9 @@ struct Shown {
     pages: HashMap<(usize, usize), Vec<usize>>,
     /// Address, bytes, section, first page.
     long: Vec<(usize, usize, usize, usize)>,
+    /// The title's page pools (base, bytes; [`pool_found`]): an address
+    /// there is not a use of the page it shows (`giveback`).
+    pools: Vec<(usize, usize)>,
 }
 
 /// Pages of a view noted page by page in [`Shown::pages`].
@@ -604,9 +616,54 @@ fn shown_mut() -> RwLockWriteGuard<'static, Shown> {
     SHOWN.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `[base, base + len)` is a page pool of the title's (page-mapping copies
+/// take their pages from it): its addresses stop counting as uses of the
+/// pages they show, and every page's count is made again (`giveback`).
+/// Taken after [`PHYSICAL`] where both are.
+fn pool_found(base: usize, len: usize) {
+    let mut shown = shown_mut();
+    if shown.pools.iter().any(|&(b, l)| b <= base && base + len <= b + l) {
+        return;
+    }
+    shown.pools.push((base, len));
+    giveback::recount(&shown);
+    drop(shown);
+    tracing::info!(
+        at = format_args!("{base:#x}"),
+        mb = len >> 20,
+        "the title's page pool: its own addresses do not count as uses of its pages (title page pool census)"
+    );
+}
+
+/// The table of streamed pages off (`legacy`): a page-mapping copy takes its
+/// page from `from`; a long view there is the title's page pool
+/// ([`pool_found`]; with the table on, `soft::pool_seen` finds it by its
+/// reservation).
+fn pool_source(physical: &Physical, from: usize) {
+    if giveback::pool_known(from) {
+        return;
+    }
+    if let Some((&base, &(len, _))) = physical.views.range(..=from).next_back()
+        && from < base + len
+        && len / PAGE > SHORT
+    {
+        pool_found(base, len);
+    }
+}
+
 impl Shown {
+    /// Whether `at` lies in none of the title's page pools.
+    fn outside_pools(&self, at: usize) -> bool {
+        !self.pools.iter().any(|&(base, len)| (base..base + len).contains(&at))
+    }
+
     fn note(&mut self, base: usize, len: usize, slice: &Slice) {
         let section = Arc::as_ptr(&slice.section) as usize;
+        if let Some(give) = &slice.section.give
+            && self.outside_pools(base)
+        {
+            give.shown(slice.index, len / PAGE);
+        }
         if len / PAGE > SHORT {
             self.long.push((base, len, section, slice.index));
             return;
@@ -617,20 +674,49 @@ impl Shown {
     }
 
     fn forget(&mut self, base: usize, len: usize, slice: &Slice) {
+        let section = Arc::as_ptr(&slice.section) as usize;
+        // (Uses of the pages as noted, by what goes.)
+        let give = slice.section.give.as_ref().filter(|_| self.outside_pools(base));
         if len / PAGE > SHORT {
-            self.long.retain(|view| view.0 != base);
+            self.long.retain(|view| {
+                if view.0 != base {
+                    return true;
+                }
+                if let Some(give) = give
+                    && view.2 == section
+                {
+                    give.hidden(view.3, view.1 / PAGE);
+                }
+                false
+            });
             return;
         }
-        let section = Arc::as_ptr(&slice.section) as usize;
         for k in 0..len / PAGE {
             let key = (section, slice.index + k);
             if let Some(at) = self.pages.get_mut(&key) {
+                let before = at.len();
                 at.retain(|&at| at != base + k * PAGE);
+                if let Some(give) = give {
+                    for _ in at.len()..before {
+                        give.hidden(slice.index + k, 1);
+                    }
+                }
                 if at.is_empty() {
                     self.pages.remove(&key);
                 }
             }
         }
+    }
+
+    /// The addresses that show page `index` of the section at `section`.
+    fn at_key(&self, section: usize, index: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = self.pages.get(&(section, index)).cloned().unwrap_or_default();
+        for &(base, len, of, first) in &self.long {
+            if of == section && (first..first + len / PAGE).contains(&index) {
+                out.push(base + (index - first) * PAGE);
+            }
+        }
+        out
     }
 
     /// Where the title sees the page at `slice`: addresses and bytes.
@@ -765,7 +851,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        give: giveback::Pages::for_section(n),
     });
+    giveback::register(&section);
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
@@ -1079,6 +1167,8 @@ fn tell_written(shown: Vec<(usize, usize)>) {
     for (at, bytes) in shown {
         #[cfg(all(windows, feature = "diagnostics"))]
         victory_gpu::title_memory_landed(at, bytes);
+        // Told as DirectStorage's (`VICTORY_SYNC_TELL_COUNT`, `VICTORY_SYNC_TELL`).
+        let _telling = victory_gpu::title_memory_telling(at, bytes);
         if stream_notice() {
             victory_gpu::kernel_will_write(at, bytes);
         } else {
@@ -1087,8 +1177,12 @@ fn tell_written(shown: Vec<(usize, usize)>) {
     }
 }
 
-/// [`before_kernel_write`], of memory the kernel is about to read.
+/// [`before_kernel_write`], of memory the kernel is about to read. (Memory
+/// the GPU side's general rule leaves to the card there is given back
+/// first, with the table or without: `victory_gpu::kernel_reading`. For
+/// writes, `victory_gpu::kernel_writing` does that.)
 pub(crate) fn before_kernel_read(at: usize, len: usize) {
+    victory_gpu::kernel_reading(at, len);
     if legacy::on() {
         return;
     }

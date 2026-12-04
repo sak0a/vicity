@@ -81,6 +81,9 @@ pub(super) struct Job {
     pub(super) lists: Vec<Option<ID3D12CommandList>>,
     /// Where a part begins in `lists`: each goes in a call of its own.
     pub(super) cuts: Vec<usize>,
+    /// Where the compare begins, in a call of its own even when parts are
+    /// joined (`VICTORY_CHECK_CUT`).
+    pub(super) alone: Option<usize>,
     /// The value signalled on the host's fence behind them.
     pub(super) value: u64,
     /// For the timeline.
@@ -147,12 +150,17 @@ pub(super) fn hand(job: Job) {
 /// Waits until every job handed so far is on the queue. Nothing if the
 /// stage is off, or on its own thread.
 pub(super) fn drain() {
+    drain_waited();
+}
+
+/// [`drain`]: the nanoseconds it waited, `None` if it did not.
+fn drain_waited() -> Option<u64> {
     if !on() || SENDER.get() {
-        return;
+        return None;
     }
     let mut s = sends();
     if s.done == s.given {
-        return;
+        return None;
     }
     let target = s.given;
     let began = std::time::Instant::now();
@@ -161,8 +169,27 @@ pub(super) fn drain() {
         s = DONE.wait(s).unwrap_or_else(|e| e.into_inner());
     }
     drop(s);
+    let ns = began.elapsed().as_nanos() as u64;
     STATS[5].fetch_add(1, Ordering::Relaxed);
-    STATS[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    STATS[6].fetch_add(ns, Ordering::Relaxed);
+    Some(ns)
+}
+
+/// Of [`drain`] at `Host::card_before` (its sends to copies in the card's
+/// memory) since the last frame line: calls, those that waited, their
+/// nanoseconds, the longest wait. Counted to see whether moving those
+/// sends into the stage's job would gain anything (`VICTORY_CARD_BEFORE_STAGED`
+/// is not made: only if these show waits).
+static CARD_BEFORE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`drain`] for `Host::card_before`, counted ([`CARD_BEFORE`]).
+pub(super) fn drain_for_card_before() {
+    CARD_BEFORE[0].fetch_add(1, Ordering::Relaxed);
+    if let Some(ns) = drain_waited() {
+        CARD_BEFORE[1].fetch_add(1, Ordering::Relaxed);
+        CARD_BEFORE[2].fetch_add(ns, Ordering::Relaxed);
+        CARD_BEFORE[3].fetch_max(ns, Ordering::Relaxed);
+    }
 }
 
 /// A step of the submission being prepared is about to write title memory
@@ -183,6 +210,22 @@ pub(super) fn before_heap_write() {
 /// The last value of the host's fence known to be on the drawing queue.
 pub(super) fn sent_fence() -> u64 {
     SENT_FENCE.load(Ordering::Acquire)
+}
+
+/// For the hang report (`super::hang`): jobs given, done, waiting; `None`
+/// if the lock stays held (tried, never waited for).
+pub(super) fn counts() -> Option<(u64, u64, usize)> {
+    for _ in 0..20 {
+        match SENDS.try_lock() {
+            Ok(s) => return Some((s.given, s.done, s.jobs.len())),
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                let s = p.into_inner();
+                return Some((s.given, s.done, s.jobs.len()));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+    None
 }
 
 fn worker() {
@@ -223,6 +266,7 @@ fn send(host: &super::Host, job: Job) {
         made,
         lists,
         cuts,
+        alone,
         value,
         #[cfg(feature = "diagnostics")]
         stamp,
@@ -245,7 +289,7 @@ fn send(host: &super::Host, job: Job) {
     // SAFETY: closed lists; the fence is ours, and its values are given in
     // the order the jobs come.
     let signalled = unsafe {
-        host.send_parts(&lists, cuts, value);
+        host.send_parts(&lists, cuts, value, alone);
         host.queue.Signal(&host.fence, value)
     };
     if let Err(e) = signalled {
@@ -257,6 +301,23 @@ fn send(host: &super::Host, job: Job) {
     crate::timeline::sent(sending, value, stamp);
     host.card_sent();
     STATS[3].fetch_add(sending_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// With the frame line (release builds too): [`CARD_BEFORE`] per frame.
+/// Nothing when the stage is off or `card_before` sent nothing.
+pub(super) fn card_before_line(frames: f64) {
+    let c: Vec<u64> = CARD_BEFORE.iter().map(|n| n.swap(0, Ordering::Relaxed)).collect();
+    if !on() || c[0] == 0 {
+        return;
+    }
+    tracing::info!(
+        "the send stage before sends to copies in the card's memory (Host::card_before) per frame: {:.1} drains asked, {:.2} \
+         waited, {:.2} ms waited, the longest {:.2} ms",
+        c[0] as f64 / frames,
+        c[1] as f64 / frames,
+        c[2] as f64 / 1e6 / frames,
+        c[3] as f64 / 1e6,
+    );
 }
 
 /// For the split of the preparing on the frame line: empty when the stage

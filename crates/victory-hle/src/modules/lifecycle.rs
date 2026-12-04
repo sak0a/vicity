@@ -96,6 +96,13 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 
+/// Whether `hwnd` is a window the title made (ours is in front of its
+/// procedure): mouse look takes the cursor in no other.
+pub(crate) fn title_window(hwnd: HWND) -> bool {
+    // SAFETY: a plain property query; a handle that is gone gives none.
+    !hwnd.is_null() && !unsafe { wm::GetPropW(hwnd, TITLE_PROC) }.is_null()
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -156,17 +163,20 @@ pub extern "system" fn CreateWindowExA(
 /// chain stretches). `VICTORY_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller
 /// limit without changing the title's render targets.
 ///
-/// Borderless ([`borderless_window`]): the whole primary screen instead.
+/// Borderless ([`borderless_window`]): the whole of a monitor of the
+/// rendering adapter instead ([`borderless_screen`]).
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
-    if borderless_window(parent, width, height) {
-        // SAFETY: plain queries. The primary screen's top left is (0, 0).
-        let screen = unsafe {
-            (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN))
-        };
-        if screen.0 > 0 && screen.1 > 0 {
-            tracing::info!(width, height, screen = ?screen, "title window borderless over the primary screen (VICTORY_BORDERLESS)");
-            return (0, 0, screen.0, screen.1);
-        }
+    if borderless_window(parent, width, height)
+        && let Some([left, top, right, bottom]) = borderless_screen()
+    {
+        tracing::info!(
+            width,
+            height,
+            at = ?(left, top),
+            size = ?(right - left, bottom - top),
+            "title window borderless over a monitor of the rendering adapter, at its size (VICTORY_BORDERLESS)"
+        );
+        return (left, top, right - left, bottom - top);
     }
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
@@ -184,11 +194,85 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     (left, top, w, h)
 }
 
-/// Whether a window the title makes becomes borderless over the primary
-/// screen (`VICTORY_BORDERLESS=1`, [`victory_gpu::borderless`]): a top-level
-/// one of at least 1280x720, the size of its pictures (3840x2160).
+/// Whether a window the title makes becomes borderless over a monitor of
+/// the rendering adapter (`VICTORY_BORDERLESS=1`,
+/// [`victory_gpu::borderless`]): a top-level one of at least 1280x720, the
+/// size of its pictures (3840x2160), where that adapter has a monitor
+/// ([`borderless_screen`]).
 fn borderless_window(parent: HWND, width: i32, height: i32) -> bool {
-    victory_gpu::borderless() && is_picture_window(parent, width, height)
+    victory_gpu::borderless() && is_picture_window(parent, width, height) && borderless_screen().is_some()
+}
+
+/// The desktop rectangle (left, top, right, bottom) a borderless window
+/// covers: a monitor of the adapter that renders
+/// ([`victory_gpu::borderless_screen`]), never another adapter's (its frames
+/// would be shown across adapters). `None`, said once, where that adapter
+/// has no monitor on the desktop or which it is is not known: the window
+/// keeps its frame. Found once, at the first picture window.
+///
+/// First the process is made per-monitor DPI aware, so that the window's
+/// size, the monitor's and the swap chain's are in the screen's own pixels
+/// (at a display scale of 150 % an unaware 2560x1440 window is shown
+/// stretched over 3840x2160, never pixel for pixel).
+fn borderless_screen() -> Option<[i32; 4]> {
+    static SCREEN: std::sync::OnceLock<Option<[i32; 4]>> = std::sync::OnceLock::new();
+    *SCREEN.get_or_init(|| {
+        per_monitor_dpi();
+        match victory_gpu::borderless_screen() {
+            victory_gpu::BorderlessScreen::Output { device_name, desktop, adapter, how } => {
+                let [left, top, right, bottom] = desktop;
+                if right > left && bottom > top {
+                    tracing::info!(
+                        monitor = %device_name,
+                        rect = ?desktop,
+                        size = ?(right - left, bottom - top),
+                        %adapter,
+                        %how,
+                        "borderless (VICTORY_BORDERLESS): the title window covers this monitor of the rendering adapter"
+                    );
+                    return Some(desktop);
+                }
+                tracing::warn!(monitor = %device_name, rect = ?desktop, %adapter, "borderless (VICTORY_BORDERLESS): the rendering adapter's monitor has no size; the title window keeps its frame");
+                None
+            }
+            victory_gpu::BorderlessScreen::NoOutput { adapter, how } => {
+                tracing::warn!(
+                    %adapter,
+                    %how,
+                    "borderless (VICTORY_BORDERLESS): the rendering adapter has no monitor on the desktop; the title window keeps its frame \
+                     (borderless on another adapter's monitor would be shown across adapters)"
+                );
+                None
+            }
+            victory_gpu::BorderlessScreen::Unknown { why } => {
+                tracing::warn!(%why, "borderless (VICTORY_BORDERLESS): the rendering adapter's monitors are not known; the title window keeps its frame");
+                None
+            }
+        }
+    })
+}
+
+/// The process per-monitor DPI aware (v2), for a borderless window
+/// ([`borderless_screen`]); said once with whether it is.
+fn per_monitor_dpi() {
+    use windows_sys::Win32::UI::HiDpi::{
+        AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetThreadDpiAwarenessContext,
+        SetProcessDpiAwarenessContext,
+    };
+    // SAFETY: plain process settings and queries; refused where the
+    // awareness is set already (said).
+    let (set, error, aware) = unsafe {
+        let set = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0;
+        let error = if set { 0 } else { windows_sys::Win32::Foundation::GetLastError() };
+        let aware =
+            AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0;
+        (set, error, aware)
+    };
+    if aware {
+        tracing::info!(set, "borderless (VICTORY_BORDERLESS): the process is per-monitor DPI aware (sizes in the screen's pixels)");
+    } else {
+        tracing::warn!(set, error, "borderless (VICTORY_BORDERLESS): the process could not be made per-monitor DPI aware; at a display scale other than 100 % the window is not pixel for pixel");
+    }
 }
 
 fn is_picture_window(parent: HWND, width: i32, height: i32) -> bool {
@@ -308,9 +392,9 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
-    // Auto-hide the Windows cursor inside the game window's client area while
-    // GTA mouse-look lock (`~` / `F2`) is active, and restore it immediately
-    // when unlocked (`~` / `F2` / `Esc` / `P`).
+    // Hide the Windows cursor inside the game window's client area while
+    // mouse look has it (`gameinput`: a click in the window takes it), and
+    // restore it the moment it is let go (Esc, F1, focus lost).
     if message == wm::WM_SETCURSOR && (lparam as u32 & 0xFFFF) == wm::HTCLIENT {
         static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
         if super::gameinput::cursor_locked() {

@@ -3,7 +3,10 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(windows)]
+mod adapters;
 mod census;
+mod gate;
 mod inspect;
 #[cfg(windows)]
 mod launcher;
@@ -213,6 +216,65 @@ enum Command {
     },
     /// Show the resolved configuration and check it.
     Config,
+    /// Judge one run's log: PASS, FAIL or ERROR with the reasons, and the
+    /// numbers (docs/gate.md). Exit code: 0 PASS, 2 FAIL, 3 ERROR.
+    GateReport {
+        log: PathBuf,
+        /// Also write the summary as JSON here (outside the repository).
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// Seconds in gameplay a run needs to pass.
+        #[arg(long, default_value_t = gate::MIN_PLAY_S)]
+        min_play_s: f64,
+        /// Seconds of gameplay left out of the frame statistics (warm-up).
+        #[arg(long, default_value_t = 0.0)]
+        skip_s: f64,
+        /// The longest a run may go without a frame line in gameplay.
+        #[arg(long, default_value_t = gate::MAX_FRAME_GAP_S)]
+        max_gap_s: f64,
+        /// Do not fail a run whose end the gate did not ask for (a log of
+        /// play.ps1 or the launcher).
+        #[arg(long)]
+        allow_unrequested_exit: bool,
+        /// Do not fail a run the gate's memory stop ended.
+        #[arg(long)]
+        allow_memory_stop: bool,
+    },
+    /// Compare gate summaries in A/B pairs (a1 b1 a2 b2 ...): refuses runs
+    /// that differ in more than the one intended thing. Exit code 2 when
+    /// refused.
+    GateCompare {
+        #[arg(required = true)]
+        summaries: Vec<PathBuf>,
+        /// What A and B are meant to differ in: `build` and/or setting
+        /// names, comma-separated (default: any one difference other than
+        /// the frame cap, VICTORY_FRAME_INTERVAL_MS, which must be named).
+        #[arg(long)]
+        intended: Option<String>,
+        /// Compare FAIL runs too.
+        #[arg(long)]
+        allow_fail: bool,
+        /// Compare even when refused (the reasons become warnings).
+        #[arg(long)]
+        force: bool,
+        /// Also write the comparison as JSON here (outside the repository).
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// Compare runs that rendered on different adapters (the summary's
+        /// adapter.name) without forcing everything else.
+        #[arg(long)]
+        allow_other_adapters: bool,
+    },
+    /// List the graphics adapters (index, name, ids, dedicated memory,
+    /// software or not, outputs), the one the layer would render on with
+    /// this environment (`VICTORY_D3D12_ADAPTER`) and the one that owns the
+    /// desktop's primary output. Makes no D3D12 device (docs/gate.md).
+    #[cfg(windows)]
+    Adapters {
+        /// Print JSON instead (scripts/gate.ps1's pre-flight reads it).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -236,8 +298,8 @@ fn parse_jobs(value: &str) -> Result<usize, &'static str> {
 
 fn main() -> Result<()> {
     victory_core::logging::init("info");
-    // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
-    #[cfg(all(windows, feature = "diagnostics"))]
+    // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE` (any build).
+    #[cfg(windows)]
     if victory_hle::modules::audio::capture::child() {
         return Ok(());
     }
@@ -311,6 +373,32 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         Command::RpfScan { archive, out, find, all, labels } => rpf_scan::run(&archive, &out, &find, all, labels),
         Command::Config => show_config(),
+        Command::GateReport {
+            log,
+            json,
+            min_play_s,
+            skip_s,
+            max_gap_s,
+            allow_unrequested_exit,
+            allow_memory_stop,
+        } => {
+            let thresholds = gate::Thresholds {
+                min_play_s,
+                skip_s,
+                max_gap_s,
+                require_gate_stop: !allow_unrequested_exit,
+                fail_on_memory_stop: !allow_memory_stop,
+            };
+            let code = gate::run_report(&log, json.as_deref(), &thresholds)?;
+            std::process::exit(code)
+        }
+        Command::GateCompare { summaries, intended, allow_fail, force, json, allow_other_adapters } => {
+            let options = gate::CompareOptions { intended, allow_fail, force, allow_other_adapters };
+            let code = gate::run_compare(&summaries, json.as_deref(), &options)?;
+            std::process::exit(code)
+        }
+        #[cfg(windows)]
+        Command::Adapters { json } => adapters::run(json),
     }
 }
 

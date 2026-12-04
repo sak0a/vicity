@@ -18,6 +18,14 @@
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too, and [`FORMAT`] bumped.
+//! (Except the diagnostics' loop limits, `HostShader::loop_limits`: a tail
+//! only a translation that has them writes, under a key of its own,
+//! `VICTORY_LOOP_CUTS`; every other entry is as it was. Likewise the record
+//! of hardware ray tracing, `HostShader::ray_queries`: written only when it
+//! is not the default, which only happens under the key of `VICTORY_HW_RT=1`,
+//! after the loop limits and a 0 word. A count of loop limits is never 0, so
+//! the word tells the two tails apart, and a decoder from before refuses
+//! such an entry: it is translated again.)
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -27,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const FORMAT: u32 = 2;
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, RayQueries, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -87,6 +95,12 @@ fn build() -> [u8; 32] {
     // The view heap's null slot differs by host GPU: a translation cached
     // without the clamp must not be served (`host_settings` below).
     crate::descriptor::host::probe_view_limit();
+    // Hardware ray tracing (`VICTORY_HW_RT=1`): the translator's gate is set
+    // (`hwrt::manager`) before the first key, so no key made before it can
+    // name a translation made after it (lifted under the key without).
+    if crate::hwrt::requested() {
+        let _ = crate::hwrt::active();
+    }
     static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
     let fixed = FIXED.get_or_init(|| {
         let limit = victory_shader::emit::loop_limit();
@@ -96,6 +110,11 @@ fn build() -> [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
+        // The limit of loops that walk a ray-tracing structure.
+        let traversal = victory_shader::emit::traversal_loop_limit();
+        tracing::info!(
+            "VICTORY_BVH_LOOP_LIMIT: compute loops that run the ray-tracing node test stop after {traversal} iterations"
+        );
         let mut bytes = if keyed_by_source() {
             SOURCE.as_bytes().to_vec()
         } else {
@@ -103,6 +122,8 @@ fn build() -> [u8; 32] {
         };
         bytes.extend_from_slice(&FORMAT.to_le_bytes());
         bytes.extend_from_slice(&limit.to_le_bytes());
+        // So is the traversal loops' own (`VICTORY_BVH_LOOP_LIMIT`; 0: off).
+        bytes.extend_from_slice(&victory_shader::emit::bvh_loop_limit().unwrap_or(0).to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
         // So are the switches that pick the form of a wave64 program:
@@ -125,6 +146,9 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            // The node test misses a present child's inverted box
+            // (`victory_shader::bvh::inverted_miss`, on unless `0`).
+            "VICTORY_BVH_INVERTED_MISS",
             "VICTORY_CUBE_ARRAYS",
             "VICTORY_F32_DENORM",
         ] {
@@ -158,10 +182,94 @@ fn build() -> [u8; 32] {
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
-    for value in victory_shader::emit::host_settings() {
-        hash.update(&value.to_le_bytes());
-    }
+    let rt = RtKey {
+        hw_rt: victory_shader::emit::hw_rt(),
+        no_lift: !victory_shader::emit::hw_rt_lift(),
+        miss: victory_shader::emit::bvh_miss(),
+        // (hardware ray tracing only: what else decides what is lifted)
+        heap: victory_shader::emit::host_heap_tlas(),
+        programs: victory_shader::emit::hw_rt_programs(),
+        proceed: victory_shader::emit::hw_rt_proceed_limit(),
+    };
+    hash.update(&host_key(
+        victory_shader::emit::host_settings(),
+        victory_shader::emit::count_loop_cuts(),
+        victory_shader::emit::count_cuts(),
+        rt,
+    ));
     *hash.finalize().as_bytes()
+}
+
+/// The switches of hardware ray tracing, as the translator sees them
+/// ([`host_key`]). The default is all off.
+#[derive(Clone, Copy, Default)]
+struct RtKey {
+    /// `VICTORY_HW_RT=1` on a host with inline ray tracing
+    /// (`victory_shader::emit::hw_rt`).
+    hw_rt: bool,
+    /// `VICTORY_HW_RT_LIFT=0`.
+    no_lift: bool,
+    /// The node test misses (`VICTORY_BVH_MISS=1`, or with `hw_rt` unless
+    /// the title's builder runs beside it, `hw_rt_beside`).
+    miss: bool,
+    /// With `hw_rt`: loops that pick their structure from the heap lift
+    /// (`victory_shader::emit::host_heap_tlas`).
+    heap: bool,
+    /// With `hw_rt`: `VICTORY_HW_RT_PROGRAMS`.
+    programs: Option<&'static str>,
+    /// With `hw_rt`: the bound on a lifted loop's `Proceed` iterations
+    /// (`VICTORY_HW_RT_PROCEED_LIMIT`).
+    proceed: u32,
+}
+
+/// The form of hardware ray tracing's lifted programs: raised when a change
+/// of the lift changes what it emits (an entry of an older form must not be
+/// served). Keyed only with `hw_rt`. 1: the commit condition read from EXEC
+/// (`hw-rt` H0). 2: a lifted loop's `Proceed` iterations bounded.
+const HW_RT_FORM: u32 = 2;
+
+/// The part of [`build`]'s key that is set with the host, after the fixed
+/// part. (A blake3 hash of the two parts is the hash of their bytes one
+/// after the other, so this is the key it was before as one piece.)
+fn host_key(settings: [u32; 4], loop_cuts: bool, cuts: bool, rt: RtKey) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for value in settings {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    // Diagnostics: the lanes loop limits stop counted (`VICTORY_RT_STAMPS`
+    // in the programs that run the node test, `VICTORY_LOOP_CUTS` in every
+    // compute program, set with the host). Only when on, so the other
+    // translations keep their key; never in a build without the
+    // `diagnostics` feature.
+    if loop_cuts {
+        bytes.extend_from_slice(b"loop cuts counted in every compute program");
+    } else if cuts {
+        bytes.extend_from_slice(b"loop cuts counted");
+    }
+    // Hardware ray tracing: loops lifted to `RayQuery` and the node test's
+    // miss form. Only when on, so every other translation keeps its key
+    // (`host_settings` stays four values for that reason).
+    if rt.hw_rt {
+        bytes.extend_from_slice(b"VICTORY_HW_RT=1");
+        if rt.no_lift {
+            bytes.extend_from_slice(b"VICTORY_HW_RT_LIFT=0");
+        }
+        bytes.extend_from_slice(b" form");
+        bytes.extend_from_slice(&HW_RT_FORM.to_le_bytes());
+        // (the software walk kept beside the lifted loops, the title's
+        // builder running: `hw_rt_beside`)
+        bytes.push(if rt.miss { b'm' } else { b'w' });
+        bytes.push(u8::from(rt.heap));
+        if let Some(list) = rt.programs {
+            bytes.extend_from_slice(b"VICTORY_HW_RT_PROGRAMS=");
+            bytes.extend_from_slice(list.as_bytes());
+        }
+        bytes.extend_from_slice(b"proceed limit");
+        bytes.extend_from_slice(&rt.proceed.to_le_bytes());
+    } else if rt.miss {
+        bytes.extend_from_slice(b"VICTORY_BVH_MISS=1");
+    }
+    bytes
 }
 
 /// What tells one set of translations from another ([`build`]).
@@ -192,10 +300,103 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
 
+/// The title's batch culling programs, by the first 16 hex digits of their
+/// containers' BLAKE3 (`flashrec::culls` names them too), that get a floor
+/// under their stores with `VICTORY_CULL_STORE_FLOOR=1` ([`cull_floor`]).
+///
+/// What they do: each dispatch is given one raw unordered-access view of the
+/// title's whole 174 MB heap ([`CULL_VIEW`]) and writes all it makes through
+/// it, at byte addresses it works out from job records it reads through
+/// other views. The view bounds nothing.
+///
+/// What went wrong elsewhere (upstream PR #24, staticman256, RX 9070 XT, not
+/// seen here yet): every few minutes of play a burst of these adds landed in
+/// the heap's first 262 KiB instead, where the title keeps its descriptor
+/// records and the nodes of its frame allocator's lists; a count added to a
+/// node's pointer moved it, and the title faulted in its own code some
+/// frames later (access violations at +0x4e9b54a among others). The records
+/// were checked at submission and were sound (their targets lay 90 to 115 MB
+/// in), so the address goes wrong between our copies and the card, and
+/// where is not known: the floor is a guard, not a fix. 24 of 36 crashed
+/// runs there were of this kind or the sampler one
+/// (`descriptor::host::sampler_in_views`).
+const CULLS: [(&str, &str); 4] = [
+    ("17af15c4015cb4b6", "prop"),
+    ("55679a0547649d0b", "tree"),
+    ("89d08e561897d4e5", "tree_imposter"),
+    ("fdd56d97a806bcca", "prop_nocull"),
+];
+
+/// The byte of the title's bindless table at which the descriptor of that
+/// view sits (a raw unordered-access view of the whole heap). It is the only
+/// view the culling programs load from that byte (`host/card_steps.rs` says
+/// the same of the frame capture).
+const CULL_VIEW: u32 = 5920;
+
+/// Culling programs translated with the floor since the start.
+static CULLS_FLOORED: AtomicU64 = AtomicU64::new(0);
+
+/// With `VICTORY_CULL_STORE_FLOOR=1` (off by default), the floor in bytes:
+/// in the culling programs ([`CULLS`]) a lane whose byte of the whole-heap
+/// view lies below it skips its store or atomic through that view
+/// (`victory_shader::emit::with_store_floor`), wherever the write would have
+/// gone (title memory in place on the card as much as a host copy). The
+/// floor is `VICTORY_CULL_FLOOR_MB` MiB (16 unless set, at most 2047).
+///
+/// It is a line drawn between what was seen (strays within 262 KiB of the
+/// start, the records' own places 90 MB in and more), not a bound the title
+/// gives: a stray above it is not caught, and culling output the title
+/// should ever place below it would be dropped with the strays (plants and
+/// props gone there): lower the floor then. Other programs that write
+/// through the same view are left alone.
+fn cull_floor() -> Option<u32> {
+    static FLOOR: OnceLock<Option<u32>> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        if !std::env::var("VICTORY_CULL_STORE_FLOOR").is_ok_and(|v| v.trim() == "1") {
+            return None;
+        }
+        let mb = std::env::var("VICTORY_CULL_FLOOR_MB").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(16).min(2047);
+        (mb != 0).then_some(mb << 20)
+    })
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    // The title's batch culling programs with a floor under their stores
+    // through the whole-heap view (`VICTORY_CULL_STORE_FLOOR=1`,
+    // [`cull_floor`]). Translated anew each run and not cached, as the
+    // diagnostic below: an entry made without the floor, or with another
+    // one, is never served for them. (The pipeline library names a
+    // pipeline by its DXIL, so no old pipeline is served either.)
+    if let Some(floor) = cull_floor() {
+        let hash = &blake3::hash(container).to_hex()[..16];
+        if let Some(&(_, name)) = CULLS.iter().find(|c| c.0 == hash) {
+            let (shader, stores) = victory_shader::emit::with_store_floor(CULL_VIEW, floor, || translate(container));
+            let given = CULLS_FLOORED.fetch_add(1, Ordering::Relaxed) + 1;
+            match (&shader, stores) {
+                (Err(_), _) => {}
+                // (The translation changed and the view is no longer told
+                // by its table byte: the title is not kept from it.)
+                (Ok(_), 0) => tracing::warn!(
+                    hash,
+                    name,
+                    "VICTORY_CULL_STORE_FLOOR: no store of this culling program goes through the view at byte 5920 of its table: nothing keeps it from the first bytes of the title's heap"
+                ),
+                (Ok(_), stores) if given <= 8 => tracing::info!(
+                    hash,
+                    name,
+                    stores,
+                    floor_mb = floor >> 20,
+                    given,
+                    "VICTORY_CULL_STORE_FLOOR: this culling program's stores through its view of the title's whole heap are skipped below the floor"
+                ),
+                (Ok(_), _) => {}
+            }
+            return shader;
+        }
+    }
     // A diagnostic (`VICTORY_ZERO_MIP_LOADS=<hash>,…`): the programs named
     // read zeros from every level they load (the title's culling programs:
     // nothing in front of anything in their depth pyramid). Translated
@@ -402,6 +603,35 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // (Only when there are any: see the module's note.)
+    if !s.loop_limits.is_empty() {
+        word(&mut out, s.loop_limits.len() as u32);
+        for &limit in &s.loop_limits {
+            word(&mut out, limit);
+        }
+    }
+    // (Only when not the default, after a 0 word: see the module's note.)
+    let rq = &s.ray_queries;
+    if *rq != RayQueries::default() {
+        word(&mut out, 0);
+        word(&mut out, rq.tlas_srvs.len() as u32);
+        for &(tlas, table, dword) in &rq.tlas_srvs {
+            for v in [u32::from(tlas), u32::from(table), dword] {
+                word(&mut out, v);
+            }
+        }
+        for pair in [rq.found, rq.lifted] {
+            word(&mut out, u32::from(pair[0]) | (u32::from(pair[1]) << 16));
+        }
+        // (0: none; else the length and 1)
+        match &rq.why {
+            None => word(&mut out, 0),
+            Some(why) => {
+                word(&mut out, why.len() as u32 + 1);
+                out.extend(why.as_bytes());
+            }
+        }
+    }
     out
 }
 
@@ -416,6 +646,10 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         }
         fn word(&mut self) -> Option<u32> {
             Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+        }
+        /// The next word, not taken.
+        fn next_word(&self) -> Option<u32> {
+            Some(u32::from_le_bytes(self.0.get(..4)?.try_into().ok()?))
         }
         fn list(&mut self) -> Option<Vec<u8>> {
             let n = self.word()? as usize;
@@ -472,6 +706,38 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    // The diagnostics' loop limits, when there are any (a count, never 0).
+    let mut loop_limits = Vec::new();
+    if let Some(n) = r.next_word().filter(|&n| n != 0) {
+        r.word()?;
+        for _ in 0..n {
+            loop_limits.push(r.word()?);
+        }
+    }
+    // The ray queries, when not the default (after a 0 word).
+    let mut ray_queries = RayQueries::default();
+    if !r.0.is_empty() {
+        if r.word()? != 0 {
+            return None;
+        }
+        let n = r.word()? as usize;
+        for _ in 0..n {
+            let tlas = u8::try_from(r.word()?).ok()?;
+            let table = u8::try_from(r.word()?).ok()?;
+            ray_queries.tlas_srvs.push((tlas, table, r.word()?));
+        }
+        let pair = |w: u32| [w as u16, (w >> 16) as u16];
+        ray_queries.found = pair(r.word()?);
+        ray_queries.lifted = pair(r.word()?);
+        ray_queries.why = match r.word()? {
+            0 => None,
+            n => Some(String::from_utf8(r.take(n as usize - 1)?.to_vec()).ok()?),
+        };
+        // (not one `encode` writes)
+        if ray_queries == RayQueries::default() {
+            return None;
+        }
+    }
     r.0.is_empty().then_some((
         HostShader {
         stage,
@@ -483,6 +749,8 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        loop_limits,
+        ray_queries,
         },
         made_by,
     ))
@@ -519,6 +787,8 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            loop_limits: Vec::new(),
+            ray_queries: Default::default(),
         }
     }
 
@@ -578,6 +848,181 @@ mod tests {
         let mut v1 = bytes.clone();
         v1[3] = b'1';
         assert_eq!(decode(&v1), None);
+    }
+
+    /// A translation that says its loops' limits (`VICTORY_LOOP_CUTS`) has
+    /// them in a tail; one without is encoded as before.
+    #[test]
+    fn loop_limits_ride_in_a_tail_of_their_own() {
+        let plain = encode(&shader(), "made by");
+        let mut counted = shader();
+        counted.loop_limits = vec![256, 4096];
+        let bytes = encode(&counted, "made by");
+        assert_eq!(&bytes[..plain.len()], plain.as_slice());
+        assert_eq!(bytes.len(), plain.len() + 12);
+        assert_eq!(decode(&bytes), Some((counted, b"made by".to_vec())));
+        assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
+        // An empty tail is not one this encoding writes.
+        assert_eq!(decode(&[plain.as_slice(), &[0; 4]].concat()), None);
+    }
+
+    fn ray_queries() -> RayQueries {
+        RayQueries {
+            tlas_srvs: vec![(230, 1, 4), (231, 2, 0)],
+            found: [3, 0xABCD],
+            lifted: [2, 0xFFFF],
+            why: Some("bvh32: a reason".to_owned()),
+        }
+    }
+
+    /// A translation with hardware ray tracing's record (only under the key
+    /// of `VICTORY_HW_RT=1`) has it in a tail after a 0 word, with or
+    /// without loop limits before it; one without is encoded as before.
+    #[test]
+    fn ray_queries_ride_in_a_tail_after_a_0_word() {
+        let plain = encode(&shader(), "made by");
+        for limits in [Vec::new(), vec![256, 4096]] {
+            let mut before = shader();
+            before.loop_limits = limits.clone();
+            let before = encode(&before, "made by");
+            for why in [None, Some(String::new()), Some("bvh64: a reason".to_owned())] {
+                let mut s = shader();
+                s.loop_limits = limits.clone();
+                s.ray_queries = RayQueries { why, ..ray_queries() };
+                let bytes = encode(&s, "made by");
+                assert_eq!(&bytes[..before.len()], before.as_slice(), "the entry as before, then the tail");
+                assert_eq!(&bytes[before.len()..before.len() + 4], &[0; 4], "the marker");
+                assert_eq!(decode(&bytes), Some((s, b"made by".to_vec())));
+                assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
+                assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
+            }
+            // Only the lifted count: still a record.
+            let mut s = shader();
+            s.loop_limits = limits.clone();
+            s.ray_queries.lifted = [0, 1];
+            assert_eq!(decode(&encode(&s, "made by")), Some((s, b"made by".to_vec())));
+        }
+        // A default record is not one `encode` writes.
+        let default = [plain.as_slice(), &[0; 4], &[0; 4], &[0; 4], &[0; 4], &[0; 4]].concat();
+        assert_eq!(decode(&default), None);
+        // A table slot past a byte is damage.
+        let mut s = shader();
+        s.ray_queries = ray_queries();
+        let mut bytes = encode(&s, "made by");
+        bytes[plain.len() + 8 + 1] = 1;
+        assert_eq!(decode(&bytes), None);
+    }
+
+    /// An entry written before hardware ray tracing (with and without loop
+    /// limits), byte by byte: it still decodes, with the default record, and
+    /// is encoded again to the same bytes.
+    #[test]
+    fn entries_from_before_the_ray_queries_still_decode() {
+        let words = |ws: &[u32]| ws.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let mut old = b"VSH2".to_vec();
+        old.extend(words(&[3]));
+        old.extend(b"old");
+        // stage 7 (compute), 2 bytes of DXIL
+        old.extend(words(&[7, 2]));
+        old.extend(b"DX");
+        // user data, samplers, static samplers, three root slot lists, indexed views
+        old.extend(words(&[0, 0, 0, 0, 0, 0, 0]));
+        let want = HostShader {
+            stage: HwStage::Cs,
+            dxil: b"DX".to_vec(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            loop_limits: Vec::new(),
+            ray_queries: RayQueries::default(),
+        };
+        assert_eq!(decode(&old), Some((want.clone(), b"old".to_vec())));
+        assert_eq!(encode(&want, "old"), old);
+        let limited = [old.as_slice(), &words(&[1, 512])].concat();
+        let want = HostShader { loop_limits: vec![512], ..want };
+        assert_eq!(decode(&limited), Some((want.clone(), b"old".to_vec())));
+        assert_eq!(encode(&want, "old"), limited);
+    }
+
+    /// With hardware ray tracing off, the part of the key set with the host
+    /// is the bytes it was before (so every translation cached keeps its
+    /// key); each switch that is on adds bytes of its own.
+    #[test]
+    fn the_key_is_as_before_with_hardware_ray_tracing_off() {
+        let settings: [u32; 4] = [64, 1_000_000, 2, 0x1F];
+        for (loop_cuts, cuts) in [(false, false), (false, true), (true, false), (true, true)] {
+            // (as `build` hashed them before)
+            let mut before = Vec::new();
+            for value in settings {
+                before.extend_from_slice(&value.to_le_bytes());
+            }
+            if loop_cuts {
+                before.extend_from_slice(b"loop cuts counted in every compute program");
+            } else if cuts {
+                before.extend_from_slice(b"loop cuts counted");
+            }
+            let off = host_key(settings, loop_cuts, cuts, RtKey::default());
+            assert_eq!(off, before, "loop_cuts={loop_cuts} cuts={cuts}");
+            // `VICTORY_HW_RT_LIFT=0` alone is nothing: it acts only with `hw_rt`.
+            let lift_0 = RtKey { no_lift: true, ..RtKey::default() };
+            assert_eq!(host_key(settings, loop_cuts, cuts, lift_0), before);
+            let on = [
+                RtKey { hw_rt: true, miss: true, ..RtKey::default() },
+                RtKey { hw_rt: true, no_lift: true, miss: true, ..RtKey::default() },
+                RtKey { miss: true, ..RtKey::default() },
+            ]
+            .map(|rt| host_key(settings, loop_cuts, cuts, rt));
+            for (k, key) in on.iter().enumerate() {
+                assert!(key.starts_with(&before) && key.len() > before.len(), "{k}");
+            }
+            assert!(on[0] != on[1] && on[1] != on[2] && on[0] != on[2]);
+        }
+        // The hash of the fixed part and this one is the hash of the same
+        // bytes given in pieces, as `build` gave them before.
+        let mut pieces = blake3::Hasher::new();
+        pieces.update(b"fixed");
+        for value in settings {
+            pieces.update(&value.to_le_bytes());
+        }
+        pieces.update(b"loop cuts counted");
+        let mut whole = blake3::Hasher::new();
+        whole.update(b"fixed");
+        whole.update(&host_key(settings, false, true, RtKey::default()));
+        assert_eq!(pieces.finalize(), whole.finalize());
+        // Only `hwrt`'s manager turns inline ray tracing on, and only with
+        // `VICTORY_HW_RT=1`: off in the tests.
+        assert!(!victory_shader::emit::host_inline_rt());
+        assert!(!victory_shader::emit::hw_rt());
+    }
+
+    /// Hardware ray tracing: beside the title's builder (the walk kept), the
+    /// heap's structures and the list of programs each make translations of
+    /// their own.
+    #[test]
+    fn each_hardware_ray_tracing_form_has_its_own_key() {
+        let settings: [u32; 4] = [64, 1_000_000, 2, 0x1F];
+        let keys = [
+            RtKey { hw_rt: true, miss: true, ..RtKey::default() },
+            RtKey { hw_rt: true, ..RtKey::default() },
+            RtKey { hw_rt: true, heap: true, ..RtKey::default() },
+            RtKey { hw_rt: true, programs: Some("CS_RaytraceVBuffer_"), ..RtKey::default() },
+            RtKey { hw_rt: true, programs: Some("CS_RaytraceVBuffer_,CS_ScreenProbes_"), ..RtKey::default() },
+            RtKey { hw_rt: true, proceed: 1024, ..RtKey::default() },
+        ]
+        .map(|rt| host_key(settings, false, false, rt));
+        for a in 0..keys.len() {
+            for b in a + 1..keys.len() {
+                assert_ne!(keys[a], keys[b], "{a} {b}");
+            }
+        }
+        // With `hw_rt` off, the others are nothing.
+        let off = host_key(settings, false, false, RtKey::default());
+        let rest = RtKey { heap: true, programs: Some("CS_RaytraceVBuffer_"), proceed: 1024, ..RtKey::default() };
+        assert_eq!(host_key(settings, false, false, rest), off);
     }
 
     /// An entry an earlier build of the translator made, under the same

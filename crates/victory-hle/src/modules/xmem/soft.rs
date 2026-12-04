@@ -850,16 +850,23 @@ fn reservation(at: usize) -> Option<(usize, usize, bool)> {
 /// Copies take pages from `at`: its reservation is a page pool.
 fn pool_seen(at: usize) {
     let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut found = None;
     if let Some((base, r)) = reserved.range_mut(..=at).next_back()
         && at < *base + r.0
         && !r.1
     {
         r.1 = true;
+        found = Some((*base, r.0));
         tracing::info!(
             at = format_args!("{base:#x}"),
             mb = r.0 >> 20,
             "the title's page pool (copies take their pages from it)"
         );
+    }
+    drop(reserved);
+    // Its addresses are no use of a page (the census of free pages).
+    if let Some((base, len)) = found {
+        super::pool_found(base, len);
     }
 }
 

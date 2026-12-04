@@ -27,8 +27,42 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one). Blocks of staging
-/// buffers are always this; blocks of textures [`block`].
+/// buffers are [`staging_block`] (this by default); blocks of textures
+/// [`block`].
 const BLOCK: u64 = 64 << 20;
+
+/// Bytes of a block of staging buffers (`VICTORY_STAGING_BLOCK_MB`: 64, the
+/// size of before; 8 to 64). A block goes back only when its last piece
+/// does, and pieces kept by their texture lie spread over all blocks: 896 MB
+/// stood in 14 blocks for 52 MB of live pieces. In smaller blocks such a
+/// piece holds less. A piece of more than half a block gets a buffer of its
+/// own, as at 64 (there: over 32 MiB).
+pub(crate) fn staging_block() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let size = staging_block_for(std::env::var("VICTORY_STAGING_BLOCK_MB").ok().and_then(|v| v.trim().parse().ok()));
+        tracing::info!(
+            "staging buffers of textures: blocks of {} MiB, pieces over {} MiB in buffers of their own (VICTORY_STAGING_BLOCK_MB)",
+            size >> 20,
+            size >> 21
+        );
+        size
+    })
+}
+
+/// [`staging_block`] for a setting in MiB: 8 to 64, 64 for anything else.
+fn staging_block_for(mb: Option<u64>) -> u64 {
+    match mb {
+        Some(mb @ 8..=64) => mb << 20,
+        _ => BLOCK,
+    }
+}
+
+/// [`STAGING_KEPT`] or [`STAGING_TRIMMED`] (`kept`, in blocks of [`BLOCK`])
+/// in blocks of `size`: the same bytes.
+fn staging_kept_in(kept: usize, size: u64) -> usize {
+    (kept as u64 * BLOCK / size.max(1)) as usize
+}
 
 /// Bytes of a block of textures (`VICTORY_POOL_BLOCK_MB`: 32; 16 or 64).
 ///
@@ -74,9 +108,11 @@ const STAGING_KEPT: usize = 8;
 /// rested for [`REST`] (some 85 MB uploaded a second).
 const STAGING_TRIMMED: usize = 4;
 
-/// How many empty blocks of staging buffers are kept.
+/// How many empty blocks of staging buffers are kept (in blocks of
+/// [`staging_block`]: the same bytes whatever their size).
 fn staging_kept() -> usize {
-    if crate::vram::trim_idle() { STAGING_TRIMMED } else { STAGING_KEPT }
+    let kept = if crate::vram::trim_idle() { STAGING_TRIMMED } else { STAGING_KEPT };
+    staging_kept_in(kept, staging_block())
 }
 
 /// How many are kept now.
@@ -86,6 +122,7 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    staging_idle(now());
     // Under the commit lines (`crate::commit`): the card's memory counts
     // against the PC's commit as well, so empty blocks go whatever room the
     // card has. Under the low line two blocks of textures stay (instead of
@@ -139,6 +176,65 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         };
         pool.reclaim(tick, staging_limit, true);
     }
+}
+
+/// Seconds of a window after which the empty blocks of staging buffers no
+/// take needed through it go, all but one block's bytes
+/// (`VICTORY_STAGING_IDLE_S`, 10; `0`: they stay, up to [`STAGING_KEPT`] or
+/// [`STAGING_TRIMMED`], as before). The load left 13 blocks of 64 MiB
+/// (832 MB) for 50 to 140 MB of live pieces for the rest of the run
+/// (`ab49-r12-all-1`), the empty ones among them kept for a load that may not
+/// come; one made again costs an allocation of the card's upload memory
+/// (some hundred microseconds) when it does.
+fn staging_idle_s() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let s = std::env::var("VICTORY_STAGING_IDLE_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10u64);
+        tracing::info!(
+            "staging buffers of textures: empty blocks no upload needed for {s} s go, all but one (VICTORY_STAGING_IDLE_S; 0: \
+             kept as before)"
+        );
+        s
+    })
+}
+
+/// Once a second ([`room`]): at the end of each window of
+/// [`staging_idle_s`], the empty blocks of staging buffers no take needed
+/// through it go ([`Pool::idle_empty`]), said in the log when some did.
+fn staging_idle(now: u64) {
+    let window = staging_idle_s().saturating_mul(1000);
+    if window == 0 {
+        return;
+    }
+    let Ok(mut pool) = STAGING.try_lock() else {
+        return;
+    };
+    if pool.window_at == 0 {
+        // (The first window begins now.)
+        pool.window_at = now.max(1);
+        pool.low_empty = usize::MAX;
+        return;
+    }
+    if now.saturating_sub(pool.window_at) < window {
+        return;
+    }
+    let keep = staging_kept_in(1, pool.size).max(1);
+    let gone = pool.idle_empty(now, keep);
+    if gone == 0 {
+        return;
+    }
+    let blocks = pool.blocks();
+    let live: u64 = pool.live().iter().sum();
+    let size = pool.size;
+    drop(pool);
+    tracing::info!(
+        "staging buffers of textures: {gone} empty blocks ({} MB) let go, none needed for {} s; {blocks} blocks ({} MB) now for \
+         {} MB of live pieces (VICTORY_STAGING_IDLE_S)",
+        (gone * size) >> 20,
+        window / 1000,
+        (blocks as u64 * size) >> 20,
+        live >> 20
+    );
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
@@ -413,6 +509,10 @@ struct Pool<B> {
     /// Bytes of each of its blocks ([`block`] for textures; set while it
     /// has none).
     size: u64,
+    /// The fewest empty blocks seen after a take since `window_at` (ms;
+    /// `usize::MAX`: none taken): [`staging_idle`].
+    low_empty: usize,
+    window_at: u64,
 }
 
 impl<B: Clone> Pool<B> {
@@ -432,7 +532,27 @@ impl<B: Clone> Pool<B> {
             wants_ahead: false,
             fullest: false,
             released: 0,
+            low_empty: usize::MAX,
+            window_at: 0,
         }
+    }
+
+    /// [`staging_idle`]'s look at the end of a window: the empty blocks no
+    /// take needed through it (the fewest empty after a take, or all of
+    /// them if none was taken) go, all but `keep` of them; the blocks let
+    /// go. A new window begins.
+    fn idle_empty(&mut self, now: u64, keep: usize) -> u64 {
+        self.rested(now);
+        let empty = self.empty_blocks();
+        let low = std::mem::replace(&mut self.low_empty, usize::MAX).min(empty);
+        self.window_at = now;
+        let excess = low.saturating_sub(keep);
+        if excess == 0 {
+            return 0;
+        }
+        let before = self.released;
+        self.reclaim(now, empty - excess, true);
+        self.released - before
     }
 
     /// Empty blocks it holds.
@@ -707,7 +827,12 @@ pub(crate) fn texture_room() -> u64 {
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (block() >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    let textures = lock(&TEXTURES).blocks() as u64 * (block() >> 20);
+    let staging = {
+        let pool = lock(&STAGING);
+        pool.blocks() as u64 * (pool.size >> 20)
+    };
+    [textures, staging]
 }
 
 /// Bytes of a block of textures.
@@ -771,6 +896,11 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
     let mut pool = lock(&STAGING);
+    // (The size is set once, before the first block.)
+    if pool.size != staging_block() && pool.blocks() == 0 {
+        pool.size = staging_block();
+    }
+    let size = pool.size;
     pool.fullest = fullest_first();
     pool.most = staging_kept();
     let (piece, memory, again) = pool.take(bytes, 512, now(), || {
@@ -780,10 +910,12 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         if speculative && !crate::residency::allow_staging_growth(false) {
             return None;
         }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
+        let (buffer, data) = host.upload_buffer(size)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     })?;
+    // (For [`staging_idle`]: the fewest empty blocks after a take.)
+    pool.low_empty = pool.low_empty.min(pool.empty_blocks());
     drop(pool);
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
@@ -1268,6 +1400,35 @@ mod tests {
         assert_eq!(pool.blocks(), 0);
     }
 
+    /// `VICTORY_STAGING_IDLE_S`: the empty blocks no take needed through a
+    /// window go, all but those kept; a window with none needed lets none go
+    /// that the last one kept.
+    #[test]
+    fn empty_staging_blocks_no_take_needed_through_a_window_go() {
+        let mut pool: Pool<u32> = Pool::new(STAGING_KEPT);
+        for i in 0..6 {
+            pool.add(i, 0);
+        }
+        // Three blocks filled by takes in the window: three stay empty.
+        for _ in 0..6 {
+            assert!(pool.take(BLOCK / 2, 1, 0, || None).is_some());
+            pool.low_empty = pool.low_empty.min(pool.empty_blocks());
+        }
+        assert_eq!(pool.low_empty, 3);
+        assert_eq!(pool.idle_empty(10_000, 1), 2);
+        assert_eq!((pool.blocks(), pool.empty_blocks()), (4, 1));
+        assert_eq!((pool.low_empty, pool.window_at), (usize::MAX, 10_000));
+        // No take in the next: the one kept stays.
+        assert_eq!(pool.idle_empty(20_000, 1), 0);
+        assert_eq!(pool.blocks(), 4);
+        // A window in which every empty block was needed lets none go.
+        assert!(pool.take(BLOCK, 1, 20_000, || Some(9)).is_none(), "more than half a block is not pooled");
+        assert!(pool.take(BLOCK / 2, 1, 20_000, || None).is_some());
+        pool.low_empty = pool.low_empty.min(pool.empty_blocks());
+        assert_eq!(pool.idle_empty(30_000, 1), 0);
+        assert_eq!(pool.blocks(), 4);
+    }
+
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {
         let mut r = Ranges::new(1024);
@@ -1532,6 +1693,28 @@ mod tests {
         }
         assert!(by[1] < by[0] && by[2] < by[1], "{by:?}");
         assert!(by[3] < by[0], "{by:?}");
+    }
+
+    /// Staging blocks: 64 MiB unless 8 to 64 is set; the empty blocks kept
+    /// are the same bytes whatever the size.
+    #[test]
+    fn the_staging_block_size_is_8_to_64_mib() {
+        assert_eq!(staging_block_for(None), 64 << 20);
+        assert_eq!(staging_block_for(Some(64)), 64 << 20);
+        assert_eq!(staging_block_for(Some(16)), 16 << 20);
+        assert_eq!(staging_block_for(Some(8)), 8 << 20);
+        assert_eq!(staging_block_for(Some(24)), 24 << 20);
+        assert_eq!(staging_block_for(Some(7)), 64 << 20);
+        assert_eq!(staging_block_for(Some(0)), 64 << 20);
+        assert_eq!(staging_block_for(Some(128)), 64 << 20);
+        assert_eq!(staging_kept_in(STAGING_KEPT, BLOCK), STAGING_KEPT);
+        assert_eq!(staging_kept_in(STAGING_TRIMMED, BLOCK), STAGING_TRIMMED);
+        assert_eq!(staging_kept_in(STAGING_TRIMMED, 16 << 20), 4 * STAGING_TRIMMED);
+        // A pool of 16 MiB blocks pools a piece of 8 MiB, not one above it
+        // (the caller makes that a buffer of its own).
+        let mut pool: Pool<u32> = Pool::sized(2, 16 << 20);
+        assert!(pool.take(8 << 20, 512, 0, || Some(1)).is_some());
+        assert!(pool.take((8 << 20) + 512, 512, 0, || Some(2)).is_none());
     }
 
     #[test]

@@ -282,6 +282,8 @@ pub(crate) extern "system" fn wait(
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         begun = Some(frame);
         pace::begun();
+        // (When, among the lane's stages: `VICTORY_SUBMIT_STAGES`.)
+        crate::stages::title_frame_begun();
         // Compacted sizes whose list was not seen submitted in time go into
         // their slots (`VICTORY_BVH_SIZE_ANSWER_AT`; one atomic load when
         // none wait).

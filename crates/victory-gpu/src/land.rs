@@ -202,10 +202,10 @@ pub(crate) fn log(frames: f64) {
             crate::shadow::echo_quiet_check(),
             q[6],
             mb(q[0]),
-            q[2] / 1000.0,
+            q[2] / 1e6,
             mb(q[1]),
             mb(q[3]),
-            q[3] * rate / 1000.0,
+            q[3] * rate / 1e6,
             mb(q[4]),
             mb(q[5]),
         );
@@ -299,6 +299,9 @@ struct Pool {
     running: std::sync::atomic::AtomicUsize,
     /// Whether any helper panicked in the active batch.
     panicked: std::sync::atomic::AtomicBool,
+    /// Its batches and a wait for its turn, as stages of the lane's
+    /// (`crate::stages`, `VICTORY_SUBMIT_STAGES`).
+    stages: [&'static str; 2],
 }
 
 struct State {
@@ -331,6 +334,7 @@ impl Pool {
             count: std::sync::atomic::AtomicUsize::new(0),
             running: std::sync::atomic::AtomicUsize::new(0),
             panicked: std::sync::atomic::AtomicBool::new(false),
+            stages: pool_stages(name),
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
@@ -339,6 +343,7 @@ impl Pool {
                     crate::cores::keep_helper_on_fast_cores(name);
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
+                    crate::cores::pool_thread(name);
                 }
                 pool.help()
             });
@@ -394,7 +399,8 @@ impl Pool {
             return;
         }
         let _spread = crate::timeline::span("landing: spread over threads");
-        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = crate::stages::lock(&self.turn, self.stages[1]);
+        let _batch = crate::stages::open(self.stages[0]);
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
@@ -433,6 +439,18 @@ impl Pool {
             std::panic::resume_unwind(panic);
         }
         assert!(!panicked, "a job of landing panicked");
+    }
+}
+
+/// The names a pool's batches and its waits for a turn have among the lane's
+/// stages (`crate::stages`), by the pool's name.
+fn pool_stages(name: &str) -> [&'static str; 2] {
+    match name {
+        "victory-land" => ["a batch on the victory-land threads (this thread's part and the wait)", "lock: the victory-land threads' turn, held by another thread"],
+        "victory-under" => ["a batch on the victory-under threads (this thread's part and the wait)", "lock: the victory-under threads' turn, held by another thread"],
+        "victory-records" => ["a batch on the victory-records threads (this thread's part and the wait)", "lock: the victory-records threads' turn, held by another thread"],
+        "victory-views" => ["a batch on the victory-views threads (this thread's part and the wait)", "lock: the victory-views threads' turn, held by another thread"],
+        _ => ["a batch on a pool of threads (this thread's part and the wait)", "lock: a pool's turn, held by another thread"],
     }
 }
 
@@ -692,6 +710,7 @@ unsafe fn reset_after(
         return;
     }
     let started = std::time::Instant::now();
+    let _resetting = crate::stages::open("landing: the echo reset (reset and verify)");
     #[cfg(test)]
     {
         let hook = BEFORE_RESET_IN_TEST.take();
@@ -768,6 +787,7 @@ impl Notes {
             return;
         }
         let noting = std::time::Instant::now();
+        let _noting = crate::stages::open("landing: what was written beside the guards noted");
         if !self.pages.is_empty() {
             let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
             TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);

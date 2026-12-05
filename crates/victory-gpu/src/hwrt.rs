@@ -3323,6 +3323,14 @@ fn counts_now() -> [u64; 23] {
     ]
 }
 
+/// For the lane's stages (`crate::stages`), as they stand: bottom levels built,
+/// refitted, top levels built, structure operations run, and the microseconds
+/// of BLAS and TLAS preparation.
+pub(crate) fn stage_counts() -> [u64; 6] {
+    let s = |i: usize| STATS[i].load(Ordering::Relaxed);
+    [s(0), s(1), s(2), OPS[0].load(Ordering::Relaxed), s(12), s(13)]
+}
+
 /// The lines of the log (`crate::host`'s second lines): every five seconds,
 /// with hardware ray tracing asked for, over the frames since the last.
 pub(crate) fn report_line(frames: f64) {

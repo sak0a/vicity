@@ -51,6 +51,7 @@ fn queue() -> Option<&'static Mutex<mpsc::Sender<Work>>> {
         .get_or_init(|| {
             let (send, take) = mpsc::channel::<Work>();
             let made = std::thread::Builder::new().name("victory-prelude".into()).spawn(move || {
+                crate::cores::pool_thread("victory-prelude");
                 while let Ok(work) = take.recv() {
                     work();
                 }

@@ -188,6 +188,9 @@ pub(crate) struct Shadow {
     /// [`echo_quiet`]: landed pages left unread (title addresses, end), to be
     /// compared at the next refresh that compares.
     echo_owed: Mutex<Vec<(usize, usize)>>,
+    /// `VICTORY_SOFT_WALK=verify`: refreshes (address, bytes) the walk said
+    /// had nothing new, refreshed all the same ([`Shadow::update`]).
+    walk_said: Mutex<Vec<(usize, usize)>>,
 }
 
 /// Waiter synchronization for the rare case where the lane needs a `Shadow`
@@ -2469,12 +2472,22 @@ impl Spawned {
             Self::finish_waiting(&left, workers);
             return;
         }
+        // (`VICTORY_COPY_CENSUS`: what of the wait went to other spreads'
+        // jobs, and to waiting.)
+        let counted = census() != 0;
         loop {
             let item = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
             match item {
                 Some((job, latch)) => {
                     workers.there.fetch_sub(1, Ordering::AcqRel);
+                    let foreign = (counted && !Arc::ptr_eq(&latch, &left)).then(|| (std::time::Instant::now(), wide_spent()));
                     job();
+                    if let Some((began, was)) = foreign {
+                        // (What the job's own spreads counted on this thread
+                        // is in its time already: counted once.)
+                        WIDE_SPENT.with(|c| c.set(was));
+                        wide_spend(0, began.elapsed().as_nanos() as u64);
+                    }
                     ran_waiting();
                     latch.complete();
                 }
@@ -2483,7 +2496,11 @@ impl Spawned {
         }
         let waiting = std::time::Instant::now();
         left.wait();
-        waited_for_kept(waiting.elapsed().as_nanos() as u64);
+        let waited = waiting.elapsed().as_nanos() as u64;
+        if counted {
+            wide_spend(1, waited);
+        }
+        waited_for_kept(waited);
     }
 
     /// [`Spawned::finish`] with [`lane_last`]: waits for the kept threads,
@@ -2929,6 +2946,7 @@ pub(crate) fn kinds_line(frames: f64) {
         );
     }
     census_line(frames);
+    cuts_line(frames);
     let [hits, misses] = [0, 1].map(|i| TAKEN_VIEW_ASKS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if hits + misses > 0.0 {
         tracing::info!(
@@ -2938,6 +2956,50 @@ pub(crate) fn kinds_line(frames: f64) {
             hits,
             misses,
             100.0 * hits / (hits + misses)
+        );
+    }
+}
+
+/// Round 20's cuts, per frame (threads' sum), when one is on:
+/// `VICTORY_SOFT_WALK` (`crate::watch::soft_walk`) and
+/// `VICTORY_TABLE_COMPARE` ([`table_compare`]).
+fn cuts_line(frames: f64) {
+    let w: Vec<f64> = SOFT_WALK.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let t: Vec<f64> = TABLE_COMPARED.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let mb = |v: f64| v / (1 << 20) as f64;
+    let walk = crate::watch::soft_walk();
+    if walk != 0 {
+        tracing::info!(
+            "table ranges walked page by page per frame (VICTORY_SOFT_WALK={}): {:.0} walked in {:.2} ms, {:.0} said to have \
+             nothing new ({:.2} MB){}",
+            if walk == 1 { "verify" } else { "1" },
+            w[0],
+            w[1] / 1e6,
+            w[2],
+            mb(w[3]),
+            if walk == 1 {
+                format!(
+                    "; refreshed all the same (verify): {:.0} refreshes {:.2} ms, of them {:.0} took something ({:.3} MB: a write \
+                     the walk would have missed, or one made between the walk and the refresh)",
+                    w[4],
+                    w[7] / 1e6,
+                    w[5],
+                    mb(w[6])
+                )
+            } else {
+                String::new()
+            },
+        );
+    }
+    if table_compare() {
+        tracing::info!(
+            "windows' takes of the runtime's table's pages compared before written per frame (VICTORY_TABLE_COMPARE=1): {:.0} takes, \
+             {:.2} MB read and compared, {:.2} MB of parts that differed written, {:.2} MB left as they were, {:.2} ms",
+            t[0],
+            mb(t[1]),
+            mb(t[2]),
+            mb(t[1] - t[2]),
+            t[3] / 1e6,
         );
     }
 }
@@ -2958,7 +3020,8 @@ fn census_line(frames: f64) {
     let names = ["in the card's memory", "title buffers in the PC's memory", "windows outside buffers"];
     let kinds: Vec<String> = (0..3)
         .map(|k| {
-            let (t, c) = (&t[k * 6..k * 6 + 6], &c[k * CENSUS_REASONS * 3..(k + 1) * CENSUS_REASONS * 3]);
+            let (t, c) = (&t[k * CT..(k + 1) * CT], &c[k * CENSUS_REASONS * 3..(k + 1) * CENSUS_REASONS * 3]);
+            let ms = |slot: usize| t[slot] / 1e6;
             let r = |reason: usize, j: usize| c[reason * 3 + j];
             let compared: f64 = (0..CENSUS_REASONS).map(|i| r(i, 1)).sum();
             let same: f64 = (0..CENSUS_REASONS).map(|i| r(i, 2)).sum();
@@ -2967,14 +3030,16 @@ fn census_line(frames: f64) {
                 "{}: {:.0} refreshes {:.2} ms ({:.0} took nothing, {:.2} ms), asking {:.2} ms, taking {:.2} ms; taken: first {:.2} MB, \
                  again by the kernel's parts {:.2} MB, the runtime's table's pages {:.2} MB, view blocks guarded again {:.2} MB, view \
                  blocks left open {:.2} MB, not watched {:.2} MB; compared {:.2} MB, as they were {:.2} MB (first {}, parts {}, table {}, \
-                 guarded again {}, left open {}, not watched {})",
+                 guarded again {}, left open {}, not watched {}); of the taking: the census' own compares {:.2} ms, other spreads' \
+                 jobs run while waiting {:.2} ms, waiting for the kept threads {:.2} ms, the parts' own work {:.2} ms (any thread); \
+                 protections changed {:.0} ({:.2} ms); askings the runtime's table answered alone {:.0} ({:.2} ms)",
                 names[k],
-                t[0],
-                t[1] / 1000.0,
-                t[4],
-                t[5] / 1000.0,
-                t[2] / 1000.0,
-                t[3] / 1000.0,
+                t[T_REFRESHES],
+                ms(T_ALL),
+                t[T_NOTHING],
+                ms(T_NOTHING_NS),
+                ms(T_ASKING),
+                ms(T_TAKING),
                 mb(r(C_FIRST, 0)),
                 mb(r(C_PARTS, 0)),
                 mb(r(C_SOFT, 0)),
@@ -2989,6 +3054,14 @@ fn census_line(frames: f64) {
                 pct(C_VIEW_GUARDED),
                 pct(C_VIEW_OPEN),
                 pct(C_WHOLE),
+                ms(T_CENSUS),
+                ms(T_FOREIGN),
+                ms(T_WAITED),
+                ms(T_OWN),
+                t[T_PROTECTS],
+                ms(T_PROTECT_NS),
+                t[T_TABLE_ASKS],
+                ms(T_TABLE_ASK_NS),
             )
         })
         .collect();
@@ -2999,7 +3072,7 @@ fn census_line(frames: f64) {
         census(),
         kinds.join("; "),
         mb(e[0]),
-        e[1] / 1000.0,
+        e[1] / 1e6,
         lane,
     );
 }
@@ -3977,7 +4050,7 @@ fn echo_choice(mode: u8, since: u64, frames: u64, n: u32, check: u32) -> u8 {
 
 /// Since the last landing line ([`echo_quiet`]): bytes of quiet copies'
 /// landed pages compared, of them bytes the title had written too (a skip
-/// would have missed them), microseconds of those compares (threads' sum);
+/// would have missed them), nanoseconds of those compares (threads' sum);
 /// bytes left owed (not read); owed bytes compared later, and of them the
 /// title's; refreshes of quiet copies.
 pub(crate) static ECHO_QUIET: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
@@ -4041,14 +4114,113 @@ fn same_parts(title: &[u8], held: &[u8], part: usize) -> usize {
 /// as they were.
 static CENSUS: [AtomicU64; 3 * CENSUS_REASONS * 3] = [const { AtomicU64::new(0) }; 3 * CENSUS_REASONS * 3];
 
-/// Since the last copies line ([`census`]), by kind of copy: refreshes,
-/// their microseconds (threads' sum), microseconds asking the watch and the
-/// guards, microseconds taking, refreshes that took nothing, their
-/// microseconds.
-static CENSUS_TIME: [AtomicU64; 3 * 6] = [const { AtomicU64::new(0) }; 3 * 6];
+/// Since the last copies line ([`census`]), by kind of copy, [`CT`] each
+/// (nanoseconds, threads' sum): refreshes ([`T_REFRESHES`]), their time,
+/// asking the watch and the guards, taking, refreshes that took nothing and
+/// their time; of the taking: the census' own compares, other threads' jobs
+/// run while waiting for the refresh's parts, waiting for the kept threads,
+/// the parts' own work on whichever thread; protection changes made by the
+/// refresh's thread (time and calls); askings the runtime's table answered
+/// alone, and their time.
+static CENSUS_TIME: [AtomicU64; 3 * CT] = [const { AtomicU64::new(0) }; 3 * CT];
+const CT: usize = 14;
+const T_REFRESHES: usize = 0;
+const T_ALL: usize = 1;
+const T_ASKING: usize = 2;
+const T_TAKING: usize = 3;
+const T_NOTHING: usize = 4;
+const T_NOTHING_NS: usize = 5;
+const T_CENSUS: usize = 6;
+const T_FOREIGN: usize = 7;
+const T_WAITED: usize = 8;
+const T_OWN: usize = 9;
+const T_PROTECT_NS: usize = 10;
+const T_PROTECTS: usize = 11;
+const T_TABLE_ASKS: usize = 12;
+const T_TABLE_ASK_NS: usize = 13;
+
+/// [`CENSUS_TIME`]: `n` more of `slot` for copies of `kind`.
+fn census_time(kind: usize, slot: usize, n: u64) {
+    if n != 0 {
+        CENSUS_TIME[kind * CT + slot].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+thread_local! {
+    /// With the [`census`]: nanoseconds this thread spent, since it began,
+    /// running jobs of other spreads while it waited for its own
+    /// ([`Spawned::finish`]), and waiting for the kept threads.
+    static WIDE_SPENT: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+/// [`WIDE_SPENT`] of this thread.
+fn wide_spent() -> [u64; 2] {
+    WIDE_SPENT.with(std::cell::Cell::get)
+}
+
+/// `ns` more of [`WIDE_SPENT`]`[which]`.
+fn wide_spend(which: usize, ns: u64) {
+    WIDE_SPENT.with(|c| {
+        let mut v = c.get();
+        v[which] += ns;
+        c.set(v);
+    });
+}
+
+/// Since the last copies line, `VICTORY_SOFT_WALK`
+/// (`crate::watch::soft_walk`): ranges of the runtime's table walked page by
+/// page and the nanoseconds of it; said to have nothing new, and their
+/// bytes; with `verify`, of those refreshed all the same: the refreshes, how
+/// many took something ("wrong") and its bytes, and their nanoseconds (what
+/// a skip saves).
+pub(crate) static SOFT_WALK: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Round 20, `VICTORY_TABLE_COMPARE=1` (off by default): a window's take of
+/// memory the runtime's table shows in part reads the title's bytes a 64 KiB
+/// page at a time into a buffer of its own, and writes into the copy only the
+/// 4 KiB parts that differ ([`Shadow::copy_compared`]). The copy ends as the
+/// plain take leaves it, byte for byte: the title's bytes as read, which is
+/// all the plain take puts in (what the title writes while either reads is
+/// found by the next asking alike). What it saves is the writing of the
+/// parts that were as they were; what it costs is reading the copy's.
+pub(crate) fn table_compare() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_TABLE_COMPARE");
+        if on {
+            tracing::info!(
+                "windows' takes of the runtime's table's pages compare before they write (VICTORY_TABLE_COMPARE=1): only the \
+                 4 KiB parts that differ go into the copy"
+            );
+        }
+        on
+    })
+}
+
+/// Since the last copies line, [`table_compare`]: takes, bytes read and
+/// compared, bytes of the parts that differed (written), nanoseconds
+/// (threads' sum).
+static TABLE_COMPARED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Of `title` and `held` (alike in length): the runs `(from, to)` of parts of
+/// `part` bytes that differ, adjacent ones joined.
+fn differing_runs(title: &[u8], held: &[u8], part: usize) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (k, (t, h)) in title.chunks(part).zip(held.chunks(part)).enumerate() {
+        if t == h {
+            continue;
+        }
+        let (a, b) = (k * part, k * part + t.len());
+        match runs.last_mut() {
+            Some(last) if last.1 == a => last.1 = b,
+            _ => runs.push((a, b)),
+        }
+    }
+    runs
+}
 
 /// Since the last copies line ([`census`]): landed pages compared (the
-/// echo), bytes and microseconds (threads' sum).
+/// echo), bytes and nanoseconds (threads' sum).
 static CENSUS_ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether this refresh is one of the [`census`]'s compared ones (one in
@@ -5013,9 +5185,39 @@ mod landing_tests {
 mod census_tests {
     use super::{
         C_FIRST, C_PARTS, C_SOFT, C_VIEW_GUARDED, C_VIEW_OPEN, ECHO_CHECK, ECHO_COMPARE, ECHO_COUNT, ECHO_SKIP, KERNEL_PAGE, QUIET_COUNT,
-        QUIET_SKIP, Shadow, census_of, census_reason, echo_choice, echo_quiet_of, same_parts,
+        QUIET_SKIP, Shadow, census_of, census_reason, differing_runs, echo_choice, echo_quiet_of, same_parts,
     };
     use std::sync::atomic::Ordering;
+
+    /// `VICTORY_SOFT_WALK`: off unless `verify` or `1`.
+    #[test]
+    fn the_walk_is_off_unless_set() {
+        use crate::watch::soft_walk_of;
+        assert_eq!(soft_walk_of(None), 0);
+        assert_eq!(soft_walk_of(Some("0")), 0);
+        assert_eq!(soft_walk_of(Some("yes")), 0);
+        assert_eq!(soft_walk_of(Some(" verify ")), 1);
+        assert_eq!(soft_walk_of(Some("1")), 2);
+    }
+
+    /// `VICTORY_TABLE_COMPARE`: the parts that differ, adjacent ones joined,
+    /// a short last part included; writing them makes the copy the title's.
+    #[test]
+    fn only_the_parts_that_differ_are_written() {
+        let title: Vec<u8> = (0..10 * 4 + 3).map(|i| i as u8).collect();
+        let mut held = title.clone();
+        assert!(differing_runs(&title, &held, 4).is_empty());
+        held[1] ^= 1; // part 0
+        held[8] ^= 1; // part 2
+        held[13] ^= 1; // part 3
+        held[42] ^= 1; // the short last part, 40..43
+        let runs = differing_runs(&title, &held, 4);
+        assert_eq!(runs, vec![(0, 4), (8, 16), (40, 43)]);
+        for &(a, b) in &runs {
+            held[a..b].copy_from_slice(&title[a..b]);
+        }
+        assert_eq!(held, title);
+    }
 
     /// `VICTORY_COPY_CENSUS` and `VICTORY_ECHO_QUIET`: off unless set.
     #[test]
@@ -5979,6 +6181,7 @@ impl Shadow {
             echo_now: AtomicU8::new(ECHO_COMPARE),
             echo_quiet_n: Default::default(),
             echo_owed: Mutex::new(Vec::new()),
+            walk_said: Mutex::new(Vec::new()),
         }
     }
 
@@ -6963,6 +7166,28 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        // `VICTORY_SOFT_WALK=verify`: this refresh was said to have nothing
+        // new by the walk ([`Shadow::nothing_new`]).
+        let walked = crate::watch::soft_walk() == 1 && {
+            let mut said = self.walk_said.lock().unwrap_or_else(|e| e.into_inner());
+            let at = said.iter().position(|&s| s == (address, len));
+            at.map(|at| said.swap_remove(at)).is_some()
+        };
+        let walk_began = walked.then(std::time::Instant::now);
+        let copied = self.update_walked(address, len);
+        if let Some(began) = walk_began {
+            SOFT_WALK[4].fetch_add(1, Ordering::Relaxed);
+            SOFT_WALK[7].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if copied > 0 {
+                SOFT_WALK[5].fetch_add(1, Ordering::Relaxed);
+                SOFT_WALK[6].fetch_add(copied as u64, Ordering::Relaxed);
+            }
+        }
+        copied
+    }
+
+    /// [`Shadow::update`], the walk's check apart.
+    fn update_walked(&self, address: usize, len: usize) -> usize {
         // In place: the card reads title memory itself. Only the GPU's
         // memory: the title wrote nothing there.
         if self.place.is_some() || self.gpu_only || crate::watch::gpu_only(address, address + len) {
@@ -6989,12 +7214,12 @@ impl Shadow {
         // `VICTORY_COPY_CENSUS`: every refresh timed, those that took nothing
         // too.
         if census() != 0 {
-            let (k, us) = (self.kind() * 6, began.elapsed().as_micros() as u64);
-            CENSUS_TIME[k].fetch_add(1, Ordering::Relaxed);
-            CENSUS_TIME[k + 1].fetch_add(us, Ordering::Relaxed);
+            let (k, ns) = (self.kind(), began.elapsed().as_nanos() as u64);
+            census_time(k, T_REFRESHES, 1);
+            census_time(k, T_ALL, ns);
             if copied == 0 {
-                CENSUS_TIME[k + 4].fetch_add(1, Ordering::Relaxed);
-                CENSUS_TIME[k + 5].fetch_add(us, Ordering::Relaxed);
+                census_time(k, T_NOTHING, 1);
+                census_time(k, T_NOTHING_NS, ns);
             }
         }
         copied
@@ -7024,6 +7249,7 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        let began = std::time::Instant::now();
         let start = self.start as usize;
         // (Not of a window in card memory the CPU maps: slow to read. Nor of
         // what has no copy of its own.)
@@ -7072,6 +7298,7 @@ impl Shadow {
             }
         }
         drop(mark);
+        census_time(self.kind(), T_CENSUS, began.elapsed().as_nanos() as u64);
         let k = self.kind() * CENSUS_REASONS * 3;
         for (r, c) in counts.iter().enumerate() {
             for (j, &n) in c.iter().enumerate() {
@@ -7233,6 +7460,33 @@ impl Shadow {
             None => {}
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        // Round 20, `VICTORY_SOFT_WALK`: a range the runtime's table shows,
+        // its pages looked at one by one (`crate::watch::nothing_new_quick`
+        // left it to this only with the switch).
+        if crate::watch::soft_walk() != 0 && crate::soft::involved(from, to) {
+            let began = std::time::Instant::now();
+            let said = crate::watch::nothing_new_soft_walk(from, to, start / PAGE, &copied, ranged);
+            drop(copied);
+            SOFT_WALK[0].fetch_add(1, Ordering::Relaxed);
+            SOFT_WALK[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if !said {
+                return false;
+            }
+            SOFT_WALK[2].fetch_add(1, Ordering::Relaxed);
+            SOFT_WALK[3].fetch_add((to - from) as u64, Ordering::Relaxed);
+            if crate::watch::soft_walk() == 1 {
+                // `verify`: refreshed all the same ([`Shadow::update`] counts
+                // what it took).
+                // (Said and never refreshed after, the oldest go: kept short.)
+                let mut said = self.walk_said.lock().unwrap_or_else(|e| e.into_inner());
+                if said.len() >= 64 {
+                    said.drain(..32);
+                }
+                said.push((address, len));
+                return false;
+            }
+            return true;
+        }
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, ranged);
         #[cfg(feature = "diagnostics")]
         if same {
@@ -7320,12 +7574,18 @@ impl Shadow {
             let asking = std::time::Instant::now();
             // `VICTORY_COPY_CENSUS`: the asking (and the guards it sets
             // again) timed apart from the taking.
-            let census_at = (census() != 0).then(std::time::Instant::now);
+            let census_at = (census() != 0).then(|| (std::time::Instant::now(), crate::watch::protect_spent()));
             let answer = crate::watch::writes(from, to, true);
-            let census_at = census_at.map(|at| {
+            let census_at = census_at.map(|(at, protects)| {
                 let now = std::time::Instant::now();
-                CENSUS_TIME[self.kind() * 6 + 2].fetch_add((now - at).as_micros() as u64, Ordering::Relaxed);
-                now
+                let (k, ns) = (self.kind(), (now - at).as_nanos() as u64);
+                census_time(k, T_ASKING, ns);
+                // (What the runtime's table answers alone: `crate::soft::writes`.)
+                if crate::soft::all(from, to) && crate::soft::involved(from, to) {
+                    census_time(k, T_TABLE_ASKS, 1);
+                    census_time(k, T_TABLE_ASK_NS, ns);
+                }
+                (now, protects)
             });
             #[cfg(feature = "diagnostics")]
             let taking = {
@@ -7347,8 +7607,12 @@ impl Shadow {
                     None
                 };
                 let copied = self.copy_stale(from, to, now, &written, crate::watch::parts_written, told.as_ref(), false);
-                if let Some(at) = census_at {
-                    CENSUS_TIME[self.kind() * 6 + 3].fetch_add(at.elapsed().as_micros() as u64, Ordering::Relaxed);
+                if let Some((at, protects)) = census_at {
+                    let k = self.kind();
+                    census_time(k, T_TAKING, at.elapsed().as_nanos() as u64);
+                    let now = crate::watch::protect_spent();
+                    census_time(k, T_PROTECT_NS, now.0 - protects.0);
+                    census_time(k, T_PROTECTS, now.1 - protects.1);
                 }
                 #[cfg(feature = "diagnostics")]
                 UPDATE_NS[1].fetch_add(taking.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -7375,12 +7639,14 @@ impl Shadow {
         let started = std::time::Instant::now();
         // `VICTORY_COPY_CENSUS`: not watched, all of it taken.
         let census_at = (census() != 0 && !AHEAD_HERE.get()).then(|| {
+            let at = std::time::Instant::now();
             self.census_runs(&[(from, to, true)], &[], &[], true);
-            std::time::Instant::now()
+            (at, std::time::Instant::now())
         });
         self.copy(from, to);
-        if let Some(at) = census_at {
-            CENSUS_TIME[self.kind() * 6 + 3].fetch_add(at.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if let Some((at, own)) = census_at {
+            census_time(self.kind(), T_TAKING, at.elapsed().as_nanos() as u64);
+            census_time(self.kind(), T_OWN, own.elapsed().as_nanos() as u64);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
@@ -7831,10 +8097,17 @@ impl Shadow {
         // (A first copy ahead stays on its one kept thread: spread, it would
         // take every kept thread, and the submitting thread waiting for its
         // own jobs takes queued parts too.)
+        // `VICTORY_COPY_CENSUS`: the parts' own work, on whichever thread,
+        // apart from what this thread does while it waits for them.
+        let timed = census() != 0 && !AHEAD_HERE.get();
         if bytes < LONG || !crate::watch::light() || AHEAD_HERE.get() {
             let once = opened.as_ref().map(|o| o.fired());
+            let began = timed.then(std::time::Instant::now);
             for (from, to, known) in runs {
                 self.take(from, to, known, once);
+            }
+            if let Some(began) = began {
+                census_time(self.kind(), T_OWN, began.elapsed().as_nanos() as u64);
             }
             return bytes;
         }
@@ -7850,13 +8123,23 @@ impl Shadow {
         }
         let this = std::ptr::from_ref(self) as usize;
         let once: Option<Arc<[usize]>> = opened.as_ref().map(|o| Arc::from(o.fired()));
+        let (kind, spent) = (self.kind(), timed.then(wide_spent));
         wide_each(parts.len(), move |i| {
             // SAFETY: `wide_each` returns when every part is done, before
             // the borrow of `self` ends. The parts lie apart.
             let this = unsafe { &*(this as *const Shadow) };
             let (from, to, known) = parts[i];
+            let began = timed.then(std::time::Instant::now);
             this.take(from, to, known, once.as_deref());
+            if let Some(began) = began {
+                census_time(kind, T_OWN, began.elapsed().as_nanos() as u64);
+            }
         });
+        if let Some(was) = spent {
+            let now = wide_spent();
+            census_time(kind, T_FOREIGN, now[0] - was[0]);
+            census_time(kind, T_WAITED, now[1] - was[1]);
+        }
         drop(opened);
         bytes
     }
@@ -8137,15 +8420,15 @@ impl Shadow {
                 let began = timed.then(std::time::Instant::now);
                 let new = self.echo_run(from, to, in_place, title);
                 if let Some(began) = began {
-                    let us = began.elapsed().as_micros() as u64;
+                    let ns = began.elapsed().as_nanos() as u64;
                     if census() != 0 {
                         CENSUS_ECHO[0].fetch_add((to - from) as u64, Ordering::Relaxed);
-                        CENSUS_ECHO[1].fetch_add(us, Ordering::Relaxed);
+                        CENSUS_ECHO[1].fetch_add(ns, Ordering::Relaxed);
                     }
                     if choice != ECHO_COMPARE {
                         ECHO_QUIET[0].fetch_add((to - from) as u64, Ordering::Relaxed);
                         ECHO_QUIET[1].fetch_add(new, Ordering::Relaxed);
-                        ECHO_QUIET[2].fetch_add(us, Ordering::Relaxed);
+                        ECHO_QUIET[2].fetch_add(ns, Ordering::Relaxed);
                     }
                 }
             }
@@ -8326,6 +8609,22 @@ impl Shadow {
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
+        // `VICTORY_TABLE_COMPARE=1`: a window's take of the runtime's table's
+        // pages writes only the parts that differ (not of a window in card
+        // memory the CPU maps: slow to read; nor of what has no copy of its
+        // own).
+        if self.window
+            && self.card.is_none()
+            && from < to
+            && table_compare()
+            && !self.mapped
+            && self.place.is_none()
+            && !self.gpu_only
+            && crate::soft::any(from, to)
+        {
+            self.copy_compared(from, to);
+            return to - from;
+        }
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
@@ -8340,6 +8639,46 @@ impl Shadow {
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
         to - from
+    }
+
+    /// [`Shadow::copy`] of a window, `[from, to)` inside the buffer, with
+    /// [`table_compare`]: the title's bytes a 64 KiB page at a time into a
+    /// buffer of this thread's, and of them into the copy only the 4 KiB
+    /// parts that differ from what it holds.
+    fn copy_compared(&self, from: usize, to: usize) {
+        const PART: usize = PAGE / 16;
+        thread_local! {
+            /// A page of title memory, as read.
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let began = std::time::Instant::now();
+        let start = self.start as usize;
+        let mut written = 0usize;
+        TITLE.with_borrow_mut(|title| {
+            title.resize(PAGE, 0);
+            let mut at = from;
+            while at < to {
+                let n = (PAGE - at % PAGE).min(to - at);
+                let title = &mut title[..n];
+                // (Pages that are not there read as zeros, as the plain take's.)
+                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                // SAFETY: inside the copy's mapping (`[from, to)` lies in the
+                // buffer); no shader writes it (`update_free`) and this
+                // refresh is the only one of the range.
+                let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+                for (a, b) in differing_runs(title, held, PART) {
+                    held[a..b].copy_from_slice(&title[a..b]);
+                    // After the bytes are in, as the plain take.
+                    self.changed(at - start + a, at - start + b);
+                    written += b - a;
+                }
+                at += n;
+            }
+        });
+        TABLE_COMPARED[0].fetch_add(1, Ordering::Relaxed);
+        TABLE_COMPARED[1].fetch_add((to - from) as u64, Ordering::Relaxed);
+        TABLE_COMPARED[2].fetch_add(written as u64, Ordering::Relaxed);
+        TABLE_COMPARED[3].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
     /// Whether shaders read and write this copy in the card's own memory

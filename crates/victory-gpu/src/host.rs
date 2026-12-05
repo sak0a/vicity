@@ -696,6 +696,7 @@ fn sweep() {
     {
         return;
     }
+    let _swept = crate::stages::open("the sweep itself (once a second)");
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
@@ -4674,7 +4675,8 @@ static LINE: Mutex<Line> = Mutex::new(Line {
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn line() -> std::sync::MutexGuard<'static, Line> {
-    LINE.lock().unwrap_or_else(|e| e.into_inner())
+    // (A wait for it is a stage of its own with `VICTORY_SUBMIT_STAGES`.)
+    crate::stages::lock(&LINE, "lock: the line of flights, held by another thread")
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
@@ -8094,6 +8096,7 @@ impl Host {
         }
         late_threads();
         if let Some(cut) = {
+            let _looking = crate::stages::open("submit: cuts looked for (steps on the card, copies at their place)");
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             card_steps::cut_for(&runs).into_iter().chain(early::cut_for(&runs)).min()
         } {
@@ -8121,6 +8124,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        let mut after = crate::stages::open("after submit: the flight put in the line");
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let lane_guards = sent.lane_guards;
@@ -8152,7 +8156,9 @@ impl Host {
             *flying >= late_most()
         };
         // (`VICTORY_PREP_WINDOWS=1`: what the flight writes is in the line.)
+        after.next("after submit: the holds of what it only refreshed let go");
         drop(lane_guards);
+        after.next("after submit: the waits behind it (settles are stages of their own)");
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         if told && !late_writes() {
@@ -8177,7 +8183,9 @@ impl Host {
         } else {
             LINE_MOVED.notify_one();
         }
+        after.next("after submit: the submission lock let go");
         drop(submitted);
+        drop(after);
         // (With the send stage its thread does it, after each send; with
         // `VICTORY_LAND_HELPER` the late helper, after each landing.)
         if !send_stage::on() && !land_by_helper() {
@@ -8527,6 +8535,11 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // (`VICTORY_SUBMIT_STAGES`: what comes before the lock is a stage too.)
+        let mut before = crate::stages::open("submit: before the lock (the prep joined, the heap pass's finds)");
+        crate::stages::add(crate::stages::TURNS, 1);
+        crate::stages::add(crate::stages::PARTS, 1 + parts.len() as u64);
+        crate::stages::add(crate::stages::LISTS_SENT, runs.len() as u64);
         for list in runs {
             if list.hudless.load(Ordering::Acquire) {
                 crate::framegen::submitted_hudless();
@@ -8538,18 +8551,21 @@ impl Host {
         }
         // R2 / M4: note this submission's turn on the lane, and stop/join any
         // background submission-time prep before reading or detaching its data.
+        before.next("submit: the prep joined (R2)");
         for list in runs {
             if let Some((prep, _)) = list.prep() {
                 prep.note_turn();
                 prep.finish_for_turn();
             }
         }
+        before.next("submit: what the heap pass found taken");
         // What the heap pass found for these lists, among their steps before
         // anything looks at them ([`coming_at_submit`]).
         for list in runs {
             list.take_given();
             list.take_coming();
         }
+        drop(before);
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -8558,6 +8574,8 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // (Inside the lock's stage, which is then the wait for the lock alone.)
+        let folds = crate::stages::open("submit: the folds made beside taken");
         let was_working = working(true);
         submitting(1, runs.len());
         // Reuse any `ListFront`s already folded at submission+translated time
@@ -8580,6 +8598,7 @@ impl Host {
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        drop(folds);
         stage.next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
@@ -11303,6 +11322,7 @@ impl HostList {
         drop(deferred);
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
+        crate::stages::add(crate::stages::COPIED, bytes);
         if crate::shadow::census() != 0 {
             LANE[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         }
@@ -12401,6 +12421,7 @@ impl Batch {
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        crate::stages::add(crate::stages::COPIED, copied as u64);
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
@@ -13543,6 +13564,8 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         crate::pace::presented();
+        // The lane's stages, frame by frame (`VICTORY_SUBMIT_STAGES`; off: a load).
+        crate::stages::frame();
         // The read guards of `crate::landreads`, `crate::cardowns` and
         // `crate::cardall` (off by default: nothing).
         {

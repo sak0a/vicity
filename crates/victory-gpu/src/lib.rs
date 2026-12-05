@@ -138,6 +138,8 @@ mod synctell;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
+/// The lane's stages frame by frame, long frames apart (`VICTORY_SUBMIT_STAGES`).
+mod stages;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;

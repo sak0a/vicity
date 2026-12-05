@@ -253,12 +253,30 @@ pub(crate) fn locked<T>(m: &Mutex<T>, cost: Cost) -> std::sync::MutexGuard<'_, T
     }
 }
 
-/// Times the scope it lives in, on a translating thread only.
-pub(crate) struct Timed(Option<(Cost, std::time::Instant)>);
+/// Times the scope it lives in, on a translating thread only (and, with
+/// `VICTORY_SUBMIT_STAGES`, is a stage of its own there, [`STAGES`]).
+pub(crate) struct Timed(Option<(Cost, std::time::Instant, crate::stages::Open)>);
+
+/// Per [`Cost`]: its stage (`VICTORY_SUBMIT_STAGES`), inside "translating
+/// list calls"; the locks' waits named apart from the work.
+const STAGES: [&str; 11] = [
+    "translating: a texture's host copy made",
+    "translating: a buffer (or a window) made",
+    "translating: staging taken for an upload",
+    "translating: waiting for new memory to be mapped",
+    "lock: the title buffers' maps (shadow BUFFERS), held by another thread",
+    "lock: a heap's texture queue, held by another thread",
+    "lock: a descriptor slot (Made), held by another thread",
+    "lock: the placed textures, held by another thread",
+    "lock: the runtime's changes of mapping, held by another thread",
+    "translating: a read-back buffer made by the driver",
+    "lock: the windows' map, held by another thread",
+];
 
 impl Drop for Timed {
     fn drop(&mut self) {
-        if let Some((cost, since)) = self.0 {
+        if let Some((cost, since, _)) = &self.0 {
+            let (cost, since) = (*cost, *since);
             let us = since.elapsed().as_micros() as u64;
             let c = &COSTS[cost as usize];
             c[0].fetch_add(1, Relaxed);
@@ -281,7 +299,7 @@ std::thread_local! {
 /// [`Timed`] for `cost`.
 #[inline]
 pub(crate) fn timed(cost: Cost) -> Timed {
-    Timed(TRANSLATOR.get().then(|| (cost, std::time::Instant::now())))
+    Timed(TRANSLATOR.get().then(|| (cost, std::time::Instant::now(), crate::stages::open(STAGES[cost as usize]))))
 }
 
 /// Whether this thread translates lists.
@@ -558,11 +576,14 @@ impl Recording {
                 self.began.store(micros_now(), Relaxed);
             }
             let waited = WAITED.get();
+            let translating = crate::stages::open("translating list calls");
             let (calls, closed, work) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            drop(translating);
             self.work.fetch_add(work, Relaxed);
             self.waited.fetch_add(WAITED.get().saturating_sub(waited), Relaxed);
             let us = began.elapsed().as_micros() as u64;
             STATS[0].fetch_add(calls, Relaxed);
+            crate::stages::add(crate::stages::CALLS, calls);
             STATS[1].fetch_add(us, Relaxed);
             self.busy.fetch_add(us, Relaxed);
             self.calls.fetch_add(calls, Relaxed);
@@ -580,6 +601,7 @@ impl Recording {
                 }
                 give_back(kept);
                 STATS[2].fetch_add(1, Relaxed);
+                crate::stages::add(crate::stages::TRANSLATED, 1);
                 self.finished();
                 let at = self.submitted_at.load(Relaxed);
                 if at != 0 {

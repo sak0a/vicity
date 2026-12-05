@@ -191,7 +191,21 @@ pub(crate) fn nothing_new_quick(start: usize, end: usize, ranged: u64) -> Option
     // alone (`crate::soft`), not to the bits and the journal; unless all of
     // the range is known to have none ([`soft_known`]).
     if crate::soft::involved(start, end) {
-        return Some(ranged != 0 && soft_known() && nothing_new_soft(first, last, ranged));
+        let walk = soft_walk() != 0;
+        if !soft_known() || ranged == 0 && !walk {
+            return Some(false);
+        }
+        let matter = if ranged != 0 { nothing_new_soft(first, last, ranged) } else { soft_matter(first, last, ranged) };
+        if matter == 0 && ranged != 0 {
+            return Some(true);
+        }
+        // `VICTORY_SOFT_WALK`: what was the matter is a note or a stamp
+        // after the asking that took the range whole (or none took it whole):
+        // the copy's pages are looked at, one by one ([`nothing_new_soft_walk`]).
+        if walk && matches!(matter, 0 | 4 | 5) {
+            return None;
+        }
+        return Some(false);
     }
     let known = published(start, end);
     let j = journal();
@@ -241,8 +255,19 @@ static SOFT_KNOWN: Counts<6> = Counts::new();
 
 /// [`nothing_new_quick`] for a range the table shows in part or whole, pages
 /// `[first, last)`: whether nothing was written after asking `ranged`, as the
-/// bits alone know it.
-fn nothing_new_soft(first: usize, last: usize, ranged: u64) -> bool {
+/// bits alone know it (0), else what was the matter first (see
+/// [`SOFT_KNOWN`]).
+fn nothing_new_soft(first: usize, last: usize, ranged: u64) -> usize {
+    let matter = soft_matter(first, last, ranged);
+    SOFT_KNOWN.add(matter, 1);
+    if matter == 0 {
+        QUICK.add(0, 1);
+    }
+    matter
+}
+
+/// [`nothing_new_soft`]'s look, counting nothing.
+fn soft_matter(first: usize, last: usize, ranged: u64) -> usize {
     // The blocks first, then what was noted or stamped of them (what opens a
     // view clears its bit before it can be written, and stamps after; a
     // block known clean by its bit changes only through a fault that clears
@@ -271,11 +296,54 @@ fn nothing_new_soft(first: usize, last: usize, ranged: u64) -> bool {
     if matter == 0 && crate::soft::newest_in(first, last).is_none_or(|newest| newest > ranged) {
         matter = 5;
     }
-    SOFT_KNOWN.add(matter, 1);
-    if matter == 0 {
-        QUICK.add(0, 1);
+    matter
+}
+
+/// Round 20, `VICTORY_SOFT_WALK` (off by default: unset or `0`): a refresh
+/// of a range the runtime's table shows, which its bits could not say clean
+/// only for a note or a stamp newer than the asking that took the range
+/// whole ([`nothing_new_soft`]), is said to have nothing new if every page
+/// of it was taken after its newest note and its newest stamp
+/// ([`nothing_new_soft_walk`]): what the asking would answer, which takes
+/// nothing then. `verify`: said so, and refreshed all the same, and what the
+/// refresh took counted ("wrong"). `1`: not refreshed.
+pub(crate) fn soft_walk() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| soft_walk_of(std::env::var("VICTORY_SOFT_WALK").ok().as_deref()))
+}
+
+/// [`soft_walk`]'s value: 0 off, 1 verify, 2 on.
+pub(crate) fn soft_walk_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("verify") => 1,
+        Some("1") => 2,
+        _ => 0,
     }
-    matter == 0
+}
+
+/// [`soft_walk`]: whether nothing of `[start, end)`, a range the table shows
+/// in part or whole, was written that the copy does not hold: `copied`
+/// (the asking after which each page from page `base` on was taken) and
+/// `ranged` as for [`nothing_new`]. Only if an asking now would do nothing
+/// but answer (every table page settled: no other view of it to guard
+/// again; every other block known clean by its bit: no guard to set again),
+/// and then answer with no page newer than the copy holds it: its notes in
+/// the journal and its stamps.
+pub(crate) fn nothing_new_soft_walk(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    // (The bits as `nothing_new_soft` looks at them: a note or a stamp after
+    // `ranged` is what the pages below are for.)
+    if !matches!(soft_matter(first, last, ranged), 0 | 4 | 5) {
+        return false;
+    }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+        return false;
+    };
+    if ranged == 0 && taken.contains(&0) {
+        return false;
+    }
+    let held = |page: usize, write: u64| write <= taken[page - first].max(ranged);
+    journal().notes.each(first, last, held) && crate::soft::stamps_each(first, last, held)
 }
 
 /// The pages of a range [`nothing_new_soft`] looks at, at most.
@@ -3243,6 +3311,33 @@ pub(crate) fn guarded(start: usize, end: usize) -> bool {
     PROTECTED.any(start / BLOCK, end.div_ceil(BLOCK))
 }
 
+thread_local! {
+    /// With `crate::shadow`'s census: nanoseconds this thread spent changing
+    /// guards' protections, and the changes, since it began.
+    static PROTECT_SPENT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// [`PROTECT_SPENT`] of this thread (`crate::shadow`'s census).
+pub(crate) fn protect_spent() -> (u64, u64) {
+    PROTECT_SPENT.with(std::cell::Cell::get)
+}
+
+/// Before a change of protection: when it began, with the census.
+fn protect_counted() -> Option<std::time::Instant> {
+    (crate::shadow::census() != 0).then(std::time::Instant::now)
+}
+
+/// After it: counted into [`PROTECT_SPENT`].
+fn protect_count(began: Option<std::time::Instant>) {
+    if let Some(began) = began {
+        let ns = began.elapsed().as_nanos() as u64;
+        PROTECT_SPENT.with(|c| {
+            let (t, n) = c.get();
+            c.set((t + ns, n + 1));
+        });
+    }
+}
+
 /// Whether a block of `[start, end)` is known view memory ([`VIEWS`]),
 /// guarded now or not (`crate::shadow`'s census).
 pub(crate) fn viewed(start: usize, end: usize) -> bool {
@@ -4465,8 +4560,10 @@ fn alias_read_only(g: &Guards, block: usize) -> (bool, bool) {
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    let counted = protect_counted();
     // SAFETY: title view memory; only its protection changes.
     let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
+    protect_count(counted);
     guard_class(block, 1);
     #[cfg(feature = "diagnostics")]
     {
@@ -5004,6 +5101,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        let counted = protect_counted();
         // SAFETY: title view memory; only its protection changes.
         let mut done = unsafe {
             VirtualProtect(
@@ -5013,6 +5111,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
                 &mut old,
             ) != 0
         };
+        protect_count(counted);
         if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
             // What is there is not for us to guard (code, or memory the
             // title protects itself): as it was.
@@ -5322,8 +5421,10 @@ fn plain_first_pages(blocks: &[usize]) -> Vec<bool> {
 fn change_run(from: usize, to: usize, new: u32) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let mut old = 0;
+    let counted = protect_counted();
     // SAFETY: title view memory; only its protection changes.
     let done = unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, new, &mut old) } != 0;
+    protect_count(counted);
     if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
         let mut was = 0;
         // SAFETY: as above: the first block as it was.

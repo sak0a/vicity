@@ -583,6 +583,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     // SAFETY: the title passes `count` lists.
     crate::bvh_sizes::submitted(unsafe { std::slice::from_raw_parts(lists, count as usize) });
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
+    crate::stages::title_submitted();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
     #[cfg(windows)]

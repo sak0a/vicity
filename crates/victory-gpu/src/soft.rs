@@ -972,6 +972,15 @@ pub(crate) fn settled_word(word: usize) -> u64 {
     quiet & !WAITING.word(word)
 }
 
+/// The stamps of pages `[first, last)`, in page order, `each` of them until
+/// it says no: whether it never did (`crate::watch::nothing_new_soft_walk`).
+pub(crate) fn stamps_each(first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
+    if !ANY.load(Ordering::Acquire) {
+        return true;
+    }
+    STAMPS.read().unwrap_or_else(|e| e.into_inner()).range(first..last).all(|(&page, &w)| each(page, w))
+}
+
 /// The stamp of `page` (a page number), if the table shows it.
 pub(crate) fn stamp_of(page: usize) -> Option<u64> {
     if !ANY.load(Ordering::Acquire) {

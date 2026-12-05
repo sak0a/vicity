@@ -34,15 +34,18 @@ pub use record::{Span, span};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) use record::{called, card_wait, on, polled, presented, sent, ticks, title_thread, told};
 
-/// A span of ours: from where it is made until it is dropped.
+/// A span of ours: from where it is made until it is dropped. (Without the
+/// timeline: timed only for the lane's stages, `crate::stages`.)
 #[cfg(not(all(windows, feature = "diagnostics")))]
-pub struct Span;
+pub struct Span(crate::stages::Open);
 
 #[cfg(not(all(windows, feature = "diagnostics")))]
 impl Span {
     /// The span ends here and another begins.
     #[inline(always)]
-    pub fn next(&mut self, _name: &'static str) {}
+    pub fn next(&mut self, name: &'static str) {
+        self.0.next(name);
+    }
 
     /// The span ends here.
     #[inline(always)]
@@ -52,6 +55,6 @@ impl Span {
 /// A span named `name`.
 #[cfg(not(all(windows, feature = "diagnostics")))]
 #[inline(always)]
-pub fn span(_name: &'static str) -> Span {
-    Span
+pub fn span(name: &'static str) -> Span {
+    Span(crate::stages::open(name))
 }

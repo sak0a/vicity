@@ -347,6 +347,15 @@ impl<W: Work> Lane<W> {
                     }
                     (why, Instant::now())
                 });
+                // (`VICTORY_SUBMIT_STAGES`: standing is a stage of the lane.)
+                let _stood = crate::stages::open(match standing.map(|s| s.0) {
+                    Some(STOOD_EMPTY) => "the line: stood with nothing in it",
+                    Some(STOOD_LISTS) => "the line: stood at lists not yet translated",
+                    Some(STOOD_FENCE) => "the line: stood at a queue's fence",
+                    Some(STOOD_VALUE) => "the line: stood at a value in memory",
+                    Some(_) => "the line: stood at something else",
+                    None => "the line: stood, asked to look again",
+                });
                 while state.asked == state.served {
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -366,7 +375,10 @@ impl<W: Work> Lane<W> {
                 }
                 (state.asked, state.next)
             };
+            // (The jobs are stages of their own; this is what is between them.)
+            let looking = crate::stages::open("the line: looking at it, between jobs");
             self.look(limit);
+            drop(looking);
             let mut state = self.lock();
             state.served = state.served.max(asked);
             drop(state);
@@ -1388,6 +1400,7 @@ pub(super) fn present(
 ) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
+    crate::stages::title_presented();
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");

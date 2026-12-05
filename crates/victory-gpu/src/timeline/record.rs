@@ -171,6 +171,8 @@ pub struct Span {
     name: &'static str,
     /// When it began (0: nothing is recorded).
     began: u64,
+    /// The lane's stages (`crate::stages`, `VICTORY_SUBMIT_STAGES`).
+    stage: crate::stages::Open,
 }
 
 /// A span named `name`.
@@ -179,6 +181,7 @@ pub fn span(name: &'static str) -> Span {
     Span {
         name,
         began: if on() { ticks() } else { 0 },
+        stage: crate::stages::open(name),
     }
 }
 
@@ -187,6 +190,7 @@ impl Span {
     #[inline(always)]
     pub fn next(&mut self, name: &'static str) {
         self.close();
+        self.stage.next(name);
         (self.name, self.began) = (name, if on() { ticks() } else { 0 });
     }
 

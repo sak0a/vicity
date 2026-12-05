@@ -67,6 +67,7 @@
 //! [`SWEEP`] frames.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
@@ -113,13 +114,98 @@ const VIEW: u64 = 256 << 10;
 const BUILT: u64 = 4 << 20;
 /// The biggest title buffer whose builder results come back.
 const BACK: u64 = 256 << 10;
-/// Pages taken from the faults, of one frame and in all, at most: a ray in a
-/// structure that is not right goes anywhere, and 2,048 a frame took all the
-/// pages there are in the first seconds (run light-4).
+/// Pages taken from the faults, of one frame and in all, at most, unless
+/// [`fault_caps`] says otherwise: a ray in a structure that is not right goes
+/// anywhere, and 2,048 a frame took all the pages there are in the first
+/// seconds (run light-4).
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
+
+/// How many pages the faults may bring in, and whether the faults are only
+/// watched once that is reached.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FaultCaps {
+    /// Of one frame, at least 1 (`VICTORY_MEMORY_FAULTS_FRAME`, [`FAULTS`]).
+    frame: usize,
+    /// In all (`VICTORY_MEMORY_FAULTS_ALL`, [`FAULTS_ALL`]; `0`: no cap).
+    all: Option<usize>,
+    /// `VICTORY_MEMORY_FAULTS_WATCH=1`: past the cap in all the fault list is
+    /// still read every frame (no sink on the card) and what it names is
+    /// counted, nothing is brought in.
+    watch: bool,
+}
+
+impl FaultCaps {
+    const DEFAULT: FaultCaps = FaultCaps {
+        frame: FAULTS,
+        all: Some(FAULTS_ALL),
+        watch: false,
+    };
+
+    /// From the settings' text (decimal); what does not read as a number
+    /// keeps the default.
+    fn parse(all: Option<&str>, frame: Option<&str>, watch: Option<&str>) -> FaultCaps {
+        let number = |text: Option<&str>| text.and_then(|t| t.trim().parse::<usize>().ok());
+        FaultCaps {
+            frame: number(frame).map_or(FAULTS, |n| n.max(1)),
+            all: match number(all) {
+                Some(0) => None,
+                Some(n) => Some(n),
+                None => Some(FAULTS_ALL),
+            },
+            watch: watch.is_some_and(|w| w.trim() == "1"),
+        }
+    }
+
+    /// Whether `faulted` pages taken from faults reach the cap in all.
+    fn reached(&self, faulted: usize) -> bool {
+        self.all.is_some_and(|all| faulted >= all)
+    }
+
+    /// Whether faults may take the last [`SPARE`] pages of [`MOST`] (only
+    /// up to the default cap in all: more could leave the builder none).
+    fn may_take_spare(&self) -> bool {
+        self.all.is_some_and(|all| all <= FAULTS_ALL)
+    }
+}
+
+/// The cap in all as the status line says it.
+struct CapText(Option<usize>);
+
+impl std::fmt::Display for CapText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(n) => write!(f, "{n}"),
+            None => f.write_str("no cap"),
+        }
+    }
+}
+
+/// [`FaultCaps`] of this run, read once; an INFO line names them when they
+/// are not the defaults.
+fn fault_caps() -> FaultCaps {
+    static CAPS: std::sync::OnceLock<FaultCaps> = std::sync::OnceLock::new();
+    *CAPS.get_or_init(|| {
+        let var = |name: &str| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
+        let (all, frame, watch) =
+            (var("VICTORY_MEMORY_FAULTS_ALL"), var("VICTORY_MEMORY_FAULTS_FRAME"), var("VICTORY_MEMORY_FAULTS_WATCH"));
+        let caps = FaultCaps::parse(all.as_deref(), frame.as_deref(), watch.as_deref());
+        if caps != FaultCaps::DEFAULT {
+            tracing::info!(
+                all = %CapText(caps.all),
+                frame = caps.frame,
+                watch = caps.watch,
+                "title memory by address: pages taken from faults, at most (VICTORY_MEMORY_FAULTS_ALL, VICTORY_MEMORY_FAULTS_FRAME, VICTORY_MEMORY_FAULTS_WATCH)"
+            );
+        }
+        caps
+    })
+}
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
+/// For so many frames after it changed a copy is brought up by every list
+/// ([`Memory::bring_up`]).
+const DIRTY_WINDOW: u64 = YOUNG + 4;
 
 /// What a draw or dispatch does with title memory by address.
 #[derive(Clone, Copy, PartialEq)]
@@ -191,8 +277,9 @@ struct Memory {
     /// The CPU's entries (number, offset), and the copy shaders read.
     directory: (*mut u32, Arc<Shadow>),
     faults: (ID3D12Resource, *mut u32, u64),
-    /// GPU-local sink swapped in for `Ready::faults` once `faulted >= FAULTS_ALL`
-    /// so unmapped-page fault stores stay in GPU L2 instead of crossing PCIe.
+    /// GPU-local sink swapped in for `Ready::faults` once the cap in all is
+    /// reached ([`FaultCaps`]; not with `watch`) so unmapped-page fault stores
+    /// stay in GPU L2 instead of crossing PCIe.
     fault_sink: Option<(ID3D12Resource, u64)>,
     /// Descriptor slot `n` (heap slot `base + 1 + n`): `(resource, byte_len)`.
     views: Vec<(ID3D12Resource, u64)>,
@@ -242,6 +329,10 @@ struct Memory {
     /// one `copy_mapped` call instead of 16 separate 4 KiB calls.
     bring_buf: Box<[u8; PAGE as usize]>,
     stats: Stats,
+    /// What was last published for [`ReadyMemo`], and its generation
+    /// ([`Memory::publish`]).
+    published: Option<Published>,
+    generation: u64,
     /// The programs that used memory by address since the faults were last
     /// read (diagnostics builds only).
     #[cfg(feature = "diagnostics")]
@@ -270,6 +361,13 @@ struct Stats {
     /// view, a structure named in upload memory.
     came: [u64; 4],
     micros: u64,
+    /// With [`FaultCaps::watch`], past the cap: frames, pages the faults
+    /// named that had no copy, of them the title's, and some of those.
+    watched_frames: u64,
+    watched: [u64; 2],
+    watched_some: std::collections::BTreeSet<u64>,
+    /// Generations published ([`Memory::publish`]).
+    generations: u64,
 }
 
 // SAFETY: the mappings are of memory the struct owns; all access is under
@@ -278,7 +376,246 @@ unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
+/// Whether a dispatch whose by-address arguments its list made ready before
+/// is found done without the lock (`VICTORY_MEMORY_READY_MEMO`, on; `0`:
+/// every dispatch goes through [`ready`] under the lock, as before). With it
+/// also: a page that has a copy is not asked of the write watch again
+/// ([`Memory::possible_held`]), and the copies are declared once per list
+/// for its landings while they stay the same ([`Memory::bring_up_land`]).
+/// Off by itself while `VICTORY_BVH_TRACE=1` or `VICTORY_MEMORY_DUMP` is set
+/// (diagnostics): they note every dispatch under the lock.
+pub(crate) fn ready_memo_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static NOTING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let noting = *NOTING.get_or_init(|| {
+            std::env::var_os("VICTORY_BVH_TRACE").is_some_and(|v| v == "1") || std::env::var_os("VICTORY_MEMORY_DUMP").is_some()
+        });
+        if noting {
+            return false;
+        }
+    }
+    crate::toggled!("VICTORY_MEMORY_READY_MEMO")
+}
+
+/// What [`Memory::publish`] last put out, for [`ReadyMemo`] to look at
+/// without the lock: the generation, the frame whose upkeep is done, and
+/// whether a builder dispatch would find its spare pages ([`SPARE`]).
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+static FRAME_SEEN: AtomicU64 = AtomicU64::new(u64::MAX);
+static SPARE_THERE: AtomicBool = AtomicBool::new(false);
+
+/// Since the last memory line: dispatches that read and that build found
+/// done without the lock ([`ReadyMemo`]); times the lock was waited for and
+/// microseconds, by lists (in [`ready`]) and by submissions (landings).
+static FOUND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static WAITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Who takes the lock, for [`WAITS`].
+#[derive(Clone, Copy)]
+enum Waiter {
+    List = 0,
+    Submission = 2,
+}
+
+/// [`MEMORY`] locked; a wait for it is counted and timed ([`WAITS`]).
+fn lock_memory(by: Waiter) -> std::sync::MutexGuard<'static, Option<Memory>> {
+    match MEMORY.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let since = std::time::Instant::now();
+            let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+            WAITS[by as usize].fetch_add(1, Ordering::Relaxed);
+            WAITS[by as usize + 1].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            guard
+        }
+    }
+}
+
+/// What [`ready`] reads of the shared state that a list's second call with
+/// the same arguments would find otherwise than its first did. A change of
+/// any is another generation ([`Memory::publish`]):
+///
+/// - `frame`: the frame's upkeep (faults taken, pages looked at again);
+/// - `views`, `chunks`, `arenas`: a copy numbered, an arena or pool made
+///   (the heap's run of views grows, the copies declared change);
+/// - `dirty_epoch`: the directory or an arena chunk first changed in a
+///   frame. Pages brought in or given back, by any list or landing, change
+///   the directory and the arenas, and reach a list through the copies it
+///   declared (their refreshes run at its submission and take what is
+///   there then); what the list declares changes only with this epoch and
+///   the counts above (the key of [`Memory::bring_up`] in [`ready`]);
+/// - `sink`: the faults written to the card's sink ([`Ready::faults`]);
+/// - `heaps`: a view heap given its run;
+/// - `open`, `windows`: a title buffer the builder may store in, a window of
+///   title memory made (they come with a directory change anyway).
+///
+/// Not in it: the directory's own address (made once, never moved).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Published {
+    frame: u64,
+    views: usize,
+    chunks: usize,
+    arenas: usize,
+    dirty_epoch: u64,
+    sink: bool,
+    heaps: usize,
+    open: usize,
+    windows: usize,
+}
+
+/// Whether `now` differs from what was published last (and is then kept).
+fn another_generation(last: &mut Option<Published>, now: Published) -> bool {
+    if *last == Some(now) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+/// Whether a call memoised at `generation` may be found done: nothing
+/// [`Published`] changed since (`published`), the frame's upkeep is done
+/// (`seen`, against `frame`; the first call of a frame never is), and a
+/// dispatch that builds finds its spare pages (else [`ready`] would make an
+/// arena first).
+fn may_skip(generation: u64, published: u64, seen: u64, frame: u64, spare: bool, builds: bool) -> bool {
+    generation == published && seen == frame && (spare || !builds)
+}
+
+/// Per list ([`crate::draw::State`]): the by-address arguments [`ready`] made
+/// ready in it in one generation, so a dispatch with the same ones skips the
+/// lock. A list's second call with the same arguments finds every page,
+/// copy and declaration its first asked for already in the list
+/// ([`HostList::first_use`], kept until the list's reset), so it would map,
+/// bring and declare nothing and give the same [`Ready`]: as long as the host
+/// list, the view heap and the generation are the same.
+#[derive(Default)]
+pub(crate) struct ReadyMemo {
+    /// The host list and view heap (by address), the generation, and what
+    /// `ready` gave them.
+    list: usize,
+    heap: usize,
+    generation: u64,
+    ready: Option<Ready>,
+    /// The arguments made ready, by their hash, whole ([`ReadyMemo::key_of`]).
+    named: HashMap<u64, Box<[u64]>, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The arguments of the call under way.
+    key: Vec<u64>,
+    /// What the list's landings declared last ([`Memory::bring_up_land`]).
+    land: Option<LandSig>,
+    /// The scratch the caller gathers the arguments in (kept for its room).
+    pub(crate) scratch: (Vec<u64>, Vec<u64>, Vec<u32>),
+}
+
+impl ReadyMemo {
+    /// Forgets all: a new host list has declared nothing.
+    pub(crate) fn forget(&mut self) {
+        self.ready = None;
+        self.named.clear();
+        self.land = None;
+    }
+
+    /// Whether nothing is known.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ready.is_none() && self.named.is_empty() && self.land.is_none()
+    }
+
+    /// Tests: a call and a landing noted, as `ready` notes them.
+    #[cfg(test)]
+    pub(crate) fn note_for_test(&mut self) {
+        self.key_of(&[0x10_0000_0000], &[], &[1, 2], Use::Reads, None);
+        self.keep(1, 2, 3, Ready { directory: 4, faults: 5, base: 6 });
+        self.land = Some(LandSig { list: 1, title_writes: 0, slots: 0, chunks: Vec::new() });
+    }
+
+    /// The call's arguments into `key`: what it does, its threads, and each
+    /// list with its length.
+    fn key_of(&mut self, addresses: &[u64], written: &[u64], constants: &[u32], use_: Use, threads: Option<[u32; 3]>) {
+        let key = &mut self.key;
+        key.clear();
+        key.push(match use_ {
+            Use::Reads => 0,
+            Use::Builds { back: false } => 1,
+            Use::Builds { back: true } => 2,
+        });
+        match threads {
+            Some([x, y, z]) => key.extend([u64::from(x) | u64::from(y) << 32, u64::from(z)]),
+            None => key.extend([u64::MAX, u64::MAX]),
+        }
+        key.push(addresses.len() as u64);
+        key.extend_from_slice(addresses);
+        key.push(written.len() as u64);
+        key.extend_from_slice(written);
+        key.push(constants.len() as u64);
+        key.extend(constants.iter().map(|&c| u64::from(c)));
+    }
+
+    fn hash(key: &[u64]) -> u64 {
+        use std::hash::Hasher as _;
+        let mut h = crate::host::AddressHash::default();
+        for &word in key {
+            h.write_u64(word);
+        }
+        h.finish()
+    }
+
+    /// What `ready` gave the call in `key` before, if it may be found done
+    /// (`may`: [`may_skip`] for the memo's generation).
+    fn found(&self, list: usize, heap: usize, may: impl FnOnce(u64) -> bool) -> Option<Ready> {
+        let ready = self.ready?;
+        if self.list != list || self.heap != heap || self.named.is_empty() {
+            return None;
+        }
+        let known = self.named.get(&Self::hash(&self.key))?;
+        (known[..] == self.key[..] && may(self.generation)).then_some(ready)
+    }
+
+    /// The call in `key` was made ready at `generation` and gave `ready`.
+    fn keep(&mut self, list: usize, heap: usize, generation: u64, ready: Ready) {
+        if self.list != list || self.heap != heap || self.generation != generation || self.ready != Some(ready) {
+            self.named.clear();
+            (self.list, self.heap, self.generation, self.ready) = (list, heap, generation, Some(ready));
+        }
+        // (A hash met by other arguments: those are found no more.)
+        self.named.insert(Self::hash(&self.key), self.key.as_slice().into());
+    }
+}
+
+/// What [`Memory::bring_up`] with landings declares in a list: the list, how
+/// often title memory was written in it before ([`HostList::title_writes`]:
+/// what was declared before such a write is declared again after it), the
+/// numbered copies, and the arena chunks it brings up (a bit each).
+#[derive(Clone, Debug, PartialEq)]
+struct LandSig {
+    list: usize,
+    title_writes: u64,
+    slots: usize,
+    chunks: Vec<u64>,
+}
+
+/// For the log (`VICTORY_COPY_WAIT_TRACE`): what `shadow` is to title memory
+/// by address, if anything. Does not wait for the lock.
+pub(crate) fn role_of(shadow: &Shadow) -> Option<&'static str> {
+    let memory = match MEMORY.try_lock() {
+        Ok(m) => m,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Some("not known (busy)"),
+    };
+    let memory = memory.as_ref()?;
+    let this = std::ptr::from_ref(shadow);
+    if std::ptr::eq(Arc::as_ptr(&memory.directory.1), this) {
+        return Some("the directory");
+    }
+    if memory.slot_shadows.iter().flatten().any(|s| std::ptr::eq(Arc::as_ptr(s), this)) {
+        return Some(if shadow.is_window() { "a window of a page with small buffers" } else { "a numbered title buffer" });
+    }
+    memory.arena_chunks.iter().any(|c| std::ptr::eq(Arc::as_ptr(&c.shadow), this)).then_some("an arena chunk")
+}
+
 /// What a draw binds.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Ready {
     pub(crate) directory: u64,
     pub(crate) faults: u64,
@@ -353,6 +690,8 @@ impl Memory {
             refused: Default::default(),
             bring_buf: Box::new([0u8; PAGE as usize]),
             stats: Stats::default(),
+            published: None,
+            generation: GENERATION.load(Ordering::Relaxed),
             #[cfg(feature = "diagnostics")]
             programs: Default::default(),
             #[cfg(feature = "diagnostics")]
@@ -363,9 +702,11 @@ impl Memory {
     }
 
     /// GPU virtual address for shader fault writes: switches to a GPU-local
-    /// sink once `faulted >= FAULTS_ALL` so fault stores stop crossing PCIe.
+    /// sink once the cap in all is reached so fault stores stop crossing
+    /// PCIe (not while the faults are watched, [`FaultCaps::watch`]).
     fn faults_gpu(&mut self) -> u64 {
-        if self.faulted >= FAULTS_ALL {
+        let caps = fault_caps();
+        if caps.reached(self.faulted) && !caps.watch {
             if self.fault_sink.is_none()
                 && let Some(host) = host()
                 && let Some(buf) = host.uav_buffer(u64::from(MEMORY_FAULTS) * 4)
@@ -402,19 +743,94 @@ impl Memory {
     /// this frame, and the title's GPU memory. (A shader's pointer, or a
     /// constant taken for an address, may be anything.)
     fn possible(&mut self, page: u64) -> bool {
-        // Not the last entry: addresses past the directory read it, and it
-        // stays empty.
-        if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 || self.refused.contains(&page) {
+        if !in_directory(page) || self.refused.contains(&page) {
             return false;
         }
-        let at = (page * PAGE) as usize;
-        let ours = crate::texture::committed(at as *const u8, PAGE as usize)
-            && crate::watch::writes(at, at + PAGE as usize, true).is_some();
+        let ours = title_page(page);
         if !ours {
             self.refused.insert(page);
             self.stats.unknown += 1;
         }
         ours
+    }
+
+    /// [`Memory::possible`], but with `quick` a page that has a copy and is
+    /// committed is not asked of the write watch again: it was the title's
+    /// when it was given its copy (through `possible`, or as a page of a
+    /// title buffer's copy). The working-set question stays, as does a page
+    /// turned down this frame. (A held page whose memory went: `possible`.)
+    fn possible_held(&mut self, page: u64, quick: bool) -> bool {
+        if quick
+            && in_directory(page)
+            && !self.refused.contains(&page)
+            && self.copy_of(page).is_some()
+            && crate::texture::committed((page * PAGE) as *const u8, PAGE as usize)
+        {
+            return true;
+        }
+        self.possible(page)
+    }
+
+    /// What [`ReadyMemo`] looks at, put out before the lock is let go
+    /// (every place that takes it and may change something calls this):
+    /// another generation if [`Published`] changed. The generation of what
+    /// was done under the lock just now.
+    fn publish(&mut self) -> u64 {
+        let now = Published {
+            frame: self.frame,
+            views: self.views.len(),
+            chunks: self.arena_chunks.len(),
+            arenas: self.arenas.len(),
+            dirty_epoch: self.dirty_epoch,
+            sink: self.fault_sink.is_some(),
+            heaps: self.heaps.len(),
+            open: self.open.len(),
+            windows: self.windows,
+        };
+        if another_generation(&mut self.published, now) {
+            self.generation += 1;
+            self.stats.generations += 1;
+        }
+        FRAME_SEEN.store(self.frame, Ordering::Relaxed);
+        SPARE_THERE.store(self.free.len() >= SPARE || self.pages.len() + self.free.len() >= MOST, Ordering::Relaxed);
+        GENERATION.store(self.generation, Ordering::Release);
+        self.generation
+    }
+
+    /// What [`Memory::bring_up`] with landings would declare in `list` now.
+    fn land_sig(&self, list: &HostList) -> LandSig {
+        let mut chunks = vec![0u64; self.arena_chunks.len().div_ceil(64)];
+        for (i, chunk) in self.arena_chunks.iter().enumerate() {
+            if self.brought_up(chunk, true) {
+                chunks[i / 64] |= 1 << (i % 64);
+            }
+        }
+        LandSig {
+            list: std::ptr::from_ref(list) as usize,
+            title_writes: list.title_writes(),
+            slots: self.slot_shadows.len(),
+            chunks,
+        }
+    }
+
+    /// [`Memory::bring_up`] for a landing at the submission of `list`. With
+    /// `memo` (`VICTORY_MEMORY_READY_MEMO`) only when it would declare other
+    /// copies than it did for the list's last landing, or title memory was
+    /// written in the list since: else every refresh it asks for is found
+    /// declared already (once per range until a write of title memory,
+    /// `HostList::defer_refresh`), and the 60-90 of them were asked for
+    /// again for every structure, under the lock.
+    fn bring_up_land(&self, list: &HostList, memo: Option<&mut Option<LandSig>>) {
+        let Some(last) = memo else {
+            self.bring_up(list, true);
+            return;
+        };
+        let sig = self.land_sig(list);
+        if last.as_ref() == Some(&sig) {
+            return;
+        }
+        self.bring_up(list, true);
+        *last = Some(sig);
     }
 
     /// Gives a copy a descriptor slot number, if one is left.
@@ -805,12 +1221,23 @@ impl Memory {
             // 16 separate 4 KiB calls (16x fewer soft-page / SEH lookups).
             crate::host::copy_mapped(self.bring_buf.as_mut_ptr(), (page * PAGE) as *const u8, PAGE as usize, false);
             let mut page_changed = 0u64;
+            // Held from the first piece that changes (an arena that is its own
+            // CPU side keeps the page's bytes of the last refresh first,
+            // `crate::shadow::arena_staging`).
+            let mut writing = None;
             for piece in (0..PAGE as usize).step_by(PIECE) {
                 let title: &[u8; PIECE] = self.bring_buf[piece..piece + PIECE].try_into().unwrap();
                 // SAFETY: a page of an arena of ours, under the mutex.
                 let ours = unsafe { std::slice::from_raw_parts_mut((held_at + piece) as *mut u8, PIECE) };
+                if !never && *ours == title[..] {
+                    continue;
+                }
+                if writing.is_none() {
+                    writing = Some(shadow.arena_write(base, PAGE as usize));
+                }
                 page_changed += merge(title, ours, never) as u64;
             }
+            drop(writing);
             self.stats.changed += page_changed * 4;
             if never {
                 shadow.resend(base, base + PAGE as usize);
@@ -925,6 +1352,7 @@ impl Memory {
             // SAFETY: a page of an arena of ours, under the mutex.
             let ours = unsafe { std::slice::from_raw_parts_mut((held_at + at) as *mut u8, n) };
             if *ours != title[..n] {
+                let _writing = shadow.arena_write(base + at, n);
                 ours.copy_from_slice(&title[..n]);
                 crate::watch::wrote(held_at + at, n);
                 wrote = true;
@@ -941,10 +1369,16 @@ impl Memory {
 
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
+        let caps = fault_caps();
+        let capped = caps.reached(self.faulted);
         // Once the fault cap is reached and shaders write to the GPU-local sink,
         // no more pages can be mapped from faults; skip scanning the shared buffer.
-        if self.faulted >= FAULTS_ALL && self.fault_sink.is_some() {
+        if capped && self.fault_sink.is_some() {
             return;
+        }
+        let watching = capped && caps.watch;
+        if watching {
+            self.stats.watched_frames += 1;
         }
         let mut pages = Vec::new();
         for i in 1..MEMORY_FAULTS as usize {
@@ -963,9 +1397,18 @@ impl Memory {
             return;
         }
         pages.sort_unstable();
+        if watching {
+            self.watch_faults(&pages);
+            return;
+        }
         let mut made = 0;
         for &page in &pages {
-            if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
+            if made < caps.frame
+                && !caps.reached(self.faulted)
+                && self.copy_of(page).is_none()
+                && self.room_for_faults(caps)
+                && self.map(page)
+            {
                 made += 1;
                 self.faulted += 1;
                 self.bring(page, page + 1);
@@ -994,6 +1437,48 @@ impl Memory {
                 ?programs,
                 "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); those that are the title's are there now; 0x1fffff0000 stands for every address from 128 GiB on, which lanes that do not run name too"
             );
+        }
+    }
+
+    /// Whether a fault may take another page: with a cap in all above the
+    /// default (or none) the last [`SPARE`] pages of [`MOST`] stay for the
+    /// builder. (A page it may not have is counted and dropped as any fault
+    /// [`Memory::map`] cannot place.)
+    fn room_for_faults(&self, caps: FaultCaps) -> bool {
+        if caps.may_take_spare() || self.pages.len() + SPARE < MOST {
+            return true;
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                MOST,
+                SPARE,
+                "title memory by address: faults take no more pages; the last ones are kept for the structure builder"
+            );
+        });
+        false
+    }
+
+    /// Past the cap in all with [`FaultCaps::watch`]: what the faults name
+    /// is counted (pages that have no copy, of them those that are the
+    /// title's, some of those); nothing is brought in.
+    fn watch_faults(&mut self, pages: &[u64]) {
+        let mut last = None;
+        for &page in pages {
+            if last == Some(page) {
+                continue;
+            }
+            last = Some(page);
+            if self.copy_of(page).is_some() {
+                continue;
+            }
+            self.stats.watched[0] += 1;
+            if !self.refused.contains(&page) && title_page(page) {
+                self.stats.watched[1] += 1;
+                if self.stats.watched_some.len() < 4096 {
+                    self.stats.watched_some.insert(page);
+                }
+            }
         }
     }
 
@@ -1043,6 +1528,7 @@ impl Memory {
                 && !self.pages.contains_key(&page)
                 && let Some(shadow) = self.slot_shadows.get(k).and_then(Option::as_ref)
             {
+                crate::host::copy_wait::asking(crate::host::copy_wait::Asked::ByAddressSmall);
                 shadow.refresh(list, at, n);
                 shadow.gpu_writes(list, at, n);
                 self.stats.back += 1;
@@ -1059,21 +1545,31 @@ impl Memory {
     /// `victory-submit` does not issue hundreds of 64 MiB `GetWriteWatch`
     /// kernel scans per frame over static unpacked arenas.
     fn bring_up(&self, list: &HostList, has_land: bool) {
-        const DIRTY_WINDOW: u64 = YOUNG + 4;
         if has_land || self.frame <= self.directory_dirty_frame.saturating_add(DIRTY_WINDOW) {
             let (start, len) = self.directory.1.span();
+            crate::host::copy_wait::asking(crate::host::copy_wait::Asked::ByAddressDirectory);
             self.directory.1.refresh(list, start, len);
         }
         for shadow in self.slot_shadows.iter().flatten() {
             let (start, len) = shadow.span();
+            if crate::host::copy_wait::on() {
+                use crate::host::copy_wait::Asked;
+                crate::host::copy_wait::asking(if shadow.is_window() { Asked::ByAddressWindow } else { Asked::ByAddressNumbered });
+            }
             shadow.refresh(list, start, len);
         }
         for chunk in &self.arena_chunks {
-            if (has_land && chunk.free_pages > 0) || self.frame <= chunk.dirty_frame.saturating_add(DIRTY_WINDOW) {
+            if self.brought_up(chunk, has_land) {
                 let (start, len) = chunk.shadow.span();
+                crate::host::copy_wait::asking(crate::host::copy_wait::Asked::ArenaChunk);
                 chunk.shadow.refresh(list, start, len);
             }
         }
+    }
+
+    /// Whether [`Memory::bring_up`] brings `chunk` up to date.
+    fn brought_up(&self, chunk: &ArenaChunk, has_land: bool) -> bool {
+        (has_land && chunk.free_pages > 0) || self.frame <= chunk.dirty_frame.saturating_add(DIRTY_WINDOW)
     }
 
     /// Every ten seconds or so, what was used.
@@ -1085,19 +1581,54 @@ impl Memory {
         }
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
+        let caps = fault_caps();
+        let watched = if caps.watch {
+            let per = s.watched_frames.max(1) as f64;
+            let some: Vec<String> = s
+                .watched_some
+                .iter()
+                .step_by(s.watched_some.len().div_ceil(12).max(1))
+                .map(|&p| format!("{:#x}", p * PAGE))
+                .collect();
+            format!(
+                "; past the cap (VICTORY_MEMORY_FAULTS_WATCH, {} frames) per frame {:.1} pages touched that had no copy, {:.1} of them the title's, {:.1} not; some of the title's {some:?}",
+                s.watched_frames,
+                s.watched[0] as f64 / per,
+                s.watched[1] as f64 / per,
+                (s.watched[0] - s.watched[1]) as f64 / per,
+            )
+        } else {
+            String::new()
+        };
+        // Dispatches found done ([`ReadyMemo`]) did not come here: counted
+        // with those that did. The lock's waits, by lists and by landings.
+        let found = FOUND.each_ref().map(|f| f.swap(0, Ordering::Relaxed));
+        let waits = WAITS.each_ref().map(|w| w.swap(0, Ordering::Relaxed));
+        let memo = format!(
+            "; per frame {:.1} dispatches found done without the lock, {:.1} not, {:.1} generations (VICTORY_MEMORY_READY_MEMO={}); \
+             the lock waited for {:.1} times in {:.2} ms a frame by lists, {:.1} times in {:.2} ms by submissions",
+            (found[0] + found[1]) as f64 / frames,
+            (s.uses[0] + s.uses[1]) as f64 / frames,
+            s.generations as f64 / frames,
+            u8::from(ready_memo_on()),
+            waits[0] as f64 / frames,
+            waits[1] as f64 / 1000.0 / frames,
+            waits[2] as f64 / frames,
+            waits[3] as f64 / 1000.0 / frames,
+        );
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas ({} pools), {} view slots in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; \
-             copies by address {} MB in the card's memory, {} MB in the PC's (VICTORY_MEMORY_CARD_SHARE)",
+             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {} of {}; \
+             copies by address {} MB in the card's memory, {} MB in the PC's (VICTORY_MEMORY_CARD_SHARE){}{}",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
             self.arena_pools.len(),
             self.views.len(),
-            s.uses[0] as f64 / frames,
-            s.uses[1] as f64 / frames,
+            (s.uses[0] + found[0]) as f64 / frames,
+            (s.uses[1] + found[1]) as f64 / frames,
             s.faults as f64 / frames,
             s.unknown as f64 / frames,
             s.back as f64 / frames,
@@ -1114,8 +1645,11 @@ impl Memory {
             s.came[2],
             s.came[3],
             self.faulted,
+            CapText(caps.all),
             crate::shadow::by_address_bytes()[0] >> 20,
-            crate::shadow::by_address_bytes()[1] >> 20
+            crate::shadow::by_address_bytes()[1] >> 20,
+            memo,
+            watched
         );
         self.stats.from = Some((now, self.frame));
     }
@@ -1170,6 +1704,22 @@ pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool
     asked
 }
 
+/// Whether `page` is in the directory and the title's GPU memory
+/// ([`Memory::possible`] without its notes).
+fn title_page(page: u64) -> bool {
+    if !in_directory(page) {
+        return false;
+    }
+    let at = (page * PAGE) as usize;
+    crate::texture::committed(at as *const u8, PAGE as usize) && crate::watch::writes(at, at + PAGE as usize, true).is_some()
+}
+
+/// Whether `page` may have an entry of its own. Not the last entry:
+/// addresses past the directory read it, and it stays empty.
+fn in_directory(page: u64) -> bool {
+    page >= 0x1_0000 && page < u64::from(MEMORY_PAGES) - 1
+}
+
 /// [`fill`] of a page stores by address do not reach.
 fn close(entry: *mut u32, n: usize, offset: u64) {
     fill(entry, n | MEMORY_READ_ONLY as usize, offset);
@@ -1222,7 +1772,12 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
 /// module), every numbered copy
 /// has its view in `heap`'s run and is brought up to date when `list` is
 /// submitted. None if the host cannot hold it; the draw is then dropped.
+///
+/// `memo` is the list's ([`ReadyMemo`]): a call it made ready before in the
+/// same generation is found done there, without the lock.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ready(
+    memo: &mut ReadyMemo,
     list: &HostList,
     heap: &HostHeap,
     addresses: &[u64],
@@ -1231,11 +1786,74 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
-    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    ready_with(ready_memo_on(), memo, list, heap, addresses, written, constants, use_, threads)
+}
+
+/// [`ready`], with the memo on or off (`on`).
+#[allow(clippy::too_many_arguments)]
+fn ready_with(
+    on: bool,
+    memo: &mut ReadyMemo,
+    list: &HostList,
+    heap: &HostHeap,
+    addresses: &[u64],
+    written: &[u64],
+    constants: &[u32],
+    use_: Use,
+    threads: Option<[u32; 3]>,
+) -> Option<Ready> {
+    let builds = use_ != Use::Reads;
+    let (list_key, heap_key) = (std::ptr::from_ref(list) as usize, std::ptr::from_ref(heap) as usize);
+    if on {
+        memo.key_of(addresses, written, constants, use_, threads);
+        let found = memo.found(list_key, heap_key, |generation| {
+            // (The generation first: what was put out with it is read after.)
+            let published = GENERATION.load(Ordering::Acquire);
+            let seen = FRAME_SEEN.load(Ordering::Relaxed);
+            let spare = SPARE_THERE.load(Ordering::Relaxed);
+            may_skip(generation, published, seen, crate::frame::current(), spare, builds)
+        });
+        if let Some(ready) = found {
+            FOUND[usize::from(builds)].fetch_add(1, Ordering::Relaxed);
+            return Some(ready);
+        }
+    }
+    let mut guard = lock_memory(Waiter::List);
     if guard.is_none() {
         *guard = Memory::new();
     }
     let m = guard.as_mut()?;
+    let made = made_ready(m, on.then_some(&mut memo.land), list, heap, addresses, written, constants, use_, threads);
+    // Before the lock is let go, whatever was done or left undone.
+    let generation = m.publish();
+    drop(guard);
+    let (ready, settled) = made?;
+    if on && settled {
+        memo.keep(list_key, heap_key, generation, ready);
+    }
+    Some(ready)
+}
+
+/// The work of [`ready`] under the lock; with it whether a second call with
+/// the same arguments on the same list would do nothing more (it is then
+/// kept in the list's [`ReadyMemo`]). `land`: the list's [`LandSig`] with
+/// `VICTORY_MEMORY_READY_MEMO`, see [`Memory::bring_up_land`].
+#[allow(clippy::too_many_arguments)]
+fn made_ready(
+    m: &mut Memory,
+    mut land: Option<&mut Option<LandSig>>,
+    list: &HostList,
+    heap: &HostHeap,
+    addresses: &[u64],
+    written: &[u64],
+    constants: &[u32],
+    use_: Use,
+    threads: Option<[u32; 3]>,
+) -> Option<(Ready, bool)> {
+    let quick = land.is_some();
+    // A second call would do more: a packed structure's view is made ready
+    // as any other view by the list's next call that names it (below).
+    let mut settled = true;
     let frame = crate::frame::current();
     if m.frame != frame {
         m.frame = frame;
@@ -1259,8 +1877,14 @@ pub(crate) fn ready(
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     #[cfg(feature = "diagnostics")]
-    if let Some(program) = list.program_now() {
-        m.programs.insert(program);
+    {
+        let program = list.program_now();
+        if use_ == Use::Reads {
+            m.dump.walked(frame, program.as_deref(), addresses);
+        }
+        if let Some(program) = program {
+            m.programs.insert(program);
+        }
     }
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
@@ -1298,7 +1922,7 @@ pub(crate) fn ready(
         if builds
             && list.first_use(usize::MAX - (3 << 33) - (at >> 8) as usize)
             && lookup_buf().is_none()
-            && m.possible(at / PAGE)
+            && m.possible_held(at / PAGE, quick)
         {
             // What it needs, as far as it is known now; the rest when the
             // list is submitted ([`Memory::land`]).
@@ -1324,11 +1948,13 @@ pub(crate) fn ready(
                 }
             }
             list.defer_host(move || {
-                if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                if let Some(m) = lock_memory(Waiter::Submission).as_mut() {
                     m.land(at);
+                    // (Pages placed or given back, chunks changed.)
+                    m.publish();
                 }
             });
-            m.bring_up(list, true);
+            m.bring_up_land(list, land.as_deref_mut());
         }
         if builds && written.contains(&at) && list.first_use(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
             if let Some((start, len)) = lookup_buf()
@@ -1350,7 +1976,13 @@ pub(crate) fn ready(
                 came[1] += held(m).saturating_sub(before);
             }
         }
-        if packed || !named(2, at) {
+        if packed {
+            // Its view's pages wait for the list's next call that names it
+            // (`named(2, at)` was not asked): that one is not found done.
+            settled = false;
+            continue;
+        }
+        if !named(2, at) {
             continue;
         }
         let before = held(m);
@@ -1413,18 +2045,15 @@ pub(crate) fn ready(
             list.keep(&m.faults.0);
         }
         #[cfg(feature = "diagnostics")]
-        m.dump(list, addresses);
-    }
-    #[cfg(feature = "diagnostics")]
-    if use_ == Use::Reads {
-        m.dump.walked(addresses);
+        m.dump(list);
     }
     let directory = &m.directory.1;
-    Some(Ready {
+    let ready = Ready {
         directory: directory.gpu(directory.span().0),
         faults,
         base,
-    })
+    };
+    Some((ready, settled))
 }
 
 /// `VICTORY_BVH_TRACE=1`: the sizes the builder is asked for (its program of
@@ -1507,8 +2136,12 @@ mod trace {
             {
                 let structure = u64::from(lo) | u64::from(hi) << 32;
                 let was = value(at);
-                self.say(format!("frame {frame} list {list:x}: asks mode {mode} of {structure:#x} to {at:#x}, there {was:#x}"));
-                if mode == 1 {
+                // Answered at the builder's call (`VICTORY_BVH_SIZE_ANSWER`):
+                // the slot holds ours, and the builder's store is kept out.
+                let held = mode == 1 && crate::bvh_sizes::holds(at);
+                let note = if held { " (answered at the builder's call)" } else { "" };
+                self.say(format!("frame {frame} list {list:x}: asks mode {mode} of {structure:#x} to {at:#x}, there {was:#x}{note}"));
+                if mode == 1 && !held {
                     self.asked.push((frame, at, structure, was));
                 }
             } else if threads == Some([32, 1, 1])
@@ -1522,29 +2155,117 @@ mod trace {
     }
 }
 
-/// `VICTORY_MEMORY_DUMP=<folder>`: when a file `go` appears there, the arenas
-/// as the card holds them are copied out and written (`arena-<n>.bin`), with
-/// `pages.txt` (title page, arena, offset) and the structures the walking
-/// programs were given: to look at the structures offline.
+/// `VICTORY_MEMORY_DUMP=<folder>`: whenever a file `go` appears there, the
+/// arenas as the card holds them are copied out and written into
+/// `<folder>/dump-<frame>/`: `arena-<n>.bin` for every arena and `pages.txt`;
+/// then `go` is deleted, so a later `go` makes another dump (any number of
+/// times in a run). To look at the structures offline.
+///
+/// `pages.txt`, a line each:
+///
+/// - `walked <address>`: every address the reading programs were given in
+///   the last [`dump::RECENT`] frames before the dump;
+/// - `built <address> <first frame> <last frame> <times>`: views the builder
+///   was given to write outside buffers;
+/// - `packed <address> <bytes> <frame>`: packed structures known;
+/// - `frame <n>`;
+/// - `faults <pages taken from faults so far> <cap in all, 0: none>`;
+/// - `reader <program> <address>...`: per reading program of those frames,
+///   the addresses it was given (blanks in its name made `_`);
+/// - `<title page address> <arena> <offset in the arena>`: every page held
+///   in an arena, by address;
+/// - `buffer <title page address> <copy> <offset in the copy>`: every page
+///   the directory gives a title buffer's copy (`<copy>` the directory's
+///   number of it, its view slot + 1), and `window <title page address>
+///   <copy>` for windows of title memory outside buffers;
+/// - `buffer_source <copy> <shared|cpu|title|none> <start> <bytes>` per
+///   title buffer's copy with pages in the directory: its bytes are in
+///   `buffer-<copy>.bin` (copies of at most [`dump::BUFFER_MOST`] bytes,
+///   [`dump::BUFFERS_ALL`] in all), read from its CPU side when the dump
+///   is asked (`crate::shadow::Shadow::side_bytes` says what that side is),
+///   not copied on the card with the arenas; `none`: not written.
+///
+/// All arenas are copied in one list, so at one point in time, when buffers
+/// for all can be had (some 30 arenas: 2 GB of the PC's memory, given back
+/// once written). When they cannot, the rest are copied in later frames,
+/// and the log line says the arenas are not all of one frame. The files are
+/// written on a thread of their own once the copies have run.
 #[cfg(feature = "diagnostics")]
 mod dump {
     use super::*;
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::fmt::Write as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::core::Interface as _;
+
+    /// Frames whose reading programs' addresses are kept for the dump.
+    pub(super) const RECENT: usize = 8;
+    /// Addresses kept of a program in a frame, at most.
+    const PER_PROGRAM: usize = 256;
+    /// Frames after the last copy before its buffers are read (the copies
+    /// have run by then), and the least time.
+    const SETTLE: u64 = 12;
+    const SETTLE_TIME: std::time::Duration = std::time::Duration::from_millis(500);
+    /// Frames in which no buffer for a copy could be had before the dump is
+    /// written with what it has.
+    const GIVE_UP: u64 = 120;
+    /// The most bytes of a title buffer's copy written out, and of all.
+    pub(super) const BUFFER_MOST: u64 = 4 << 20;
+    pub(super) const BUFFERS_ALL: usize = 256 << 20;
+
+    /// A dump on its way: the arenas of its first frame, the copies made.
+    struct Copies {
+        into: std::path::PathBuf,
+        text: String,
+        arenas: Vec<Arc<Shadow>>,
+        made: Vec<(ID3D12Resource, usize)>,
+        /// Title buffers' copies by their number, and their bytes.
+        buffers: Vec<(usize, Vec<u8>)>,
+        /// The frame of `text`, and that of the last copies.
+        frames: (u64, u64),
+        last_copy: std::time::Instant,
+        /// The frame copies were last tried in, and how many frames tried
+        /// had no buffer for one.
+        tried: Option<u64>,
+        short: u64,
+    }
 
     #[derive(Default)]
     pub(super) struct Dump {
-        walked: std::collections::BTreeSet<u64>,
+        /// Per frame of the last [`RECENT`]: the addresses each reading
+        /// program was given.
+        recent: VecDeque<(u64, BTreeMap<String, BTreeSet<u64>>)>,
         /// Views the builder was given to write outside buffers: the first
         /// and the last frame, how often.
-        pub(super) built: std::collections::BTreeMap<u64, (u64, u64, u64)>,
-        /// The frame it is written at, and the copies.
-        due: Option<(u64, Vec<(ID3D12Resource, usize)>)>,
-        done: bool,
+        pub(super) built: BTreeMap<u64, (u64, u64, u64)>,
+        copies: Option<Copies>,
+        /// The frame `go` was last looked for in.
+        looked: u64,
+        /// While a dump's files are being written.
+        writing: Arc<AtomicBool>,
     }
 
     impl Dump {
-        pub(super) fn walked(&mut self, addresses: &[u64]) {
-            if !self.done && self.walked.len() < 64 {
-                self.walked.extend(addresses);
+        /// A reading program (`program`, if the list knows it) was given
+        /// `addresses` in `frame`.
+        pub(super) fn walked(&mut self, frame: u64, program: Option<&str>, addresses: &[u64]) {
+            if folder().is_none() {
+                return;
+            }
+            if self.recent.back().is_none_or(|r| r.0 != frame) {
+                self.recent.push_back((frame, BTreeMap::new()));
+                while self.recent.len() > RECENT {
+                    self.recent.pop_front();
+                }
+            }
+            let Some((_, readers)) = self.recent.back_mut() else { return };
+            // (Some 16 reading dispatches a frame.)
+            let set = readers.entry(program.unwrap_or("?").to_owned()).or_default();
+            for &a in addresses {
+                if set.len() >= PER_PROGRAM {
+                    break;
+                }
+                set.insert(a);
             }
         }
     }
@@ -1571,67 +2292,290 @@ mod dump {
         }
     }
 
-    impl Memory {
-        /// At a list's first use: the copies are recorded into it.
-        pub(super) fn dump(&mut self, list: &HostList, _: &[u64]) {
-            let Some(folder) = folder() else { return };
-            if let Some((due, _)) = &self.dump.due {
-                if self.frame < *due {
-                    return;
+    /// What the writing thread is handed.
+    struct Out {
+        into: std::path::PathBuf,
+        go: std::path::PathBuf,
+        text: String,
+        /// The copies, arena 0 first, and their mappings.
+        made: Vec<(ID3D12Resource, usize)>,
+        buffers: Vec<(usize, Vec<u8>)>,
+        arenas: usize,
+        frames: (u64, u64),
+        writing: Arc<AtomicBool>,
+    }
+
+    // SAFETY: the buffers are only read through their mappings and let go;
+    // the copies into them ran frames ago and nothing else uses them.
+    unsafe impl Send for Out {}
+
+    impl Out {
+        fn write(self) {
+            let started = std::time::Instant::now();
+            let mut failed = None;
+            if let Err(e) = std::fs::create_dir_all(&self.into) {
+                failed = Some(e);
+            } else {
+                if let Err(e) = std::fs::write(self.into.join("pages.txt"), &self.text) {
+                    failed = Some(e);
                 }
-                let copies = self.dump.due.take().map(|d| d.1).unwrap_or_default();
-                let mut text = String::new();
-                for a in &self.dump.walked {
-                    text += &format!("walked {a:#x}\n");
-                }
-                for (a, (first, last, n)) in &self.dump.built {
-                    text += &format!("built {a:#x} {first} {last} {n}\n");
-                }
-                for (a, p) in &self.packed {
-                    text += &format!("packed {a:#x} {} {}\n", p.len, p.frame);
-                }
-                text += &format!("frame {}\n", self.frame);
-                for (page, held) in &self.pages {
-                    let arena = self
-                        .arenas
-                        .iter()
-                        .position(|a| a.1 <= held.at && held.at < a.1 + ARENA as usize)
-                        .unwrap_or(usize::MAX);
-                    let at = held.at - self.arenas[arena].1;
-                    text += &format!("{:#x} {arena} {at:#x}\n", page * PAGE);
-                }
-                let _ = std::fs::write(folder.join("pages.txt"), text);
-                for (n, (_, data)) in copies.iter().enumerate() {
-                    // SAFETY: a mapping of an arena's bytes; the copies ran
-                    // frames ago.
+                for (n, (_, data)) in self.made.iter().enumerate() {
+                    // SAFETY: a mapping of a copy of an arena, ARENA bytes;
+                    // the copy ran frames ago.
                     let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, ARENA as usize) };
-                    let _ = std::fs::write(folder.join(format!("arena-{n}.bin")), bytes);
+                    if let Err(e) = std::fs::write(self.into.join(format!("arena-{n}.bin")), bytes) {
+                        failed = Some(e);
+                    }
                 }
-                tracing::info!(arenas = copies.len(), "title memory by address: the arenas are written out");
-                return;
-            }
-            if self.dump.done || !folder.join("go").exists() {
-                return;
-            }
-            self.dump.done = true;
-            let Some(host) = host() else { return };
-            let mut copies = Vec::new();
-            for (shadow, _) in &self.arenas {
-                let buffer = &shadow.buffer;
-                let offset = shadow.card_offset();
-                let Some((to, data)) = host.shared_buffer(ARENA) else { break };
-                // SAFETY: an open list; live buffers of those sizes. The list
-                // has not used the arena yet.
-                unsafe {
-                    list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    list.list.CopyBufferRegion(&to, 0, buffer, offset, ARENA);
-                    list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                for (n, bytes) in &self.buffers {
+                    if let Err(e) = std::fs::write(self.into.join(format!("buffer-{n}.bin")), bytes) {
+                        failed = Some(e);
+                    }
                 }
-                list.keep(&to);
-                copies.push((to, data as usize));
             }
-            self.dump.due = Some((self.frame + 12, copies));
+            let written = self.made.len();
+            drop(self.made);
+            let _ = std::fs::remove_file(&self.go);
+            let folder = self.into.display();
+            let ms = started.elapsed().as_millis();
+            if let Some(error) = failed {
+                tracing::warn!(%error, %folder, "title memory by address: the arenas could not all be written out");
+            }
+            if written == self.arenas && self.frames.0 == self.frames.1 {
+                tracing::info!(arenas = written, frame = self.frames.0, %folder, ms, "title memory by address: the arenas are written out");
+            } else {
+                tracing::info!(
+                    arenas = written,
+                    of = self.arenas,
+                    first_frame = self.frames.0,
+                    last_frame = self.frames.1,
+                    %folder,
+                    ms,
+                    "title memory by address: the arenas are written out; they are not all of one frame (buffers for all at once could not be had, the rest were copied in later frames; arenas past the last written are missing)"
+                );
+            }
+            self.writing.store(false, Ordering::Release);
         }
+    }
+
+    impl Memory {
+        /// At a list's first use: once a frame whether `go` is there; then
+        /// the copies are recorded into this list (and, when buffers for all
+        /// could not be had, into later ones); once they have run, the files
+        /// are written.
+        pub(super) fn dump(&mut self, list: &HostList) {
+            let Some(folder) = folder() else { return };
+            if self.dump.copies.is_some() {
+                self.dump_more(list);
+                return;
+            }
+            if self.dump.writing.load(Ordering::Acquire) || self.dump.looked == self.frame {
+                return;
+            }
+            self.dump.looked = self.frame;
+            if !folder.join("go").exists() {
+                return;
+            }
+            let into = folder.join(format!("dump-{}", self.frame));
+            let mut text = self.pages_text();
+            let buffers = self.buffers_text(&mut text);
+            let arenas: Vec<Arc<Shadow>> = self.arenas.iter().map(|a| a.0.clone()).collect();
+            tracing::info!(
+                frame = self.frame,
+                arenas = arenas.len(),
+                folder = %into.display(),
+                "title memory by address: a dump is asked for (VICTORY_MEMORY_DUMP); the arenas are copied"
+            );
+            self.dump.copies = Some(Copies {
+                into,
+                text,
+                arenas,
+                made: Vec::new(),
+                buffers,
+                frames: (self.frame, self.frame),
+                last_copy: std::time::Instant::now(),
+                tried: None,
+                short: 0,
+            });
+            self.dump_more(list);
+        }
+
+        /// The next step of the dump on its way.
+        fn dump_more(&mut self, list: &HostList) {
+            let Some(mut c) = self.dump.copies.take() else { return };
+            if c.made.len() < c.arenas.len() && c.short < GIVE_UP {
+                // One try a frame (at the frame's first list that comes here).
+                if c.tried != Some(self.frame) {
+                    c.tried = Some(self.frame);
+                    copy_some(list, &mut c, self.frame);
+                }
+                self.dump.copies = Some(c);
+                return;
+            }
+            if self.frame < c.frames.1 + SETTLE || c.last_copy.elapsed() < SETTLE_TIME {
+                self.dump.copies = Some(c);
+                return;
+            }
+            let Some(folder) = folder() else { return };
+            let out = Out {
+                into: c.into,
+                go: folder.join("go"),
+                text: c.text,
+                made: c.made,
+                buffers: c.buffers,
+                arenas: c.arenas.len(),
+                frames: c.frames,
+                writing: self.dump.writing.clone(),
+            };
+            self.dump.writing.store(true, Ordering::Release);
+            // Off the render thread; written here if no thread can be had.
+            let out = std::sync::Arc::new(Mutex::new(Some(out)));
+            let theirs = out.clone();
+            let spawned = std::thread::Builder::new().name("victory-memory-dump".into()).spawn(move || {
+                if let Some(out) = theirs.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    out.write();
+                }
+            });
+            if spawned.is_err()
+                && let Some(out) = out.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                out.write();
+            }
+        }
+
+        /// `pages.txt` of what is held now.
+        fn pages_text(&self) -> String {
+            let mut text = String::new();
+            let mut walked = BTreeSet::new();
+            let mut readers: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
+            for (_, frame) in &self.dump.recent {
+                for (program, addresses) in frame {
+                    walked.extend(addresses.iter().copied());
+                    readers.entry(program.as_str()).or_default().extend(addresses.iter().copied());
+                }
+            }
+            for a in &walked {
+                let _ = writeln!(text, "walked {a:#x}");
+            }
+            for (a, (first, last, n)) in &self.dump.built {
+                let _ = writeln!(text, "built {a:#x} {first} {last} {n}");
+            }
+            let mut packed: Vec<(&u64, &Packed)> = self.packed.iter().collect();
+            packed.sort_unstable_by_key(|p| *p.0);
+            for (a, p) in packed {
+                let _ = writeln!(text, "packed {a:#x} {} {}", p.len, p.frame);
+            }
+            let _ = writeln!(text, "frame {}", self.frame);
+            let _ = writeln!(text, "faults {} {}", self.faulted, fault_caps().all.unwrap_or(0));
+            for (program, addresses) in &readers {
+                let name: String = program.chars().map(|c| if c.is_whitespace() { '_' } else { c }).collect();
+                let _ = write!(text, "reader {name}");
+                for a in addresses {
+                    let _ = write!(text, " {a:#x}");
+                }
+                text.push('\n');
+            }
+            // Arenas by their CPU address.
+            let mut starts: Vec<(usize, usize)> = self.arenas.iter().enumerate().map(|(n, a)| (a.1, n)).collect();
+            starts.sort_unstable();
+            let mut pages: Vec<(u64, usize)> = self.pages.iter().map(|(&page, held)| (page, held.at)).collect();
+            pages.sort_unstable();
+            for (page, at) in pages {
+                let i = starts.partition_point(|s| s.0 <= at);
+                if let Some(&(start, n)) = i.checked_sub(1).map(|i| &starts[i])
+                    && at < start + ARENA as usize
+                {
+                    let _ = writeln!(text, "{:#x} {n} {:#x}", page * PAGE, at - start);
+                }
+            }
+            text
+        }
+
+        /// The directory's pages in title buffers' copies and windows, into
+        /// `text` (see the module); the bytes of the copies written out.
+        fn buffers_text(&self, text: &mut String) -> Vec<(usize, Vec<u8>)> {
+            let arenas: BTreeSet<usize> = self.arenas.iter().map(|a| Arc::as_ptr(&a.0) as usize).collect();
+            let mut out = Vec::new();
+            let mut all = 0;
+            for (n, shadow) in self.slot_shadows.iter().enumerate() {
+                let Some(shadow) = shadow else { continue };
+                if arenas.contains(&(Arc::as_ptr(shadow) as usize)) {
+                    continue;
+                }
+                let (number, window) = (n + 1, shadow.is_window());
+                let (start, len) = shadow.span();
+                let mut any = false;
+                let mut page = start / PAGE;
+                while page * PAGE < start + len && page < u64::from(MEMORY_PAGES) {
+                    if self.copy_of(page) == Some(n) {
+                        any = true;
+                        if window {
+                            let _ = writeln!(text, "window {:#x} {number}", page * PAGE);
+                        } else {
+                            // SAFETY: an entry of the directory (`copy_of` found it).
+                            let offset = unsafe { self.entry(page).add(1).read() };
+                            let _ = writeln!(text, "buffer {:#x} {number} {offset:#x}", page * PAGE);
+                        }
+                    }
+                    page += 1;
+                }
+                if window || !any {
+                    continue;
+                }
+                match (all < BUFFERS_ALL).then(|| shadow.side_bytes(BUFFER_MOST)).flatten() {
+                    Some((bytes, kind)) => {
+                        all += bytes.len();
+                        let _ = writeln!(text, "buffer_source {number} {kind} {start:#x} {len:#x}");
+                        out.push((number, bytes));
+                    }
+                    None => {
+                        let _ = writeln!(text, "buffer_source {number} none {start:#x} {len:#x}");
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    /// Copies of as many of the arenas not copied yet as there are buffers
+    /// for, recorded into `list` (at its first use of memory by address:
+    /// before anything in it uses an arena).
+    fn copy_some(list: &HostList, c: &mut Copies, frame: u64) {
+        let Some(host) = host() else { return };
+        let mut group = Vec::new();
+        for shadow in &c.arenas[c.made.len()..] {
+            let Some((to, data)) = host.shared_buffer(ARENA) else { break };
+            crate::host::name(&to, || "title memory by address: a dump's copy of an arena".into());
+            group.push((shadow.clone(), to, data as usize));
+        }
+        if group.is_empty() {
+            c.short += 1;
+            return;
+        }
+        // Each buffer once (the arenas of the pool share theirs).
+        let mut sources: Vec<&ID3D12Resource> = Vec::new();
+        for (shadow, _, _) in &group {
+            if !sources.iter().any(|s| s.as_raw() == shadow.buffer.as_raw()) {
+                sources.push(&shadow.buffer);
+            }
+        }
+        let to_copy: Vec<_> = sources.iter().map(|b| turn(b, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)).collect();
+        let back: Vec<_> = sources.iter().map(|b| turn(b, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)).collect();
+        // SAFETY: an open list; live buffers of those sizes. The list has
+        // not used the arenas yet.
+        unsafe {
+            list.list.ResourceBarrier(&to_copy);
+            for (shadow, to, _) in &group {
+                list.list.CopyBufferRegion(to, 0, &shadow.buffer, shadow.card_offset(), ARENA);
+            }
+            list.list.ResourceBarrier(&back);
+        }
+        for (_, to, data) in group {
+            list.keep(&to);
+            c.made.push((to, data));
+        }
+        c.frames.1 = frame;
+        c.last_copy = std::time::Instant::now();
     }
 }
 
@@ -1650,6 +2594,144 @@ mod tests {
         title[41] = 8;
         assert_eq!(merge(&title, &mut ours, false), 1);
         assert_eq!(ours, title);
+    }
+
+    #[test]
+    fn fault_caps_read_their_settings() {
+        assert_eq!(FaultCaps::parse(None, None, None), FaultCaps::DEFAULT);
+        assert_eq!(FaultCaps::DEFAULT, FaultCaps { frame: 128, all: Some(2048), watch: false });
+        let caps = FaultCaps::parse(Some("0"), Some("0"), Some("1"));
+        assert_eq!(caps, FaultCaps { frame: 1, all: None, watch: true });
+        assert!(!caps.reached(usize::MAX) && !caps.may_take_spare());
+        let caps = FaultCaps::parse(Some(" 8192 "), Some("512"), Some("0"));
+        assert_eq!(caps, FaultCaps { frame: 512, all: Some(8192), watch: false });
+        assert!(caps.reached(8192) && !caps.reached(8191) && !caps.may_take_spare());
+        // Not decimal: the defaults.
+        assert_eq!(FaultCaps::parse(Some("0x10"), Some("many"), Some("yes")), FaultCaps::DEFAULT);
+        assert!(FaultCaps::DEFAULT.may_take_spare() && FaultCaps::parse(Some("100"), None, None).may_take_spare());
+        assert_eq!(format!("{} {}", CapText(Some(2048)), CapText(None)), "2048 no cap");
+    }
+
+    /// A call made ready before in the same list, view heap and generation
+    /// is found done; one that differs in any of them, or in any argument,
+    /// is not.
+    #[test]
+    fn a_dispatch_named_before_is_found_done() {
+        let ready = Ready { directory: 0x100, faults: 0x200, base: 7 };
+        let (list, heap, generation) = (0x1000, 0x2000, 5);
+        let builds = Use::Builds { back: true };
+        let threads = Some([32, 1, 1]);
+        let (addresses, written, constants) = ([0x10_0000_0000u64, 0x10_0001_0000], [0x10_0001_0000u64], [1u32, 2, 3]);
+        let mut memo = ReadyMemo::default();
+        let now = |g: u64| move |memoised: u64| memoised == g;
+        memo.key_of(&addresses, &written, &constants, builds, threads);
+        assert_eq!(memo.found(list, heap, now(generation)), None, "nothing known at first");
+        memo.keep(list, heap, generation, ready);
+        assert_eq!(memo.found(list, heap, now(generation)), Some(ready));
+        // Another generation, list or heap.
+        assert_eq!(memo.found(list, heap, now(generation + 1)), None);
+        assert_eq!(memo.found(list + 8, heap, now(generation)), None);
+        assert_eq!(memo.found(list, heap + 8, now(generation)), None);
+        // Other arguments.
+        let others: [(&[u64], &[u64], &[u32], Use, Option<[u32; 3]>); 8] = [
+            (&addresses, &written, &[1, 2, 4], builds, threads),
+            (&addresses, &written, &[1, 2], builds, threads),
+            (&addresses, &written, &[1, 2, 3, 0], builds, threads),
+            (&addresses[..1], &written, &constants, builds, threads),
+            (&addresses, &[], &constants, builds, threads),
+            (&addresses, &written, &constants, Use::Builds { back: false }, threads),
+            (&addresses, &written, &constants, Use::Reads, threads),
+            (&addresses, &written, &constants, builds, Some([1, 1, 1])),
+        ];
+        for (a, w, c, u, t) in others {
+            memo.key_of(a, w, c, u, t);
+            assert_eq!(memo.found(list, heap, now(generation)), None, "{a:x?} {w:x?} {c:?} {t:?}");
+        }
+        // (An address moved from the written list to the others is another
+        // call too.)
+        memo.key_of(&[0x10_0000_0000], &[0x10_0001_0000], &constants, builds, threads);
+        assert_eq!(memo.found(list, heap, now(generation)), None);
+        memo.key_of(&addresses, &written, &constants, builds, threads);
+        assert_eq!(memo.found(list, heap, now(generation)), Some(ready), "still known");
+        // Kept in another generation: what was known before is gone.
+        memo.key_of(&addresses, &written, &[9], builds, threads);
+        memo.keep(list, heap, generation + 1, ready);
+        assert_eq!(memo.found(list, heap, now(generation + 1)), Some(ready));
+        memo.key_of(&addresses, &written, &constants, builds, threads);
+        assert_eq!(memo.found(list, heap, now(generation + 1)), None);
+        memo.forget();
+        memo.key_of(&addresses, &written, &[9], builds, threads);
+        assert_eq!(memo.found(list, heap, now(generation + 1)), None, "forgotten");
+    }
+
+    /// A frame's upkeep is done by a call under the lock: until one has done
+    /// it, nothing is found done; nor a dispatch that builds while the spare
+    /// pages are short (it would make an arena first).
+    #[test]
+    fn the_frames_first_dispatch_is_never_found_done() {
+        assert!(may_skip(4, 4, 10, 10, true, true));
+        assert!(!may_skip(4, 4, 10, 11, true, true), "a new frame");
+        assert!(!may_skip(4, 4, 10, 11, true, false), "a new frame");
+        assert!(!may_skip(4, 5, 10, 10, true, true), "another generation");
+        assert!(!may_skip(4, 4, 10, 10, false, true), "spare pages short");
+        assert!(may_skip(4, 4, 10, 10, false, false), "a dispatch that only reads makes no arena");
+    }
+
+    /// Whatever a second call would find otherwise is another generation.
+    #[test]
+    fn a_new_view_or_dirty_chunk_is_another_generation() {
+        let base = Published { frame: 3, views: 2, chunks: 1, arenas: 1, dirty_epoch: 9, sink: false, heaps: 1, open: 0, windows: 0 };
+        let mut last = None;
+        assert!(another_generation(&mut last, base), "the first");
+        assert!(!another_generation(&mut last, base), "nothing changed");
+        let changes = [
+            Published { frame: 4, ..base },
+            Published { views: 3, ..base },
+            Published { chunks: 2, ..base },
+            Published { arenas: 2, ..base },
+            Published { dirty_epoch: 10, ..base },
+            Published { sink: true, ..base },
+            Published { heaps: 2, ..base },
+            Published { open: 1, ..base },
+            Published { windows: 1, ..base },
+        ];
+        for change in changes {
+            let mut last = Some(base);
+            assert!(another_generation(&mut last, change), "{change:?}");
+            assert_eq!(last, Some(change));
+            assert!(!another_generation(&mut last, change));
+        }
+    }
+
+    /// With the memo on, every call gives what it gives with it off; a
+    /// repeated call is found done. (Calls that only read, at addresses
+    /// that are not the title's: no arena is made.)
+    #[test]
+    fn the_memo_gives_what_the_lock_gives() {
+        let Some(host) = host() else { return };
+        let Some(heap) = HostHeap::new(false, 16) else { return };
+        let (Ok(on_list), Ok(off_list)) = (host.new_list(), host.new_list()) else { return };
+        let (mut on, mut off) = (ReadyMemo::default(), ReadyMemo::default());
+        let calls: [(&[u64], &[u32]); 7] = [
+            (&[], &[1, 2]),
+            (&[], &[3, 4]),
+            (&[], &[1, 2]),
+            (&[], &[1, 2]),
+            (&[0x1f_ffff_0000], &[1, 2]),
+            (&[0x1f_ffff_0000], &[1, 2]),
+            (&[], &[3, 4]),
+        ];
+        for (addresses, constants) in calls {
+            let with = ready_with(true, &mut on, &on_list, &heap, addresses, &[], constants, Use::Reads, Some([8, 8, 1]));
+            let without = ready_with(false, &mut off, &off_list, &heap, addresses, &[], constants, Use::Reads, Some([8, 8, 1]));
+            assert_eq!(with, without, "{addresses:x?} {constants:?}");
+        }
+        assert!(off.is_empty(), "nothing kept with the memo off");
+        // Both lists declared the same.
+        const READ: usize = usize::MAX - 0x6d;
+        assert_eq!(on_list.used(READ), off_list.used(READ));
+        on_list.close();
+        off_list.close();
     }
 
     #[test]

@@ -2032,9 +2032,48 @@ fn scratch<R>(buffer: &'static std::thread::LocalKey<RefCell<Vec<u8>>>, len: usi
             if kept.len() < len {
                 kept.resize(len, 0);
             }
-            f(&mut kept[..len])
+            let done = f(&mut kept[..len]);
+            // With `VICTORY_DSTORAGE_SCRATCH_KEEP_MB`: a buffer grown past it
+            // is let go after the request.
+            let most = scratch_keep();
+            if most != 0 && kept.capacity() > most {
+                let bytes = kept.capacity();
+                *kept = Vec::new();
+                if SCRATCH_LET_GO.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::info!(
+                        "dstorage: a worker's scratch buffer of {} KiB let go after its request (VICTORY_DSTORAGE_SCRATCH_KEEP_MB={}); \
+                         later ones are not logged",
+                        bytes >> 10,
+                        most >> 20
+                    );
+                }
+            }
+            done
         }
         _ => f(&mut vec![0; len]),
+    })
+}
+
+/// Workers' scratch buffers let go after a request ([`scratch_keep`]),
+/// since the start.
+static SCRATCH_LET_GO: AtomicU64 = AtomicU64::new(0);
+
+/// The most bytes of a worker's scratch buffer kept between requests
+/// (`VICTORY_DSTORAGE_SCRATCH_KEEP_MB`; 0, the default: as before, each kept
+/// at the size it grew to, up to the 16 MiB of the largest request that
+/// uses one). Each worker has two (a file's bytes and zlib's output for
+/// BCPack), so up to 32 MiB a worker stays allocated once a big request has
+/// been through it. With N, one grown past N MiB is let go after its
+/// request. Read once.
+fn scratch_keep() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = std::env::var("VICTORY_DSTORAGE_SCRATCH_KEEP_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        tracing::info!(
+            "dstorage: workers' scratch buffers (VICTORY_DSTORAGE_SCRATCH_KEEP_MB={mb}): {}",
+            if mb == 0 { "kept at the size they grew to, up to 16 MiB each, as before".to_string() } else { format!("let go after a request once over {mb} MiB") }
+        );
+        mb << 20
     })
 }
 
@@ -2136,12 +2175,15 @@ fn into_destination(
         #[cfg(feature = "diagnostics")]
         victory_gpu::title_memory_landed(request.destination as usize, len);
         // Again now that the bytes are there: a texture looked at in between
-        // was uploaded without them (`xmem::pages_written`).
+        // was uploaded without them (`xmem::pages_written`). Told as
+        // DirectStorage's (`VICTORY_SYNC_TELL_COUNT`, `VICTORY_SYNC_TELL`).
+        let telling = victory_gpu::title_memory_telling(request.destination as usize, len);
         if super::xmem::stream_notice() {
             victory_gpu::kernel_will_write(request.destination as usize, len);
         } else {
             victory_gpu::title_memory_written(request.destination as usize, len, false);
         }
+        drop(telling);
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;

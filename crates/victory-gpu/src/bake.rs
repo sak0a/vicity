@@ -205,18 +205,31 @@ pub(crate) fn took(alone: bool, time: std::time::Duration) {
     (t.0, t.1, t.2) = (t.0 + 1, t.1 + ms, t.2.max(ms));
 }
 
+/// Since the last line: draws of the bake that went on at once, their own
+/// slots ready (`crate::draw`'s `VICTORY_BAKE_READY`), and their
+/// microseconds (the look itself).
+static READY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A draw of the bake went on at once after looking `time` at its slots.
+pub(crate) fn ready(time: std::time::Duration) {
+    READY[0].fetch_add(1, Relaxed);
+    READY[1].fetch_add(time.as_micros() as u64, Relaxed);
+}
+
 /// For the frame line, when there were any bakes since the last one.
 pub(crate) fn log() {
     let t = std::mem::take(&mut *TOOK.lock().unwrap_or_else(|e| e.into_inner()));
-    if t[0].0 + t[1].0 == 0 {
+    let ready = READY.each_ref().map(|r| r.swap(0, Relaxed));
+    if t[0].0 + t[1].0 == 0 && ready[0] == 0 {
         return;
     }
     let s = STATS.each_ref().map(|s| s.load(Relaxed));
     tracing::info!(
         "textures uploaded ahead of the title's decoration bakes: {} draws with what they sample alone, {:.1} ms (longest {:.1}); {} with all that \
-         was due, {:.1} ms (longest {:.1}); since the start (VICTORY_BAKE_PICKS): {} alone; all for {} as their words were still watched, {} as they are \
+         was due, {:.1} ms (longest {:.1}); {} went on at once, what they sample all ready, no wait ({:.2} ms in all; VICTORY_BAKE_READY); \
+         since the start (VICTORY_BAKE_PICKS): {} alone; all for {} as their words were still watched, {} as they are \
          not the CPU's alone, {} as they could not be told; {} compared when submitted, {} of them others by then",
-        t[0].0, t[0].1, t[0].2, t[1].0, t[1].1, t[1].2, s[0], s[1], s[2], s[3], s[4], s[5]
+        t[0].0, t[0].1, t[0].2, t[1].0, t[1].1, t[1].2, ready[0], ready[1] as f64 / 1e3, s[0], s[1], s[2], s[3], s[4], s[5]
     );
 }
 

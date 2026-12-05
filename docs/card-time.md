@@ -222,7 +222,12 @@ Not changed:
   arguments.
 - **Compare passes (0.64 ms)**: they hash the ranges the submission's shaders
   may write; fewer bytes means finer declared ranges (`draw.rs` tables, another
-  agent's work at the time).
+  agent's work at the time). Since 2026-12-03 the compare goes in an
+  `ExecuteCommandLists` call of its own, also with `VICTORY_JOIN_SEND=1`
+  (`VICTORY_CHECK_CUT`, on; `0`: in the call of the lists before it): a copy
+  into a host copy earlier in the same call left it promoted to COPY_DEST,
+  which the compare's root SRV may not read (debug layer id 538; upstream
+  PR #19); the line "submissions sent ahead per frame" counts the cuts.
 - **The card's sync list** (copies to copies in the card's memory before a
   submission) is a call of its own; capture-2 has 3 a frame: ~0.04 ms.
 
@@ -357,6 +362,19 @@ while a draw sets its root signature, pipeline, heaps and constants
 build, uncapped so that a faster side shows):
 
     scripts\play.ps1 -Fast -Stream -SoftPages -Log -Exe <exe> -More @{VICTORY_AB='20,VICTORY_JOIN_BARRIERS_MORE'; VICTORY_FRAME_INTERVAL_MS='0'}
+
+## Ported from the sibling fork (2026-12-03, not yet measured here)
+
+| switch | default | does |
+|---|---|---|
+| `VICTORY_ALIAS_DIRECT` | on | an R9G9B9E5 view placed in an R32_UINT/R32_SINT texture the host writes is copied from texture to texture, with no buffer between (`texture.rs` `direct_pair`); every other pair, and `0`, through a buffer as before. Line every second: "aliased views copied per frame: N from texture to texture N MB, N through a buffer N MB" |
+| `VICTORY_SCRATCH_CARD` | off | `1`: lists' scratch chunks in the card's memory the CPU maps (`host.rs` `scratch_card`), under the gate `VICTORY_WINDOWS_GATE_PERCENT` and a churn guard of 100 chunks a second; spare ones kept up to a sixteenth of the budget. Line every second: "lists' scratch per frame (VICTORY_SCRATCH_CARD=1): ..." |
+| `VICTORY_SWEEP_SETTLE_MS` | 1500 | with the present sent ahead (`VICTORY_LATE_WAIT=3`), a submission this long after the last sweep waits for every flight so that the sweep can run: one long frame each time. 250 to 600000; `0`: never (the sweep runs only when a submission finds nothing in the air, which may be rare in play). The long-frame line has ", the sweep's settle ran: yes/no", and after it the frame's waits for the card by reason, the line's thread's stands, page faults, windows made, pages taken first and again, MB copied ahead and pipelines made ([ray-tracing-cost.md](ray-tracing-cost.md)) |
+| `VICTORY_WINDOW_COPY_AHEAD` | `0` | `1`: the first copy of a new window of title memory outside buffers is taken by a kept thread when the window is made, not by the refresh at preparing ([xbox-api-notes.md](xbox-api-notes.md), "First copies of new windows ahead"). Line every second: "first copies of new windows ahead per frame: ... (VICTORY_WINDOW_COPY_AHEAD=0\|1)" |
+
+The pass stamps (`VICTORY_PASS_STAMPS=1`) count "indirect argument clamps"
+only where a clamp pass is recorded: before, a stamp pair went around every
+record added to an open batch.
 
 ## The hang that blocked these measurements
 

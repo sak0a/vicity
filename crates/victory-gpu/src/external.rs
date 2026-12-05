@@ -29,6 +29,9 @@ impl Recording<'_> {
     /// Move a title texture to the state the provider will see. The list
     /// holds the backing resource through submission.
     pub fn texture(&self, resource: This, state: u32) -> Option<(ID3D12Resource, u32)> {
+        // (A view served by a relaxed format cast is another texture of
+        // another format: given a copy of its own first.)
+        crate::texture::cast_library(resource);
         let texture = crate::resource::host_resource(resource)?.clone();
         crate::list::ensure_state(self.0, resource, state);
         let state = crate::host::legal_state(&texture, state);
@@ -37,6 +40,8 @@ impl Recording<'_> {
 
     /// Prepare aliases, mip uploads and depth twins like a compute SRV.
     pub fn prepare_input(&self, resource: This) -> Option<()> {
+        // (As in `texture`: a view served by a cast gets a copy of its own.)
+        crate::texture::cast_library(resource);
         let texture = crate::resource::host_resource(resource)?;
         let aliased = crate::resource::alias_of(resource)
             .is_some_and(|source| crate::texture::alias(self.0, resource, source));

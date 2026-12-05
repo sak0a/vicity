@@ -541,7 +541,7 @@ fn look(host: &Host) -> Option<u64> {
             list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
             let mut bound = 0;
             for (i, (shadow, at, n)) in pieces.iter().enumerate() {
-                let Some((staging, ..)) = shadow.card_sides() else {
+                let Some((Some(staging), ..)) = shadow.card_sides() else {
                     continue;
                 };
                 if bound != shadow.id() {
@@ -1403,6 +1403,11 @@ mod tests {
         }
         let n = super::early::counted();
         eprintln!("read through the other host copy: what the copy put {new}, what stood there before {old}; counted {:?}", n);
+        // With `VICTORY_PLACED_FORWARD=1`: the forwards' counters as the
+        // frame line would give them (submissions, forwards, bytes put, held
+        // already, not put; waited by why; taken to the card).
+        let forwards: Vec<u64> = super::early::FORWARDS.iter().map(|f| f.load(Ordering::Relaxed)).collect();
+        eprintln!("forwards (VICTORY_PLACED_FORWARD={}): {forwards:?}", u8::from(super::early::forward()));
         let wait = std::env::var_os("VICTORY_PLACED_OTHERS").is_some_and(|v| v != "0");
         assert_eq!((new, old), if wait { (8, 0) } else { (4, 4) });
         // Every one that came out wrong is counted.

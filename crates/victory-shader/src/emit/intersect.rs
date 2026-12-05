@@ -37,6 +37,35 @@ thread_local! {
     /// and their directory.)
     pub(in crate::emit) static TEST_MEMORY: std::cell::Cell<Option<(u32, u64)>> =
         const { std::cell::Cell::new(None) };
+    /// The tests' way to translate as with `VICTORY_BVH_MISS=1` ([`bvh_miss`]).
+    pub(in crate::emit) static TEST_MISS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether the node test misses every node and reads nothing: always with
+/// hardware ray tracing (`VICTORY_HW_RT=1`, [`crate::emit::hw_rt`]), where the
+/// title's own builder never runs, so a traversal loop left unlifted would walk
+/// console structures nobody wrote (garbage nodes, a walk that may not end: a
+/// device removal). Otherwise `VICTORY_BVH_MISS=1` asks for it while the
+/// title's builder is off (`VICTORY_BVH_BUILDER` not 1). (Ported from mandy,
+/// after trustno1-coder/VIctory-NVIDIA 0721b910 and 41c11df7.) Part of the
+/// translation: the shader cache keys on it when it is on.
+pub(in crate::emit) fn bvh_miss() -> bool {
+    #[cfg(test)]
+    if TEST_MISS.get() {
+        return true;
+    }
+    // (Hardware ray tracing with the title's builder beside it,
+    // `hw_rt_beside`: the console structures are written, and a loop left
+    // unlifted keeps its walk.)
+    if crate::emit::hw_rt() && !crate::emit::hw_rt_beside() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1")
+            && !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+    })
 }
 
 /// Where the instruction's node is.
@@ -133,6 +162,21 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        if bvh_miss() {
+            // No structures: a box enters no child, anything else is missed
+            // ([`bvh_miss`]). Nothing is read, and nothing is asked of the
+            // directory of title memory, so a walk ends at its first node.
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            for (k, miss) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(miss.to_bits());
+                let r = self.s.m.select(c, is_box, none, miss);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let resource_node = match nodes {
             BvhNodes::Resource => {
                 let src = self
@@ -424,6 +468,23 @@ impl<'a> Lower<'a> {
         let on = self.s.m.bin(c, Bin::Xor, off, on);
         let hit = self.s.m.bin(c, Bin::And, through, before);
         let hit = self.s.m.bin(c, Bin::And, hit, on);
+        // A box whose minimum is above its maximum on an axis is missed
+        // ([`bvh::inverted_miss`]; after ProjectLeonida/mandy PR #3036 by
+        // upipibi, from HQasper's VIctory-NVIDIA 72230a3e1). Ordered: a
+        // NaN is "not inverted" and the rule above decides, as `>` does in
+        // the reference.
+        let hit = if bvh::inverted_miss() {
+            let mut inverted = self.s.m.cmp(c, pred::OGT, bx[0], bx[3]);
+            for a in 1..3 {
+                let past = self.s.m.cmp(c, pred::OGT, bx[a], bx[3 + a]);
+                inverted = self.s.m.bin(c, Bin::Or, inverted, past);
+            }
+            let yes = self.s.m.bool(true);
+            let ordered = self.s.m.bin(c, Bin::Xor, inverted, yes);
+            self.s.m.bin(c, Bin::And, hit, ordered)
+        } else {
+            hit
+        };
         let has_child = self.s.m.cmp(c, pred::NE, child, none);
         let hit = self.s.m.bin(c, Bin::And, hit, has_child);
         let hit = match mapped {

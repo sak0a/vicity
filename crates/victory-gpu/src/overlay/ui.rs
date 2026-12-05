@@ -329,12 +329,15 @@ pub(crate) struct MenuState {
     pub(crate) selected_tab: Tab,
 }
 
-/// The FSR profiles the menu offers for the next start: saved value, label.
-const FSR_PROFILES: [(&str, &str); 4] = [
+/// The FSR profiles the menu offers for the next start: saved value, label
+/// (the upscale factor: the output is 4K, or 1440p with
+/// `VICTORY_OUTPUT=2560x1440`).
+const FSR_PROFILES: [(&str, &str); 5] = [
     ("off", "Off (Native)"),
-    ("quality", "Quality · 1440p"),
-    ("balanced", "Balanced · 1270p"),
-    ("performance", "Performance · 1080p"),
+    ("nativeaa", "Native AA · 1x"),
+    ("quality", "Quality · 1.5x"),
+    ("balanced", "Balanced · 1.7x"),
+    ("performance", "Performance · 2x"),
 ];
 const FSR_VERSIONS: [(&str, &str); 2] = [("3", "FSR 3.1"), ("4", "FSR 4 (auto)")];
 
@@ -2697,5 +2700,6 @@ pub(crate) mod tests {
         assert_eq!(fsr_next(Some("balanced"), Some("4")), ("balanced".to_owned(), "4".to_owned()));
         assert_eq!(fsr_next(Some(" performance "), Some("5")), ("performance".to_owned(), "3".to_owned()));
         assert_eq!(fsr_next(Some("ultra"), None), ("off".to_owned(), "3".to_owned()));
+        assert_eq!(fsr_next(Some("nativeaa"), Some("4")), ("nativeaa".to_owned(), "4".to_owned()));
     }
 }

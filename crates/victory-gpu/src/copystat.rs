@@ -986,7 +986,9 @@ fn log_commit(private: u64, card: [u64; 4], windows: u64) {
     let own_preludes = crate::host::OWN_PRELUDES.load(Relaxed);
     let pooled = crate::host::preludes::counts();
     let named = if crate::ledger::on() { crate::ledger::totals() } else { [0, 0] };
-    let parts = commit_parts(private, card[1], card[3], named, lists + own_preludes + pooled[2]);
+    // (With `VICTORY_ALLOCATOR_POOL` the host lists' allocators are fewer than
+    // the lists: those of our own lists and the pool's; without it, `lists`.)
+    let parts = commit_parts(private, card[1], card[3], named, crate::host::list_allocators() + own_preludes + pooled[2]);
     let own: u64 = (0..4).map(owned).sum();
     tracing::info!(
         "memory, what the commit holds: {:.0} MB private = the card's own memory in use {:.0} MB (it counts against \
@@ -1092,7 +1094,11 @@ fn log_memory() {
     );
     {
         let [textures, staging] = pool;
-        tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        tracing::info!(
+            "memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers \
+             (blocks of {} MiB, VICTORY_STAGING_BLOCK_MB)",
+            crate::pool::staging_block() >> 20
+        );
     }
     let targets = crate::resource::targets_census();
     tracing::info!(

@@ -227,6 +227,45 @@ pub(crate) fn valve(release: impl FnOnce()) {
     }
 }
 
+/// The process's own memory from Windows, in bytes: private commit
+/// (`PagefileUsage`, the same as `PrivateUsage`), working set, peak working
+/// set.
+fn process_counters() -> Option<[u64; 3]> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    (unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0)
+        .then_some([c.PagefileUsage as u64, c.WorkingSetSize as u64, c.PeakWorkingSetSize as u64])
+}
+
+/// Every 30 s (the sweep), in every build: the process's private commit,
+/// working set and its peak, and the system's commit left, as Windows says
+/// them. Two cheap calls; one line, in the same shape every time, for the
+/// scripts that read the logs.
+pub(crate) fn process_line() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if (last != 0 && now < last + 30_000) || LAST.compare_exchange(last, now.max(1), Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let Some([private, working, peak]) = process_counters() else {
+        return;
+    };
+    let left = commit_left().unwrap_or(0);
+    tracing::info!(
+        "process memory: private commit {} MB, working set {} MB (peak {} MB), system commit left {} MB",
+        private / MIB,
+        working / MIB,
+        peak / MIB,
+        left / MIB
+    );
+}
+
 /// For the memory line: the commit left, the lines, and what the valve did.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn line() -> String {

@@ -32,6 +32,10 @@ pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
 pub mod xasync;
+/// Hardware ray tracing (`VICTORY_HW_RT=1`): the title's structure builder DLL
+/// replaced by the host's DXR 1.1 builds (`victory_gpu::hwrt`).
+#[cfg(windows)]
+pub mod xboxbvh;
 pub mod xg;
 pub mod xgame;
 pub mod xgameruntime;
@@ -77,6 +81,13 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     if fidelityfx::serving() {
         all.push(fidelityfx::module());
+    }
+    // Hardware ray tracing in place of the title's structure builder
+    // (`VICTORY_HW_RT=1` without `VICTORY_BVH_BUILDER=1`): its
+    // `XboxBvhBuilder.dll` is ours. Asked without making the host.
+    #[cfg(windows)]
+    if victory_gpu::hwrt::replaces_builder() {
+        all.push(xboxbvh::module());
     }
     all
 }

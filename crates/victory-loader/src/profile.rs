@@ -12,6 +12,29 @@
 //! `stack <thread> <phase> <count> <frame>;<frame>;...` (innermost first, as
 //! `module+rva`), where the phase is what the caller's function says of the
 //! frame at that moment.
+//!
+//! Round 13 added, as lines of their own (a reader of the lines above reads
+//! them as before):
+//!
+//! - after each `stack` line, `cpu <on> <off>`: of its samples, those whose
+//!   thread ran (its cycle time moved) at least half the time since its last
+//!   sample, and the rest: a stack that is not a wait with most samples off
+//!   was blocked in a call (the address space's lock, a fault) or preempted;
+//! - a thread whose cycle time did not move at all since its last sample did
+//!   not run: it is not suspended and walked again, its last stack is counted
+//!   once more (`reused <n>` against `walked <n>` at the top, and
+//!   `round_ms <ms>`, a round's own time on average);
+//! - the title's threads that submitted to a queue of ours and that presented
+//!   are always sampled, named `title-submit` and `title-present` in their
+//!   thread line (after the name the system has for them, if any), and
+//!   `tag <thread> <rounds as the submitting one> <rounds as the presenting
+//!   one>`;
+//! - every 8th round (`VICTORY_PROFILE_IDLE_EVERY=<n>`, 0 never) every
+//!   thread is sampled, not only the busiest, so a thread that waits behind
+//!   a lock, or holds one while it waits itself, is seen at all (it did not
+//!   run, so after its first walk its stack is reused: cheap); at the top,
+//!   `idle_every <n> <rounds that sampled all>`. Its `samples` and stack
+//!   counts are then of those rounds only: a count, not a share of time.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -29,6 +52,8 @@ use crate::stacks::{frames_of, name_of, other_threads, start_of};
 const BUSIEST: usize = 28;
 /// How often they are chosen anew.
 const CHOOSE: Duration = Duration::from_secs(1);
+/// Every how many rounds every thread is sampled ([`idle_every`]).
+const IDLE_EVERY: u64 = 8;
 
 /// What `VICTORY_PROFILE` says: from, to, every, the file.
 fn asked(list: &str) -> Option<(Duration, Duration, Duration, String)> {
@@ -49,6 +74,50 @@ struct Thread {
     last: u64,
     now: u64,
     samples: u64,
+    /// Its cycle time at its last sample (or when it was chosen), and when.
+    cycles: Option<(u64, Instant)>,
+    /// The stack of its last walk.
+    stack: Option<Vec<u64>>,
+    /// Rounds it was the title's submitting thread, presenting thread.
+    tags: [u64; 2],
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
+}
+
+/// The thread's cycle time (the processor's reference clock while it ran),
+/// if it can be had.
+fn cycles(thread: HANDLE) -> Option<u64> {
+    let mut n = 0u64;
+    // SAFETY: an open thread; writes one u64.
+    (unsafe { QueryThreadCycleTime(thread, &mut n) } != 0).then_some(n)
+}
+
+/// The cycle time's rate (cycles a second), measured on this thread while
+/// it spins for a few milliseconds; 3 GHz if that cannot be done.
+fn cycle_rate() -> f64 {
+    // SAFETY: no preconditions.
+    let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
+    let began = Instant::now();
+    let Some(first) = cycles(me) else {
+        return 3e9;
+    };
+    while began.elapsed() < Duration::from_millis(10) {
+        std::hint::spin_loop();
+    }
+    let (Some(last), seconds) = (cycles(me), began.elapsed().as_secs_f64()) else {
+        return 3e9;
+    };
+    let rate = last.saturating_sub(first) as f64 / seconds;
+    if rate > 1e8 { rate } else { 3e9 }
+}
+
+/// Whether a thread whose cycle time moved by `moved` in `seconds` was on a
+/// processor since: at least half that time.
+fn on_cpu(moved: u64, seconds: f64, rate: f64) -> bool {
+    moved as f64 >= 0.5 * seconds * rate
 }
 
 fn cpu(thread: HANDLE) -> u64 {
@@ -102,8 +171,9 @@ fn turn(from: Duration, to: Duration, now: Duration) -> Turn {
 }
 
 /// Reads `VICTORY_PROFILE` and, if set, starts the thread that samples.
-/// `phase` is asked at each round.
-pub fn profile_on_schedule(phase: fn() -> u32) {
+/// `phase` is asked at each round, and `title` (the title's thread that
+/// last submitted, the one that last presented; 0: none).
+pub fn profile_on_schedule(phase: fn() -> u32, title: fn() -> [u32; 2]) {
     let Ok(list) = std::env::var("VICTORY_PROFILE") else {
         return;
     };
@@ -114,12 +184,16 @@ pub fn profile_on_schedule(phase: fn() -> u32) {
     }
     std::thread::spawn(move || {
         for one in all {
-            profile(one, start, phase);
+            profile(one, start, phase, title);
         }
     });
 }
 
-fn profile((from, to, every, file): (Duration, Duration, Duration, String), start: Instant, phase: fn() -> u32) {
+/// What a profile counts of one stack: samples, and of them those on a
+/// processor ([`on_cpu`]).
+type Counts = HashMap<(u32, u32, Vec<u64>), (u64, u64)>;
+
+fn profile((from, to, every, file): (Duration, Duration, Duration, String), start: Instant, phase: fn() -> u32, title: fn() -> [u32; 2]) {
     std::thread::sleep(from.saturating_sub(start.elapsed()));
     match turn(from, to, start.elapsed()) {
         Turn::Elapsed => {
@@ -152,12 +226,18 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
         Turn::OnTime => {}
     }
     eprintln!("VIctory: the profile begins");
+    let rate = cycle_rate();
     let mut threads: HashMap<u32, Thread> = HashMap::new();
     let mut chosen: Vec<u32> = Vec::new();
-    let mut counts: HashMap<(u32, u32, Vec<u64>), u64> = HashMap::new();
+    let mut counts: Counts = HashMap::new();
     let mut phases: HashMap<u32, u64> = HashMap::new();
     let mut choose_at = Instant::now();
     let mut rounds = 0u64;
+    // Stacks walked, and counted again unwalked (the thread did not run);
+    // nanoseconds of the rounds' own work.
+    let (mut walked, mut reused, mut busy) = (0u64, 0u64, 0u64);
+    let idle_every = idle_every();
+    let mut idle_rounds = 0u64;
     while start.elapsed() < to {
         let round = Instant::now();
         if round >= choose_at {
@@ -166,20 +246,66 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
         }
         let phase = phase();
         *phases.entry(phase).or_default() += 1;
-        for id in &chosen {
+        // The title's submitting and presenting threads, sampled always.
+        let title = title();
+        for (k, &id) in title.iter().enumerate() {
+            if let Some(t) = threads.get_mut(&id).filter(|_| id != 0) {
+                t.tags[k] += 1;
+                if !chosen.contains(&id) {
+                    chosen.push(id);
+                }
+            }
+        }
+        // Every `idle_every`th round, every thread: one that barely runs (a
+        // lock holder that is itself blocked) is never among the busiest.
+        let all: Vec<u32>;
+        let sampled = if idle_round(rounds, idle_every) {
+            idle_rounds += 1;
+            all = threads.iter().filter(|(_, t)| !t.handle.is_null()).map(|(&id, _)| id).collect();
+            &all
+        } else {
+            &chosen
+        };
+        for id in sampled {
             if let Some(t) = threads.get_mut(id) {
-                let (frames, _) = frames_of(t.handle);
+                let now = cycles(t.handle).map(|c| (c, Instant::now()));
+                let moved = match (t.cycles, now) {
+                    (Some((was, at)), Some((c, then))) => Some((c.saturating_sub(was), (then - at).as_secs_f64())),
+                    _ => None,
+                };
+                if now.is_some() {
+                    t.cycles = now;
+                }
                 t.samples += 1;
+                // It did not run since its last walk: its stack is as it was.
+                let frames = match (&t.stack, moved) {
+                    (Some(stack), Some((0, _))) => {
+                        reused += 1;
+                        stack.clone()
+                    }
+                    _ => {
+                        walked += 1;
+                        let (frames, _) = frames_of(t.handle);
+                        t.stack = (!frames.is_empty()).then(|| frames.clone());
+                        frames
+                    }
+                };
                 if !frames.is_empty() {
-                    *counts.entry((*id, phase, frames)).or_default() += 1;
+                    let on = moved.is_some_and(|(m, seconds)| on_cpu(m, seconds, rate));
+                    let c = counts.entry((*id, phase, frames)).or_default();
+                    c.0 += 1;
+                    c.1 += u64::from(on);
                 }
             }
         }
         rounds += 1;
+        busy += round.elapsed().as_nanos() as u64;
         std::thread::sleep(every.saturating_sub(round.elapsed()));
     }
     choose(&mut threads, &mut chosen);
-    if let Err(e) = write(&file, &threads, &counts, &phases, rounds) {
+    let walks =
+        Walks { walked, reused, round_ms: busy as f64 / 1e6 / rounds.max(1) as f64, idle_every, idle_rounds };
+    if let Err(e) = write(&file, &threads, &counts, &phases, rounds, &walks) {
         eprintln!("VIctory: the profile was not written: {e}");
     } else {
         eprintln!("VIctory: the profile is in {file}");
@@ -203,6 +329,9 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
                 last: first,
                 now: first,
                 samples: 0,
+                cycles: None,
+                stack: None,
+                tags: [0; 2],
             }
         });
     }
@@ -214,37 +343,90 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
     }
     ran.sort_unstable_by(|a, b| b.cmp(a));
     *chosen = ran.into_iter().take(BUSIEST).map(|(_, id)| id).collect();
+    // Where a chosen thread's cycle time stands, for its first sample.
+    for id in chosen.iter() {
+        if let Some(t) = threads.get_mut(id).filter(|t| t.cycles.is_none()) {
+            t.cycles = cycles(t.handle).map(|c| (c, Instant::now()));
+        }
+    }
+}
+
+/// Of a profile's rounds: stacks walked, counted again unwalked, a round's
+/// own time on average.
+struct Walks {
+    walked: u64,
+    reused: u64,
+    round_ms: f64,
+    /// Every how many rounds all threads were sampled (0: never), and in
+    /// how many rounds that was.
+    idle_every: u64,
+    idle_rounds: u64,
+}
+
+/// `VICTORY_PROFILE_IDLE_EVERY`: every how many rounds every thread is
+/// sampled, not only the busiest; 8 if not set, 0 never.
+fn idle_every() -> u64 {
+    std::env::var("VICTORY_PROFILE_IDLE_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(IDLE_EVERY)
+}
+
+/// Whether round `round` (from 0) samples every thread.
+fn idle_round(round: u64, every: u64) -> bool {
+    every > 0 && round % every == every - 1
 }
 
 fn write(
     file: &str,
     threads: &HashMap<u32, Thread>,
-    counts: &HashMap<(u32, u32, Vec<u64>), u64>,
+    counts: &Counts,
     phases: &HashMap<u32, u64>,
     rounds: u64,
+    walks: &Walks,
 ) -> std::io::Result<()> {
     let mut out = std::io::BufWriter::new(std::fs::File::create(file)?);
     writeln!(out, "rounds {rounds}")?;
+    writeln!(out, "walked {}", walks.walked)?;
+    writeln!(out, "reused {}", walks.reused)?;
+    writeln!(out, "round_ms {:.3}", walks.round_ms)?;
+    writeln!(out, "idle_every {} {}", walks.idle_every, walks.idle_rounds)?;
     for (phase, n) in phases {
         writeln!(out, "phase {phase} {n}")?;
     }
     let mut names: HashMap<u64, String> = HashMap::new();
     for (id, t) in threads {
-        writeln!(out, "thread {id} {} {} {} {}", t.start, (t.now - t.first) / 10_000, t.samples, t.name)?;
+        writeln!(out, "thread {id} {} {} {} {}", t.start, (t.now - t.first) / 10_000, t.samples, named(&t.name, t.tags))?;
+        if t.tags != [0, 0] {
+            writeln!(out, "tag {id} {} {}", t.tags[0], t.tags[1])?;
+        }
         if !t.handle.is_null() {
             // SAFETY: opened by `choose`.
             unsafe { CloseHandle(t.handle) };
         }
     }
-    for ((id, phase, frames), n) in counts {
+    for ((id, phase, frames), (n, on)) in counts {
         write!(out, "stack {id} {phase} {n} ")?;
         for f in frames {
             let name = names.entry(*f).or_insert_with(|| locate(*f as usize));
             write!(out, "{name};")?;
         }
         writeln!(out)?;
+        writeln!(out, "cpu {on} {}", n - on)?;
     }
     out.flush()
+}
+
+/// A thread's name in its line: the system's, then `title-submit` and
+/// `title-present` if it was those in any round.
+fn named(name: &str, tags: [u64; 2]) -> String {
+    let mut out = name.to_string();
+    for (k, tag) in ["title-submit", "title-present"].into_iter().enumerate() {
+        if tags[k] > 0 {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(tag);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -267,6 +449,34 @@ mod tests {
         assert_eq!(asked("a,160,5,x"), None);
         assert_eq!(asked("-1,160,5,x"), None);
         assert_eq!(asked("1,160,0,x"), None);
+    }
+
+    #[test]
+    fn a_thread_is_named_with_what_it_was_for_the_title() {
+        assert_eq!(named("", [0, 0]), "");
+        assert_eq!(named("", [3, 0]), "title-submit");
+        assert_eq!(named("", [3, 1]), "title-submit title-present");
+        assert_eq!(named("victory-submit", [0, 2]), "victory-submit title-present");
+    }
+
+    #[test]
+    fn a_thread_is_on_a_processor_when_its_cycles_moved_half_the_time() {
+        let rate = 3e9;
+        assert!(on_cpu(3_000_000, 0.001, rate));
+        assert!(on_cpu(1_500_000, 0.001, rate));
+        assert!(!on_cpu(1_000_000, 0.001, rate));
+        assert!(!on_cpu(0, 0.005, rate));
+        // The rate is measured as a rate.
+        let measured = cycle_rate();
+        assert!(measured > 1e8, "{measured}");
+    }
+
+    #[test]
+    fn every_nth_round_samples_every_thread() {
+        let of = |every: u64| (0..24u64).filter(|&r| idle_round(r, every)).collect::<Vec<u64>>();
+        assert_eq!(of(8), [7u64, 15, 23]);
+        assert_eq!(of(1), (0..24u64).collect::<Vec<u64>>());
+        assert!(of(0).is_empty());
     }
 
     #[test]
@@ -329,6 +539,7 @@ mod tests {
             ),
             start,
             || 0,
+            || [0, 0],
         );
         assert!(
             !std::path::Path::new(&file).exists(),
@@ -352,6 +563,7 @@ mod tests {
             ),
             start,
             || 0,
+            || [0, 0],
         );
         let text = std::fs::read_to_string(&file).expect("the earlier file is still there");
         let _ = std::fs::remove_file(&file);
@@ -373,6 +585,7 @@ mod tests {
             ),
             start,
             || 0,
+            || [0, 0],
         );
         let text = std::fs::read_to_string(&file).expect("a late window still writes its profile");
         let _ = std::fs::remove_file(&file);

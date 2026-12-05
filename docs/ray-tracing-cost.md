@@ -126,6 +126,7 @@ time in the profile, the card 88-99%), but it grows:
 |---|---|---|
 | `VICTORY_UP_QUEUE_KEEP_MB` | 256 | the up queue's buffers hold at most this much in all, idle or in use; a slot takes the smallest idle buffer that holds what it sends, idle buffers are let go (the biggest first) to stay within the bound, sizes past 32 MiB grow in 8 MiB steps instead of to the next power of two; a submission that would need more than the bound goes as before (copied on the drawing queue from the PC's memory). `0`: unbounded, as before |
 | `VICTORY_MEMORY_CARD_SHARE` | 97 | up to what share of the card's budget, in percent, copies of title memory by address (the arenas) are made on the card; past it in the PC's memory. 97 as before; 90 keeps the room the video memory policy aims for |
+| `VICTORY_ARENA_STAGING` | off | `1`: each 64 MiB arena of the unified pool has a staging buffer in the PC's memory shared with the card, as before (2,048 MB for 32 arenas, ledger "shared buffers made at" `by_address_in`). Off: the arena (memory of ours the dwords the title changed are put into) is its own CPU side; a page the arena changed in since the last refresh keeps its bytes from then until the next, so a refresh finds the same dwords and a send reads the same bytes as with the staging buffer (`shadow::OwnSide`). Kept on by itself with `VICTORY_SEND_OWN=0` or `VICTORY_UPCOPY_CHECK=1`, which copy from the staging buffer |
 
 Counters: the up queue's line (every second, "copies in the card's memory
 brought up on a copy queue") now says how many submissions went as before to
@@ -348,3 +349,367 @@ tracing on the card per frame" and "structure builder calls per frame"
 beside the frame line. Then, as A/B in the same place,
 `VICTORY_MEMORY_CARD_SHARE='90'` and
 `VICTORY_TITLE_QUALITY='globalIlluminationQuality=0'`.
+
+## Rays that do not stop (2026-12-02)
+
+Gate runs ab5, ab6 and ab7 on 2026-12-02 on the RX 9070 XT: the card's time
+in the trace programs (`VICTORY_RT_STAMPS`) swung between 3.6 and 36 ms a
+frame from run to run with the same settings (72-83 ms in a cutscene), on
+long steady plateaus. With every translated loop cut at 256 iterations
+(`VICTORY_SHADER_LOOP_LIMIT=256`, diagnostics build) three runs of the same
+scene had them at 0.8-7.9 ms for the whole run, the wait for the card went
+to about nothing and the frame rate rose from 14-27 to 28.5-29 fps, with the
+same picture. So a varying share of rays never meets its traversal loop's
+exit and runs to the compute limit of 4,096 iterations: that is the swing.
+
+Since then a compute loop that runs the node test stops at 256 iterations in
+every build (`VICTORY_BVH_LOOP_LIMIT`, `docs/fork-ray-tracing.md`); other
+loops keep their limits. Why those rays loop is still open (an unmapped box
+node already returns a miss; stale mapped node data that forms a cycle is a
+candidate). With `VICTORY_RT_STAMPS=1` the diagnostics build counts the
+lanes a loop limit stopped, per trace program, at the end of the stamps'
+line.
+
+The traversal loops are not the whole of it (gate runs ab7 and ab8,
+2026-12-02): with every loop cut at 256 the submitting thread waited 0.6 ms a
+frame for the card and the run made 28.5-29 fps, while with only the
+traversal loops at 256 the trace programs took the same card time (about
+7 ms) but the thread waited 9-10 ms a frame and the run made 26 fps. So
+compute programs that do not run the node test have loops that run past 256
+iterations and cost about 8 ms of card time a frame (which ones is not known
+yet, nor whether they cost the same with ray tracing off; `VICTORY_LOOP_CUTS=1`
+in the diagnostics build counts the lanes cut per compute program to name
+them).
+
+## Which copy the CPU waits for (`VICTORY_COPY_WAIT_TRACE`, 2026-12-02)
+
+Run ab11-spans (diagnostics build, ray tracing on, 27.3 fps): the submitting
+thread waited 6.9 ms a frame, in 0.5 settles, for "title memory read" (the
+blame line: "a host copy of what a copy done on the card wrote"); 0.0 with
+ray tracing off. Three checks of `crates/victory-gpu/src/host.rs`'s
+`late_blocked` end in that reason: `blocked_by` (a fill, a copy, a texture or
+a copy at its place reads what flights write; named by the blame line),
+`card_steps::copied_read` (a copy done on the card in front of a submission's
+lists, `VICTORY_CARD_STEPS=2`) and `early::read_elsewhere` (a copy at its
+place, kept out of title memory while flights are in the air, read through
+another host copy). The settle a submission that asks for structures' sizes
+makes (`VICTORY_BVH_SIZES_WAIT=1`, off) was counted there too; it has its
+own reason now: "structures' sizes asked (VICTORY_BVH_SIZES_WAIT=1)", at the
+end of the two "settled for" lines.
+
+`VICTORY_COPY_WAIT_TRACE=1` (every build, off; off it costs one cached bool
+at each place) asks the check that matched what it matched, before the
+wait, and times the wait against it. In the log, the first 20 waits of the
+run in full, one INFO line each:
+
+    copy wait <n> of the first 20: waited <us> us, reason=<title memory read|structures' sizes asked>; branch=<branch>; producer: <what>[, declared by <step>] dst=<addr>+<len> src=<addr> submission=<n> source=<CPU|card|unknown> by="<program>" copy=<copy>; consumer: <kind> list=<addr> step=<n> program="<program>" read=<addr>+<len> copy=<copy>; overlap=<addr>+<len>[; not on the card: <why>][; not forwarded: <why>]
+
+and with the frame line one INFO line, the six keys (branch, the producer's
+64 KiB page, the consumer's kind, its program) that waited longest:
+
+    copy waits per frame (VICTORY_COPY_WAIT_TRACE=1), by branch, producer page, consumer and program, longest first: <w> waits <ms> ms in all | [1] <w> waits <ms> ms branch=<branch> page=<addr> consumer=<kind> program="<program>" sample: dst=<addr>+<len> src=<addr> read=<addr>+<len> overlap=<addr>+<len> producer copy=<addr>+<len> consumer copy=<addr>+<len> | [2] ...
+
+`<branch>`: `blocked_by`, `copied_read refresh`, `copied_read host step`,
+`read_elsewhere refresh`, `read_elsewhere host step`, `structures' sizes
+asked (VICTORY_BVH_SIZES_WAIT=1)`; `not traced` for a wait of that reason no
+check named (there should be none), `other keys` past 256 keys in a period.
+`<copy>` is `<start>+<len> (<kind>) id=<n>`, the kind as `Shadow::kind_name`
+says it (a title buffer's copy, a window outside buffers, by address with
+two sides, an arena, ...) and, for copies of title memory by address
+(`memory.rs`), `by address: the directory`, `a window of a page with small
+buffers`, `a numbered title buffer` or `an arena chunk`. `<kind>` of the
+consumer is what asked for the refresh (a root view, a root unordered view,
+a root table's views, the heap's buffers, a vertex or index buffer,
+indirect arguments, a view in a table, by address: the directory, a window
+of a page with small buffers, a numbered title buffer, a small buffer whose
+results come back, an arena chunk; a copy at its place: destination or
+source; a copy into a texture: source), or for `blocked_by` the step's
+read. `source` is `CPU` where the copy's source bytes were read on the CPU
+at submission, `card` where they come out of a host copy shaders write.
+Program names are those the lists note (with the trace on, in every build).
+
+What the code says before a run: in ab11-spans there were no stage-2 copies
+(0.00 a frame), so `copied_read` had nothing to match, and
+`VICTORY_BVH_SIZES_WAIT` was not set. That leaves `read_elsewhere`: 13 fills a
+frame went through a copy at its place (`VICTORY_PLACED_THROUGH`), which
+keeps that copy (`early.rs`'s `KEPT`, `through`) for every later refresh of
+another host copy over its destination, as long as any flight in the air
+declares a write there. The early-read warnings of the same run name one:
+a copy of 0x70 bytes into 0xd6ab9e4c0 (a small buffer, host copy
+0xd6ab9e4c0+0xe00) read through the 64 KiB copy 0xd6ab90000+0x10000 by
+compute programs. That copy is `memory.rs`'s window of a page with small
+title buffers (`Memory::map`, `crate::shadow::by_address`), which
+`Memory::bring_up` refreshes whole in every list that reads memory by
+address: ray tracing's. The trace is to confirm it.
+
+Every settle under "title memory read" goes through `late_blocked` (the
+settle or, with `VICTORY_RELAY=2`, `relay_wait`), and every one of its checks
+that ends in that reason names its match, so the trace covers the whole
+label; a match left from a check no wait followed is dropped at the next
+check. Batch 14 (sizes answered over the slot's asks): the release run
+ab14-over waited 6.6 ms a frame under that label in 0.5 settles (none of
+them by a copy, a fill or a texture of `blocked_by`: "by a buffer copy 0.0,
+a fill of upload memory 0.0, a texture 0.0") and 2.3 ms for lists in the
+air; the diagnostics run ab14-over-diag (`VICTORY_RT_STAMPS=1`) 0.0-7.9 ms
+from period to period, 0.9 at the end, in 0.1 settles, and 0.0 for lists in
+the air. Nothing in the stamps adds a submission, a signal or a wait (they
+are timestamp queries in the same lists, read back when a list is reset, and
+the loop-cut counts go to a buffer of ours, not title memory), and no
+diagnostics-only code changes what `late_blocked` checks. The match needs a
+flight still in the air when the reading submission is prepared; the
+diagnostics build's CPU is slower per submission, so the flights have more
+often landed by then (no lists in the air either). A timing difference, not
+an earlier flush. Batch 15 agrees: the release build with
+`VICTORY_RT_STAMPS=1` (ab15-rel-stamps) still waited 6.6-8.0 ms a frame in
+1.0-1.2 settles, and the diagnostics build without the stamps (ab15-diag-plain,
+with `VICTORY_D3D12_DRED=faults` as every diagnostics run) only 0.0-1.5 ms in
+0.1-0.3 settles.
+
+### The two waits named, and settings that leave them out (2026-12-02)
+
+Batch 17 (release, ray tracing on, 26 fps): the town drive waited 0.67 times
+a frame, 14.7 ms a frame, the boat scene 0.45 times, 8.3 ms. Run
+ab17-trace-rel names two keys:
+
+- A, 4.6-8.9 ms a frame in 0.20-0.33 waits: `blocked_by`, a fill of upload
+  memory (a list's step 28, under compute 36f04a4ed0ad1d9b) reads
+  0xd6a6dfc00+0x230, which flights in the air are declared to write (joined:
+  0xd6a6dfc00+0x234). `VICTORY_CARD_STEPS=2` does such fills on the card, out
+  of the host copy the flights write, but refused 0.19-0.23 submissions a
+  frame ("submissions refused and waited"); the reason the diagnostics build
+  named for those waits (run ab14) is "what flights put through one host
+  copy is read through another", B in the same submission. The trace now
+  says who declares the write (", declared by <step>", with its submission,
+  program and host copy, looked up in the flights' lists: a view a draw or
+  dispatch binds, a copy at its place, a view picked from a heap by index, a
+  read-back, a texture read back, a value behind a flight, a copy done on
+  the card, a flight being landed) and why `card_steps` refused ("; not on
+  the card: <why>").
+- B, 3.7-5.2 ms a frame in 0.26-0.30 waits: `read_elsewhere refresh`, a copy
+  at its place of 0x20 bytes into 0xd61c3ffe0 (a title buffer's copy, source
+  read on the CPU, recorded under compute c381deaed1adb29e) that a fill went
+  through, read by a later submission's refresh of a 4 MiB window outside
+  buffers (0xd61c00000+0x400000, id 77).
+  That refresh is one `aside` puts among a list's steps at submission (the
+  heap's buffers); the trace said "asker not noted" for it and now says "a
+  refresh for the heap's buffers, put among the list's steps at submission
+  (aside)".
+
+`VICTORY_PLACED_FORWARD=1` (off by default; `host/early.rs` `forward`) takes
+B: the submission does not wait, and after its refreshes the copy's bytes
+(read on the CPU when the copy was prepared) go into the reader's CPU side
+where they differ from what title memory held then, as the landing will put
+them into title memory; several copies over the same bytes in the order
+they were made. It still waits where the copy's source was not read on the
+CPU, where anything else in the air writes those bytes (any declared write
+of a flight that is not such a copy's own, a read-back, a texture, a value
+behind a flight, a copy done on the card, a flight being landed, or a newer
+copy title memory took), where the reader is not a host copy in the PC's
+memory, and with `VICTORY_PLACED_OTHERS=2`. `VICTORY_CARD_STEPS_FORWARD=1`
+(with it; off by default) lets `card_steps` take a submission whose reads
+through another host copy are all forwarded, so A's fill is done on the card
+instead of waiting, if that refusal is what kept it there. One INFO line a
+period:
+
+    copies at their place forwarded per frame (VICTORY_PLACED_FORWARD=1): <s> submissions went on with forwards, <f> forwards, <b> bytes put, <h> the reader held already, <n> forwards not put (shaders may write the reader there); waited instead: <a> as its source was not read on the CPU, <d> as something else in the air writes those bytes, <r> as the reader's host copy is not in the PC's memory, <o> as a step of ours reads them, or VICTORY_PLACED_OTHERS=2; <c> submissions taken to the card past a forward (VICTORY_CARD_STEPS_FORWARD=<0|1>)
+
+With the trace on, a B wait that was not forwarded ends in "; not forwarded:
+<why>". What can go wrong: a shader of the copy's flight that writes exactly
+the copy's range through a view picked by index is joined with the copy's
+own declaration (`crate::picked::with`) and not seen; an undeclared write
+that puts back title memory's older bytes leaves the reader with the copy's;
+and a later submission that refreshes the same bytes while the flight is in
+the air puts title memory's older bytes into the reader before it forwards
+them again, a moment in which a list of the first still in the air reads
+the older ones.
+
+## The card's time by pass (`VICTORY_PASS_STAMPS=1`, 2026-12-02)
+
+With the CPU's waits gone the card is the limit in the boat scene (1440p,
+40 fps cap): its spans say 28.5 ms of work a frame, the ray-tracing programs
+3.7-4.6 ms of it, and with ray tracing off it is still 99% busy at 35.5 fps.
+`VICTORY_PASS_STAMPS=1` (every build, off by default; `host/passes.rs`) says
+where that time goes. A timestamp goes into a list wherever what it does
+changes, and a segment's time is from one stamp to the next (a stamp is
+written when the work before it is done, with no wait, so the segments of a
+list add up to its time on the card without overlap):
+
+- the title's passes: another set of render targets (a pass, known by the
+  number of targets, each one's format and size and the depth target's
+  format; "clear only" if nothing was drawn in it) and each run of dispatches
+  of one compute program (known by its name, as `VICTORY_RT_STAMPS` prints
+  it). A draw pass names the three pipelines (pixel programs) with the most
+  draws in it;
+- each step of ours recorded into a list, with a stamp before and after it
+  so that its time is not the title pass's around it: fills and buffer copies
+  done on the card (`VICTORY_CARD_STEPS`), copies at their place, the upload
+  copies of copies in the card's memory and the hashes of what went up (their
+  own list, sent just ahead of the submission), the compare after the lists,
+  texture uploads and the state changes of a list's prelude, depth twin copies
+  and the depth plane pass, read-back copies, texture read-backs, the clamps
+  of indirect arguments, and "other of ours" (the stand-in for the indirect
+  light, the light probe, frame generation's picture, the indirect budget's
+  words);
+- the start of each list up to its first pass ("the title's work before a
+  list's first pass": its copies, clears and barriers there).
+
+Barriers are no step of their own: the title's go with its pass, ours with
+the step that asks for them (held barriers are recorded before a stamp). Not
+stamped: the copy queue's uploads (`VICTORY_UP_QUEUE`), the fetch of what
+the compare found changed, the joints and the spans' own lists. The heap's
+buffer pass is work of the CPU: what it finds goes up with the upload copies
+and the preludes' texture uploads.
+
+Stamps are read when a list is reset (it has run). A list has room for 2,048
+(a prelude 64, our lists around a submission 16); past that one segment takes
+the rest of the list. Cost: off, one cached switch at each place; on, a query
+heap and a read-back buffer per list (32 KB for a host list) and one
+timestamp per boundary. One INFO line every five seconds, per frame:
+
+    the card's time by pass per frame (VICTORY_PASS_STAMPS=1): stamped <ms> ms in <n> passes; <ms> ms in <count> passes, <draws> draws: <targets>[, most: <pipeline>, <pipeline>, <pipeline>]; <ms> ms in <count> passes, <dispatches> dispatches: <program>; <ms> ms in <count> passes: ours: <kind>; ... (the 16 costliest); the rest: <ms> ms in <n> kinds of draws, <ms> ms in <n> programs dispatched, <ms> ms in <n> kinds of ours; of ours in all <ms> ms, the title's draws <ms> ms, the title's dispatches <ms> ms[; not stamped <ms> ms]; per frame <l> lists read, <u> segments not written, <d> boundaries past a list's cap not stamped
+
+`VICTORY_PASS_STAMPS_LIST=<n>` (16 by default, 1 to 128) sets how many of
+the costliest are listed; "the rest" sums all the others by kind (draw
+passes, programs, steps of ours; the title's work before a list's first pass
+and what is past a cap are in none of them).
+
+A pass of targets reads like `1 target R16G16B16A16_FLOAT 2560x1440 +
+D32_FLOAT` (one size where all are alike; the depth target's size where it
+differs; `no target + D32_FLOAT 2048x2048` for depth alone). "not stamped"
+is there with `VICTORY_CARD_SPANS=1` (diagnostics builds): the spans' working
+time less the stamped time of the submissions' lists (our list of upload
+copies is sent apart and not in the spans).
+
+`VICTORY_FILL_BARRIER=sources` (default `all`; from vesper 0.9.2): the first
+level of the steps done on the card (`host/card_steps.rs` `record`) waits for
+what earlier lists' shaders wrote with one unordered-access barrier on each
+buffer it touches that shaders can write (the host copies it reads, the host
+copies and fill buffers it writes, our buffer between) instead of one on all
+of them (`UAV(NULL)`), which drains every such write in the air.
+
+## The landing echo, write-combined memory and long frames (2026-12-03)
+
+What a landing put into title memory comes back as written: the next
+refresh of the copy compares those pages (`Shadow::take_landed`), 28.6 MB a
+frame in town, all but some 2 MB the same as the copy holds. Two settings:
+
+- `VICTORY_LAND_ECHO_INPLACE` (on by default, `0` off): the refresh compares
+  a landed page where it is (`safecopy::changed`, one read of each 32 bytes)
+  instead of copying it into a buffer of ours first. What is decided is the
+  same. Needs the fault-safe copies (`safecopy::on`).
+- `VICTORY_LAND_ECHO_RESET=1` (off by default; never with
+  `VICTORY_UPCOPY_CHECK`): after a direct landing of a card copy
+  (`land.rs`'s `piece_with`), the kernel's write watch of the pages wholly
+  in the piece is reset, each page is read again and compared with what was
+  merged, and the pages are noted in the journal as the copy's
+  (`watch::landed_watched`, `Shadow::landed_watched`), so its next refresh
+  does not take them. A page that differs is the title's write and is taken
+  as before. A block another copy landed in during the same job, or that the
+  copy had not taken since an earlier write, is not held.
+
+`VICTORY_WC_NO_BACK=1` (off by default): what shaders write in a card copy
+of 1 MB or more (`VICTORY_WC_NO_BACK_MIN_KB`, 1,024) that lies all in
+write-combined title memory is not declared written, so it is not fetched
+or landed; the copy then sends up only the dwords the title changed. Freed
+memory is no longer counted write-combined. Watch cutscenes: the sibling
+project's went near black without the floor.
+
+One INFO line each in the landing lines (every five seconds, per frame,
+only when a number is not 0; MB are 2^20 bytes):
+
+    landing echo per frame (VICTORY_LAND_ECHO_INPLACE=<0|1>, VICTORY_LAND_ECHO_RESET=<0|1>): <x.x> MB of landed pages compared in place by refreshes; reset at landing: <x.x> MB in <n> pieces verified and noted as held (echo skipped), <x.x> MB where the title wrote too, <n> pieces the copy had not taken since an earlier write, <n> resets refused, <x.xx> ms resetting and verifying
+    not landed per frame, shaders' writes to write-combined memory left on the card (VICTORY_WC_NO_BACK=<0|1>): <n> declarations, <x.x> MB
+
+`VICTORY_LONG_FRAME_MS=<ms>` (50 by default, `0` off): one INFO line for
+each frame presented that long or longer after the one before, from the
+counters the frame-rate lines use, as they moved in that frame. At most 20
+lines in five seconds, then one line with how many more:
+
+    long frame: <ms> ms (VICTORY_LONG_FRAME_MS=<ms>), frame <token>: preparing submissions <ms> ms, waiting for the GPU <ms> ms, title memory copies <ms> ms <MB> MB, texture refreshes <ms> ms <MB> MB, copying back <ms> ms, the landing thread <ms> ms in <n> flights, the sweep's settle ran: <yes|no>; waited for the card by reason: a synchronous submission or present <ms> ms, the card had run them <ms>, a wait for a memory value <ms>, title memory changed under shader writes <ms>, title memory read <ms>, a step of ours <ms>, lists in the air <ms>, bottom-of-pipe writes <ms>, a blocking fence wait <ms>, structures' sizes asked <ms>; the line's thread stood with nothing in the line <ms> ms, at lists not yet translated <ms> ms; page faults <n>; windows made <n>; pages taken for the first time <MB> MB, taken again <MB> MB; copied ahead <MB> MB; pipelines created <n>, loaded from the library <n>
+    long frames not told in the last 5 s (at most 20 lines): <n>
+
+A long frame with small numbers is the title's own thread. The fields after
+"the sweep's settle ran" (2026-12-03): the settles' waits for the card by why
+they settled (the reasons of the per-second "of the waiting for the card in
+settles" line); the line's thread's stands (`VICTORY_ASYNC_SUBMIT`'s line;
+0 without it); the process's page faults (`PageFaultCount`, read at every
+presented frame); windows of title memory outside buffers made; what the
+refreshes took of pages never taken and of pages taken before (memory that is
+not write-watched, copied whole each time, is in neither); what first copies
+ahead took (`VICTORY_WINDOW_COPY_AHEAD`); host pipelines created and loaded
+from the pipeline library.
+
+`VICTORY_TESTED_DEPTH_EARLY` (on by default, `0` off; `draw.rs`,
+`State::bind`): a draw's tested depth target is noted before the textures it
+picks by index are made readable. That pass asks whether a view is of the
+tested target; it found the last draw's target there, so a shader that
+samples this draw's own depth target by index got it in DEPTH_READ alone,
+not DEPTH_READ with SHADER_RESOURCE (mandy #2965).
+
+## The builder's lists and the lock of title memory by address (2026-12-03)
+
+Every frame the title records one compute list of structure-builder
+dispatches (about 17 builds, 184 dispatches; up to 7,724 when a scene
+starts). Each dispatch went through `memory::ready` under its one lock:
+33-96 us a dispatch, of which 3-8 us is the dispatch's own work. The rest
+was waiting for that lock (2-5 builder lists and the landings of the
+submitting thread take it), page work under it, and a write-watch question
+for the first page of every structure, held or not. The thin line's "waiting
+for locks" never counted this lock.
+
+`VICTORY_MEMORY_READY_MEMO` (on by default, `0`: as before; off by itself
+with `VICTORY_BVH_TRACE=1` or `VICTORY_MEMORY_DUMP`, which note every
+dispatch under the lock; `memory.rs`, `draw.rs` `State::memory_ready`):
+
+- Each list keeps the by-address arguments `ready` made ready in it (use,
+  threads, root views, the views it writes, root constants, whole) with the
+  host list, the view heap and a generation. A dispatch with the same ones
+  is found done without the lock: its list declared all a second call would
+  ask for (the list's keys, kept until its reset), so that call would map,
+  bring and declare nothing and give the same directory, faults and slots.
+- The generation changes, under the lock, when anything such a second call
+  reads changes: the frame (its upkeep: faults, pages looked at again), the
+  numbered copies, arenas and pools, the first change in a frame of the
+  directory or of an arena chunk (pages brought in or given back by any list
+  or landing come with it), the faults' sink on the card, the view heaps,
+  the title buffers the builder may store in, the windows. A frame's first
+  dispatch is never found done; nor a builder dispatch while fewer than 1,024
+  pages are spare (it makes an arena first). A new host list (a cut, a pass
+  of ours) or the title's reset forgets all.
+- A call that leaves a packed structure's view for the list's next call (as
+  `ready` does: the next call naming it makes its view ready as any other's)
+  is not kept, so that next call still runs.
+- A page that has a copy and is committed is not asked of the write watch
+  again (`Memory::possible_held`); the working-set question stays.
+- A landing's copies (the directory, every numbered copy, the arena chunks
+  it brings up: 60-90 refreshes) are declared again only when that set
+  changed or title memory was written in the list since; else each refresh
+  was found declared one by one, for every structure, under the lock.
+- The three vectors of a dispatch's arguments are the list's, not made anew.
+
+Not done: arenas made ahead of the dispatch that needs them (`another`
+still makes a 64 MiB arena under the lock when fewer than 1,024 pages are
+spare), and a long compute recording translated by several threads.
+
+The memory line (every 10 s, "title memory by address: ...") ends, before
+the faults' watch part, with:
+
+    ; per frame <h> dispatches found done without the lock, <n> not, <g> generations (VICTORY_MEMORY_READY_MEMO=<0|1>); the lock waited for <w> times in <ms> ms a frame by lists, <w> times in <ms> ms by submissions
+
+"dispatches that read" and "that build" count those found done too. The
+hit rate is h / (h + n). A wait is counted only when the lock was taken by
+another; "by lists" is `ready`, "by submissions" the landings
+(`Memory::land`).
+
+What a run should compare, `VICTORY_MEMORY_READY_MEMO=0` against on: the
+hit rate and the lock's waits on the memory line; the longest compute list
+and its ms on the thin line, and the threads' ms a frame; the same
+"structure builder calls per frame"; "pages that had no copy" not higher and
+no new burst of "shaders touched pages that had no copy"; the reflections as
+before.
+
+Tests: `cargo test -p victory-gpu --lib memory` (a dispatch named before is
+found done and not after another generation, list, heap or argument; a
+frame's first dispatch never is; what makes another generation; with a
+device, the same results with the memo on and off), `draw` (a replay forgets
+what was found done).

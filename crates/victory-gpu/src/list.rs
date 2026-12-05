@@ -162,6 +162,52 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     crate::copystat::recorded(started);
 }
 
+/// Hardware ray tracing (`VICTORY_HW_RT=1`, [`crate::hwrt`]): work of ours
+/// at this place of a title list ([`external`]). It records on the host list
+/// and says whether the title's binding must be set again after it.
+#[cfg(windows)]
+pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
+
+/// Hardware ray tracing: runs `work` at this place of title list `this`:
+/// now, or in a thin list (`VICTORY_THIN=1`) when its calls are translated,
+/// in their order. False if the list records nowhere. (From mandy, after
+/// trustno1-coder/VIctory-NVIDIA's `list::external`.)
+#[cfg(windows)]
+pub(crate) fn external(this: This, work: External) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let work = match thin::put_external(this, work) {
+        Ok(()) => return true,
+        Err(work) => work,
+    };
+    if host_list(this).is_none() {
+        return false;
+    }
+    run_external(this, work);
+    true
+}
+
+/// Hardware ray tracing: [`external`]'s work on the list that records
+/// `this`'s calls; the title's binding is set again after it when it asks.
+#[cfg(windows)]
+fn run_external(this: This, work: External) {
+    with_state(this, |host, state| {
+        if work(host) {
+            state.replay(host);
+        }
+    });
+}
+
+/// Hardware ray tracing: a structure operation ([`crate::hwrt`]) at this
+/// place of title list `this` ([`external`]).
+#[cfg(windows)]
+pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
+    if !external(this, Box::new(move |host| crate::hwrt::execute_op(host, op))) {
+        crate::hwrt::op_lost();
+    }
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.
@@ -219,12 +265,19 @@ impl Detached {
     pub(crate) fn release_tables(&mut self) {
         self.0._state.tables_done();
     }
+
+    /// `VICTORY_ALLOCATOR_POOL=1`: its submission has run (its flight
+    /// landed): the host list's lease of a command allocator goes back now,
+    /// not after the bury lag (`crate::host::allocators`).
+    pub(crate) fn release_allocator(&mut self) {
+        self.0.host.spend();
+    }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// A host list that has run and waits to be used again, the bytes of
+/// upload memory it keeps, and when it came (`crate::host::now_ms`).
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -259,20 +312,22 @@ fn pools() -> bool {
 }
 
 /// A host list open for recording: one that has run, as a title's list is
-/// after its reset, or a new one.
+/// after its reset, or a new one. With `VICTORY_ALLOCATOR_POOL` one closed
+/// holding no allocator (parked): opened by those that record into it
+/// (`HostList::open_parked`), closed already for those that want it closed.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        Some(Idle(list, ..)) => Some(list),
+        None => crate::host::host().and_then(|h| h.new_title_list(false).ok()),
     }
 }
 
@@ -294,15 +349,75 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
+        // goes, its allocators stay. With `VICTORY_ALLOCATOR_POOL` it is
+        // parked instead: its lease goes back (its submission has run) and
+        // it waits holding no allocator.
+        if crate::host::allocators::on() {
+            host.park();
+        } else {
+            host.reset();
+        }
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+            idle.0.push(Idle(host, bytes, crate::host::now_ms()));
             idle.1 += bytes;
         }
     }
+}
+
+/// How long a host list waits in the idle pool before it goes, in seconds
+/// (`VICTORY_IDLE_LISTS_S`, 60; `0`: kept, as before).
+///
+/// Each keeps its command allocator, which keeps the memory of the longest
+/// recording it ever held (the driver's, in the PC's memory shared with the
+/// card: part of the 2,277 MB of it the ledger noted no maker of at the end
+/// of a ray-traced run), its prelude's and its buffers. The pool is taken
+/// from its end, so those at its start wait while the lists in the air
+/// never come down to them: up to 512 lists the frames' peaks left behind.
+/// One that goes is made again when a list is wanted and the pool is empty.
+#[cfg(windows)]
+fn idle_lists_ms() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("VICTORY_IDLE_LISTS_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(60)) * 1000
+}
+
+/// For the lists' places on the memory line: host lists idle in the pool.
+#[cfg(windows)]
+pub(crate) fn idle_count() -> usize {
+    IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len()
+}
+
+/// Since the start: idle host lists let go ([`trim_idle`]).
+#[cfg(windows)]
+pub(crate) static IDLE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Lets go of host lists idle for [`idle_lists_ms`], at most 16 a call (the
+/// sweep, once a second), the longest idle first; `all`: every idle list (the
+/// commit valve, `crate::commit`). Each has run and was reset: nothing of
+/// the card's uses it.
+#[cfg(windows)]
+pub(crate) fn trim_idle(all: bool) {
+    const AT_A_TIME: usize = 16;
+    let ms = idle_lists_ms();
+    if ms == 0 && !all {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let n = if all {
+            idle.0.len()
+        } else {
+            idle.0.iter().take(AT_A_TIME).take_while(|i| now >= i.2 + ms).count()
+        };
+        let gone: Vec<Idle> = idle.0.drain(..n).collect();
+        idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+        gone
+    };
+    // (Released without the lock.)
+    IDLE_TRIMMED.fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    drop(gone);
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
@@ -345,6 +460,9 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     };
+    // (A parked one of the pool, `VICTORY_ALLOCATOR_POOL`, takes a lease:
+    // the title's calls record into it from here on.)
+    fresh.open_parked();
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -445,18 +563,28 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
+        // SAFETY: one of our lists, closed and submitted: nothing records
+        // into it until the title resets it.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        // (`VICTORY_ALLOCATOR_POOL`) Submitted again without a reset since
+        // its host side was taken: it holds the spare left then, which
+        // recorded nothing and holds no allocator. Left out (without the
+        // pool the empty spare ran).
+        if list.earlier.is_empty() && list.host.as_ref().is_some_and(crate::host::HostList::parked) {
+            crate::host::allocators::left_out();
+            continue;
+        }
         let Some(fresh) = fresh_list() else {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
+        // reset, which wants it closed. (A parked one of the pool is.)
         fresh.close();
-        // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        fresh.left_spare(true);
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
+        host.left_spare(false);
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -517,19 +645,30 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
+        let list = this.cast_mut().cast::<List>();
+        // (`VICTORY_ALLOCATOR_POOL`) Submitted again without a reset since
+        // its host side was taken: it holds the spare left then, which
+        // recorded nothing and holds no allocator. Left out (without the
+        // pool the empty spare ran).
+        // SAFETY: one of our lists, closed and submitted.
+        if unsafe { (*list).host.as_ref() }.is_some_and(crate::host::HostList::parked) {
+            crate::host::allocators::left_out();
+            continue;
+        }
         let Some(fresh) = fresh_list() else {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
+        // reset, which wants it closed. (A parked one of the pool is.)
         fresh.close();
-        let list = this.cast_mut().cast::<List>();
+        fresh.left_spare(true);
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
             let Some(host) = (*list).host.replace(fresh) else {
                 continue;
             };
+            host.left_spare(false);
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =
@@ -617,17 +756,20 @@ fn new_list(
     tracing::debug!(kind, "command list");
     #[cfg(windows)]
     if thin::on() {
-        let mut list = boxed(kind, pipeline, true);
+        let mut list = boxed(kind, pipeline, true, true);
         list.thin.begin(kind, pipeline);
         return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     }
-    object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
+    object::hand_out(LIST, boxed(kind, pipeline, false, true), iid, &LIST_IIDS, out)
 }
 
 /// A list; with `thin` one whose calls are written down (it has no host list).
-fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+/// `open`: its host list starts open (a title's list); else the caller
+/// closes it, and with `VICTORY_ALLOCATOR_POOL` it is made closed holding no
+/// allocator (ours behind a thin list, opened by its first reset).
+fn boxed(kind: u32, pipeline: This, thin: bool, open: bool) -> Box<List> {
     #[cfg(not(windows))]
-    let _ = thin;
+    let _ = (thin, open);
     let list = Box::new(List {
         object: match (crate::device::newer(), thin) {
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
@@ -648,7 +790,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
+        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_title_list(open) {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
@@ -1286,6 +1428,7 @@ fn read_back(
             src.resource, src.footprint.offset as u32, dst.resource, dst.footprint.offset
         )
     });
+    let step = list.pass_ours(crate::host::passes::Ours::ReadBacks);
     // SAFETY: an open list; both locations in the host's layout (asserted
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
@@ -1293,6 +1436,7 @@ fn read_back(
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
+    drop(step);
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
 }
@@ -2564,6 +2708,8 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(fresh) = fresh_list() else {
             return;
         };
+        // (As in `cut`.)
+        fresh.open_parked();
         current.close();
         if let Some(done) = list.host.replace(fresh) {
             // The part so far keeps its waits; nothing stands before the

@@ -654,6 +654,64 @@ on the draw's thread that asks (a buffer, 1 to 3 ms, and a copy of up to
 4 MiB), so eight go at a time, every two seconds, and none for a minute once
 more than eight were asked for again within ten seconds.
 
+**Windows on the card** (`VICTORY_WINDOWS_GATE_PERCENT`, 80 by default, from
+50 to 95). A new window of title memory outside buffers gets room on the card
+(`VICTORY_WINDOWS_BAR_MB`, then the card copies of windows) only while the
+card is under this share of its budget; past it the window stays in the PC's
+memory and textures keep the room. When the gate refused any, one INFO line
+every five seconds: "windows refused room on the card since the last line by
+the gate at P% of the budget (VICTORY_WINDOWS_GATE_PERCENT): N windows, M MB".
+
+**First copies of new windows ahead** (`VICTORY_WINDOW_COPY_AHEAD`, `0` by
+default; read once, said once). A new window of title memory outside buffers
+is made on a translating thread and copies nothing; its first copy (up to
+4 MiB) was taken by the refresh of the first submission that uses it, on the
+submitting thread's critical path: most of the long frames' "title memory
+copies" while the world streams in. With `1` the range the making ask names
+(for an ask without a length, from the ask to the window's end) is copied by
+one of the kept threads (`victory-wide-*`) right away, and the refresh at
+preparing copies only what the title wrote since. A refresh never overlaps
+it: one that comes before a kept thread began takes it back and copies it
+itself, one that comes while it runs waits for it (`shadow.rs`,
+`Shadow::hand_ahead`). Those jobs run only when nothing of a waiting thread's
+is queued, at most half the kept threads at once, and at most two per kept
+thread wait; past that the copy is left to preparing, as with `0`. One INFO
+line every second: "first copies of new windows ahead per frame: ... windows
+copied ahead on the kept threads (... handed over), ... MB, ... ms of their
+time; ... refreshes at preparing found the pages taken ahead (... MB not
+copied there); preparing waited for an ahead copy still running ... times,
+... ms; ... taken back by preparing before a kept thread began them; ... left
+to preparing, the kept threads busy (N waiting at most, M at once); ...
+copied ahead and let go before any refresh used them (... MB)
+(VICTORY_WINDOW_COPY_AHEAD=0|1)".
+
+**The PC's memory** (2026-12-02; a ray-traced run raised the system's commit
+by some 46 GB at its peak). Every 30 s, in every build, one INFO line says
+what Windows counts of the process: "process memory: private commit N MB,
+working set N MB (peak N MB), system commit left N MB" (`commit::process_line`).
+Every 10 s another, "memory places: host lists alive N: recording, closed, in
+flights, landed and held for the bury lag, parked with our spare lists, idle in
+the pool; command allocators alive at least N; ...", says where the host lists
+are and what the switches below keep (`host::places_line`).
+The switches:
+
+| switch | default | does |
+|---|---|---|
+| `VICTORY_ARENA_STAGING` | off | `1`: the ray-tracing arenas keep a staging buffer each, as before (2,048 MB; [ray-tracing-cost.md](ray-tracing-cost.md)) |
+| `VICTORY_IDLE_LISTS_S` | 60 | host lists waiting in the idle pool longer than this go, at most 16 a second, the longest idle first; each keeps a command allocator with the memory of its longest recording. `0`: kept, as before. Under the commit floor every idle list goes. Counted in the ledger's line of buffers given back |
+| `VICTORY_STAGING_BLOCK_MB` | 64 | bytes of a block of textures' staging buffers, 8 to 64 (anything else: 64); a piece of more than half a block gets a buffer of its own; the empty blocks kept are the same bytes whatever the size. The memory line "memory in blocks" names it |
+| `VICTORY_SNAPSHOT_POOL_MB` | 512 | the most bytes of snapshot buffers kept for reuse (private memory); with less than `VICTORY_COMMIT_LOW_MB` left to commit at most 64 MB, under the floor none |
+| `VICTORY_WINDOWS_MANY_MB` | 4096 | windows of title memory unused for `VICTORY_WINDOW_IDLE_S` go only while they come to more than this (2,864 MB of windows were alive at the end of a seven-minute run, so none went) |
+| `VICTORY_POOL_GIVE_BACK` | `0` | the title's page pool (sections of 256 MiB and more, `xmem::giveback`). Every mode: a census line every 10 s, "title page pool census": pages in use, free, free but touched, given back, with high-water marks. `dry`: each free touched page hashed when freed and compared when shown again ("title page pool dry run"); nothing given back. `1`: a low-priority thread runs `MEM_RESET` over our window of free pages unwritten for `VICTORY_POOL_GIVE_AFTER_S` (15), keeping `VICTORY_POOL_KEEP_MB` (256) of them warm, at most `VICTORY_POOL_GIVE_MB_S` (64) MB a second. `2`: the same and `VirtualUnlock`. Under Wine `1` and `2` are the census only |
+| `VICTORY_LIST_TABLES_POOL` | on | a host list's recording tables (descriptor binds, refreshes, shader writes, fills, texture aliases) come from a pool at its first use and go back when it closes (256 sets kept, a table over 4,096 entries let go). `0`: each list keeps its own, as before. On the "memory places" line every 10 s |
+| `VICTORY_CARD_SIDE_PLAIN` | off | `1`: the CPU side of a copy in the card's memory (big title buffers, windows on the card, memory by address) is a block of the process's own memory (bigalloc) instead of a buffer shared with the card. Not with `VICTORY_SEND_OWN=0` or `VICTORY_UPCOPY_CHECK=1`, which copy from it. MB plain and shared on the "memory places" line |
+| `VICTORY_DSTORAGE_SCRATCH_KEEP_MB` | 0 | `N`: a DirectStorage worker's scratch buffer (two a worker, up to 16 MiB each) grown past N MiB is let go after its request. `0`: each kept at the size it grew to, as before |
+| `VICTORY_CORES_ALIKE_NOTE` | off | `1`: where the processors are all alike, our threads that ask for the fast cores are still told their priority (`VICTORY_LANE_PRIORITY`), on any processor (after origin pull request 9). Off: they ask nothing there, as before |
+| `VICTORY_BIGALLOC_KEEP_MB` | 256 | the most bytes of big blocks (1 MiB and more) the process's allocator keeps for reuse once let go, none over 64 MiB. Kept now on the "memory places" line |
+| `VICTORY_ALLOCATOR_POOL` | `0` | the command allocators of the title's host lists (`host::allocators`). `0`: each host list keeps an allocator of its own for life, as before (after its first recording about 1 MB of the PC's memory, resident, kept through `Reset`, given back only when the allocator goes: `tests/allocator_resident.rs`). `1`: a host list takes an allocator from a pool when it is opened for recording and gives it back once the card has finished every submission it was in (at the landing of its flight, before the bury lag); idle, parked and spare host lists hold none; an allocator is reset only when no list is open on it and the newest submission of its lists has finished. `2`: as `1`, the allocator given back where the host list is reset today (after the bury lag). Read once at the start. Leased, idle, made, released and the recordings per allocator on the "memory places" line; a host list that holds no allocator and is submitted again without a reset is left out of the submission (warned once) |
+| `VICTORY_ALLOCATOR_PACK` | 1 | with `VICTORY_ALLOCATOR_POOL`: up to N (to 64) recordings follow one another on one allocator between two resets (the next list is reset onto it once the one before is closed); it is reset only once all of them are back and have run. `1`: one recording per allocator |
+| `VICTORY_ALLOCATOR_SPARE` | 64 | with `VICTORY_ALLOCATOR_POOL`: allocators idle in the pool beyond this many for 5 s are let go (behind what runs and the bury lag, `host::retire`), the longest idle first; under the commit floor every idle one whose lists have run |
+
 **What small textures take.** A texture of 64 KiB or less takes 64 KiB
 (`VICTORY_POOL_SMALL` off: two device losses of 2026-11-25 faulted in textures
 at 4 KiB steps, the cause not proven, before `VICTORY_SHOW_NEW_LATER`). The

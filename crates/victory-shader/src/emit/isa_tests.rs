@@ -3656,3 +3656,20 @@ fn legacy_products_test_the_factors_each_form_asks() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+/// `with_store_floor` (`VICTORY_CULL_STORE_FLOOR` in `victory-gpu`): the
+/// store through the view loaded from byte 0x20 of the table gets the check;
+/// named by another byte (0, the view the program only loads through)
+/// nothing is checked and the translation is as without the floor.
+#[test]
+fn a_store_floor_checks_only_the_stores_through_its_view() {
+    let n = native(&program(&[], false), LANES);
+    let plain = super::intersect_tests::build_compute_shader(&n).expect("translated").0.dxil;
+    let (floored, stores) = super::with_store_floor(0x20, 16 << 20, || super::intersect_tests::build_compute_shader(&n));
+    assert_eq!(stores, 1);
+    assert_ne!(floored.expect("translated").0.dxil, plain);
+    let (other, stores) = super::with_store_floor(0, 16 << 20, || super::intersect_tests::build_compute_shader(&n));
+    assert_eq!(stores, 0);
+    assert_eq!(other.expect("translated").0.dxil, plain);
+    // And once the floor is over, nothing of it is left behind.
+    assert_eq!(super::intersect_tests::build_compute_shader(&n).expect("translated").0.dxil, plain);
+}

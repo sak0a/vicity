@@ -402,6 +402,26 @@ pub(crate) fn named(object: &ID3D12Object, what: impl FnOnce() -> String) {
     }
 }
 
+/// Hardware ray tracing: a range of a block of ours (a structure or a
+/// decoded input cut from a big buffer) at `start`, `size` bytes: its id
+/// for [`range_gone`], 0 without the book.
+pub(crate) fn range(start: u64, size: u64, what: impl FnOnce() -> String) -> u64 {
+    if !on() || start == 0 {
+        return 0;
+    }
+    let what = what();
+    let now = crate::host::now_ms();
+    with(|b| b.add(0, start, size.max(1), what, now))
+}
+
+/// Hardware ray tracing: the range [`range`] gave `id` is let go.
+pub(crate) fn range_gone(id: u64) {
+    if id != 0 {
+        let now = crate::host::now_ms();
+        with(|b| b.remove(id, 0, now));
+    }
+}
+
 /// A root descriptor was set by address.
 pub(crate) fn root(gpu: u64, bytes: u64) {
     if on() {

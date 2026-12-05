@@ -497,6 +497,13 @@ pub fn import(name: &str, address: usize) -> usize {
     ours
 }
 
+/// Whether return address `pc` lies at the start of [`copy`] or [`shift`],
+/// where they call the runtime's routine (`crate::landreads`: a copy there
+/// is the title's).
+pub(crate) fn wraps(pc: usize) -> bool {
+    [copy as *const () as usize, shift as *const () as usize].iter().any(|&f| pc.wrapping_sub(f) < 0x40)
+}
+
 type Copy = unsafe extern "system-unwind" fn(*mut u8, *const u8, usize) -> *mut u8;
 
 unsafe extern "system-unwind" fn copy(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {

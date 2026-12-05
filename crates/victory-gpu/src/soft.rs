@@ -257,7 +257,8 @@ const BITS_MOST: usize = 1 << 20;
 /// (`crate::watch`'s numbers): what [`writes`] answers with. A page has one
 /// while the table shows it (unmapped or mapped by a fault, the guards and
 /// the runtime's notes of a mapping answer for it). A leaf lock: nothing
-/// else is taken with it held.
+/// else is taken with it held but `crate::synctell`'s ledger (with its
+/// switches), whose locks are leaves themselves.
 static STAMPS: RwLock<std::collections::BTreeMap<usize, u64>> =
     RwLock::new(std::collections::BTreeMap::new());
 
@@ -457,6 +458,13 @@ fn stamp(pages: &[usize]) {
             *at = (*at).max(now);
             STAMPED.set(page, true);
         }
+        // `crate::synctell` (its switches; nothing without): which parts of
+        // the pages this stamp is for, noted with the lock held, so that who
+        // reads the stamps under it reads those too ([`settled_stamps`]). Its
+        // locks are taken inside this one, never the other way round.
+        if crate::synctell::recording() {
+            crate::synctell::stamped(pages, now);
+        }
     }
     let frame = crate::frame::current();
     let mut frames = STAMP_FRAMES.write().unwrap_or_else(|e| e.into_inner());
@@ -568,6 +576,9 @@ fn unstamp(at: usize, len: usize) {
         stamps.remove(&page);
         STAMPED.set(page, false);
     }
+    if crate::synctell::recording() {
+        crate::synctell::unstamped(&pages);
+    }
     drop(stamps);
     let mut frames = STAMP_FRAMES.write().unwrap_or_else(|e| e.into_inner());
     for page in pages {
@@ -635,6 +646,7 @@ pub fn title_memory_soft(at: usize, len: usize, soft: bool) {
     let pages: Vec<usize> = (at / PAGE..at.saturating_add(len).div_ceil(PAGE)).collect();
     #[cfg(feature = "diagnostics")]
     crate::late::mapped(at, len);
+    let _mapper = crate::synctell::as_who(crate::synctell::Who::Mapper);
     note(&pages, Seen::Done);
 }
 
@@ -804,6 +816,7 @@ pub fn title_memory_soft_mapped(at: usize, len: usize, section: usize, offset: u
 /// texture filled once holds (by the recheck alone, up to some seconds later).
 pub fn title_memory_soft_shown(at: usize, len: usize) {
     let pages: Vec<usize> = (at / PAGE..at.saturating_add(len).div_ceil(PAGE)).filter(|&page| SOFT.get(page)).collect();
+    let _mapper = crate::synctell::as_who(crate::synctell::Who::Mapper);
     note(&pages, Seen::Done);
 }
 
@@ -818,6 +831,9 @@ pub(crate) fn bytes_changed(at: usize, len: usize) {
     }
     let pages = shown_with(at, len);
     COUNTS[3].fetch_add(pages.len() as u64, Ordering::Relaxed);
+    // (`crate::synctell`: what changed is these bytes, not the whole pages at
+    // this address; the pages showing them elsewhere count as whole.)
+    let _exact = crate::synctell::exact(at, len);
     note(&pages, Seen::Done);
 }
 
@@ -1127,6 +1143,39 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
         crate::watch::put_note(&mut written, (page, w), first, last);
     }
     Some((now, written))
+}
+
+/// For `crate::synctell`'s told refreshes (`VICTORY_SYNC_TELL`): if every
+/// page of `[start, end)` is the table's and settled ([`settled_word`]: the
+/// guarding [`writes`] does first would find nothing to do there, and it
+/// would answer from the stamps alone) and no bytes are coming into one,
+/// `with` is given a fresh asking number and the stamps of the range, in page
+/// order, holding the stamps' lock shared as [`writes`] does (what
+/// `crate::synctell` noted of each stamp under its lock is there too).
+/// `None` otherwise: nothing was asked or numbered.
+///
+/// The bits are read before the number is taken, as `crate::watch`'s quick
+/// answer reads them: what makes a page unsettled clears its bit before the
+/// page can be written, and the stamp of what came through then is taken
+/// later, newer than this number.
+pub(crate) fn settled_stamps<R>(start: usize, end: usize, with: impl FnOnce(u64, &mut dyn Iterator<Item = (usize, u64)>) -> R) -> Option<R> {
+    if !ANY.load(Ordering::Acquire) || end <= start {
+        return None;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    for word in first / 64..=(last - 1) / 64 {
+        let of = of_word(word, first, last);
+        if of & !settled_word(word) != 0 {
+            return None;
+        }
+    }
+    if COMING_BITS.any_in(first, last) {
+        return None;
+    }
+    let stamps = STAMPS.read().unwrap_or_else(|e| e.into_inner());
+    let now = crate::watch::next_asking();
+    let mut each = stamps.range(first..last).map(|(&page, &w)| (page, w));
+    Some(with(now, &mut each))
 }
 
 /// Before the guards are asked about `[start, end)`, part of which the

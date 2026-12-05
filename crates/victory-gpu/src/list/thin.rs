@@ -83,6 +83,11 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        // Hardware ray tracing: work of ours never handed over is dropped.
+        #[cfg(windows)]
+        if crate::hwrt::requested() {
+            drop_external(&self.words);
+        }
         self.words.clear();
     }
 
@@ -327,6 +332,16 @@ static WORK: Condvar = Condvar::new();
 const IDLE: std::time::Duration = std::time::Duration::from_millis(250);
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// For the lists' places on the memory line: lists of ours parked in
+/// [`BACKS`], and how many of them hold a host list.
+pub(crate) fn backs_parked() -> (usize, usize) {
+    let backs = held(&BACKS);
+    // SAFETY: lists of ours nobody uses while they are there (taken out
+    // under the lock).
+    let hosts = backs.iter().filter(|&&back| unsafe { (*(back as *const List)).host.is_some() }).count();
+    (backs.len(), hosts)
+}
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle.
@@ -589,6 +604,21 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
+            // (`VICTORY_ALLOCATOR_POOL`) A recording never submitted left its
+            // host list closed on a lease (one submitted left the spare,
+            // parked): parked here, it holds no allocator while it waits.
+            // Its lists were never sent (`sent` 0), so the lease is free
+            // at once. A submitted recording is dropped only after its host
+            // side was taken (the line holds it until then).
+            if crate::host::allocators::on() {
+                // SAFETY: a list of ours, closed; nobody else uses it now
+                // (it goes among the spare ones just below).
+                if let Some(host) = unsafe { (*(inner.back as *const List)).host.as_ref() }
+                    && host.leased()
+                {
+                    host.park();
+                }
+            }
             held(&BACKS).push(inner.back);
         }
     }
@@ -611,7 +641,9 @@ fn back_list(kind: u32) -> This {
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
+    // (With `VICTORY_ALLOCATOR_POOL` its host list is made closed, holding no
+    // allocator until the stream's reset opens it: the close does nothing.)
+    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false, false)).cast_const().cast();
     super::close(list);
     list
 }
@@ -880,6 +912,42 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+/// Hardware ray tracing (`VICTORY_HW_RT=1`): work of ours at this place of
+/// the stream ([`put_external`]).
+#[cfg(windows)]
+const EXTERNAL: u64 = after(17);
+
+/// Hardware ray tracing: writes down work of ours at this place of a title
+/// list's stream (`super::external`); gives it back if the list is not
+/// written down here. (From mandy's `put_external`, after trustno1-coder's.)
+#[cfg(windows)]
+pub(super) fn put_external(this: This, work: super::External) -> Result<(), super::External> {
+    if this.is_null() || super::host_list(this).is_some() {
+        return Err(work);
+    }
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return Err(work);
+    }
+    front.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
+    Ok(())
+}
+
+/// Hardware ray tracing: drops the work of ours in `words` (a stream's
+/// words never translated), which [`put_external`] boxed.
+#[cfg(windows)]
+fn drop_external(words: &[u64]) {
+    let mut i = 0;
+    while i < words.len() {
+        let (op, len) = (words[i] & 0xffff, (words[i] >> 16) as usize);
+        if op == EXTERNAL && len == 1 && i + 1 < words.len() {
+            // SAFETY: `put_external` wrote this word as a box it let go of,
+            // and the stream is dropped untranslated: nobody takes it back.
+            drop(unsafe { Box::from_raw(words[i + 1] as *mut super::External) });
+        }
+        i += 1 + len;
+    }
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -1119,6 +1187,17 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
             held(uploads).push(block);
             continue;
         }
+        // Hardware ray tracing: a structure operation at its place.
+        #[cfg(windows)]
+        if op == EXTERNAL {
+            // SAFETY: made by `put_external`, named once.
+            let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
+            // (Left over once the rest is skipped: dropped unrun.)
+            if !skip {
+                super::run_external(list, work);
+            }
+            continue;
+        }
         if skip && op != CLOSE && op != RESET {
             continue;
         }
@@ -1334,6 +1413,37 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { *at::<[u32; 3]>(&w[1..], 2, 3) }, [7, 8, 9]);
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
+    }
+
+    /// Hardware ray tracing: work of ours goes into the stream as one word
+    /// among the others, and a stream dropped untranslated drops it (once).
+    #[cfg(windows)]
+    #[test]
+    fn work_of_ours_in_a_stream_untranslated_is_dropped() {
+        struct Count(Arc<AtomicU64>);
+        impl Drop for Count {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+        let dropped = Arc::new(AtomicU64::new(0));
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        for _ in 0..2 {
+            let count = Count(dropped.clone());
+            let work: super::super::External = Box::new(move |_: &crate::host::HostList| {
+                let _keep = &count;
+                false
+            });
+            f.put(Plain::DRAW_INDEXED as u64, &[3, 1, 0, 0, 5]);
+            f.put_with(VIEWPORTS, &[1], &[bytes_of([1.0f32; 6].as_ptr(), 6)]);
+            f.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
+        }
+        let words = std::mem::take(&mut f.words);
+        assert_eq!(words.iter().filter(|w| *w & 0xffff == EXTERNAL && *w >> 16 == 1).count(), 2);
+        assert_eq!(dropped.load(Relaxed), 0);
+        drop_external(&words);
+        assert_eq!(dropped.load(Relaxed), 2);
     }
 
     /// A view's record is the one at the call, also if its slot is written

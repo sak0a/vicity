@@ -377,6 +377,7 @@ pub(crate) fn line(frames: f64) {
     }
     crate::list::groups::line(frames);
     crate::list::syncs::line(frames);
+    crate::draw::batch_line(frames);
 }
 
 #[cfg(test)]

@@ -279,8 +279,11 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 struct Through {
     /// When a copy through it was last recorded (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
+    /// The bytes one copy moves (the buffer's size, when there is one).
     bytes: u64,
-    buffer: ID3D12Resource,
+    /// `None`: the pair is copied from texture to texture ([`alias_direct`]),
+    /// and no buffer is made.
+    buffer: Option<ID3D12Resource>,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -298,10 +301,466 @@ unsafe impl Sync for Through {}
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
-/// The buffers of [`alias`] alive, and their bytes.
+/// The buffers of [`alias`] alive, and their bytes (pairs copied from
+/// texture to texture have none).
 pub(crate) fn through_bytes() -> (usize, u64) {
     let map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-    map.as_ref().map_or((0, 0), |map| (map.len(), map.values().map(|t| t.bytes).sum()))
+    map.as_ref().map_or((0, 0), |map| {
+        let with: Vec<u64> = map.values().filter(|t| t.buffer.is_some()).map(|t| t.bytes).collect();
+        (with.len(), with.iter().sum())
+    })
+}
+
+/// Whether the host copies a texture of format `written` into one of format
+/// `read` texel for texel, bits unchanged, with no buffer between. Direct3D
+/// copies between a few pairs of formats of one texel width ("format
+/// conversion" since 10.1): R32_UINT or R32_SINT and R9G9B9E5_SHAREDEXP among
+/// them. That is what every aliased view of the title's is: R32_UINT (42)
+/// written, read as R9G9B9E5 (67). Only that pair is taken here (as the
+/// sibling fork does); R32_FLOAT is not in the table.
+fn direct_pair(written: i32, read: i32) -> bool {
+    const R32_UINT: i32 = 42;
+    const R32_SINT: i32 = 43;
+    const R9G9B9E5: i32 = 67;
+    matches!(written, R32_UINT | R32_SINT) && read == R9G9B9E5
+}
+
+/// Whether the copy behind an aliased view goes from texture to texture where
+/// the host copies between the two formats ([`direct_pair`]), with no buffer
+/// (`VICTORY_ALIAS_DIRECT`, on; `0`: through a buffer, as before). One copy
+/// of each part instead of two, no buffer of the texture's size on the card
+/// for each view (some 200 MB in all), two barriers fewer a copy. The sibling
+/// fork measured -2.6 +-0.9 ms a frame with it (NVIDIA).
+fn alias_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_ALIAS_DIRECT").is_none_or(|v| v != "0");
+        tracing::info!("aliased views in another format: copied from texture to texture where the host allows it (VICTORY_ALIAS_DIRECT={})", u8::from(on));
+        on
+    })
+}
+
+/// Copies behind aliased views since the last line ([`alias_line`]): copied
+/// from texture to texture, and their bytes; through a buffer, and theirs.
+static ALIAS_COPIES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// With relaxed format casting ([`cast_on`]), since the last line: reads of
+/// aliased views served by a cast (no copy), then copies made all the same,
+/// by [`Uncast`] (its number is the place).
+static ALIAS_CAST: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Since the start: views taken off the cast ([`crate::resource::uncast`]),
+/// by [`Uncast`].
+static CAST_EVENTS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// For the lines of every second: the copies behind aliased views a frame.
+pub(crate) fn alias_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [direct, direct_bytes, through, buffer_bytes] = [0, 1, 2, 3].map(|i| ALIAS_COPIES[i].swap(0, Relaxed) as f64 / frames);
+    let cast: [f64; 7] = std::array::from_fn(|i| ALIAS_CAST[i].swap(0, Relaxed) as f64 / frames);
+    if direct + through + cast[0] == 0.0 {
+        return;
+    }
+    let mb = |b: f64| b / (1 << 20) as f64;
+    let casting = if cast_on() {
+        let events: [u64; 7] = std::array::from_fn(|i| CAST_EVENTS[i].load(Relaxed));
+        let [refused, without] = [0, 1].map(|i| crate::resource::CAST_NOT_MADE[i].load(Relaxed));
+        format!(
+            "; relaxed format casting (VICTORY_ALIAS_CAST=1): {:.1} views served by a cast without a copy, {} textures made with the castable list ({:.0} MB), \
+             copies made all the same by why: driver refused the list {:.1}, view refused {:.1}, texture existed without the list {:.1}, read while written {:.1}, \
+             host library {:.1}, other {:.1}; since the start: views taken off the cast for view refused {}, read while written {}, host library {}, \
+             another texture at their memory {}; textures the driver refused the list {}, made without it for their initial state {}",
+            cast[0],
+            crate::resource::CAST_TEXTURES[0].load(Relaxed),
+            mb(crate::resource::CAST_TEXTURES[1].load(Relaxed) as f64),
+            cast[Uncast::Refused as usize],
+            cast[Uncast::View as usize],
+            cast[Uncast::Without as usize],
+            cast[Uncast::ReadWritten as usize],
+            cast[Uncast::Library as usize],
+            cast[Uncast::Other as usize],
+            events[Uncast::View as usize],
+            events[Uncast::ReadWritten as usize],
+            events[Uncast::Library as usize],
+            events[Uncast::Other as usize],
+            refused,
+            without,
+        )
+    } else {
+        String::new()
+    };
+    tracing::info!(
+        "aliased views copied per frame: {direct:.1} from texture to texture {:.1} MB, {through:.1} through a buffer {:.1} MB (VICTORY_ALIAS_DIRECT={}){casting}",
+        mb(direct_bytes),
+        mb(buffer_bytes),
+        u8::from(alias_direct()),
+    );
+}
+
+/// Whether the title's views of a texture in another format are views of
+/// the texture itself, by relaxed format casting, not copies
+/// (`VICTORY_ALIAS_CAST=1`; off by default).
+///
+/// The title writes R32_UINT textures (render targets and what shaders write)
+/// and reads the same memory as R9G9B9E5 through views it places there
+/// ([`crate::resource::alias_of`]); the console reads one memory. The host
+/// had two textures and copied the written one into the read one before each
+/// read: 84.5 copies and 363 MB a frame in the chapter 1 cutscene (run
+/// ab36-r5-replace-diag), each with its barriers. With the switch, a texture
+/// of the written format ([`cast_list`]) is made with both formats in its
+/// castable list (`ID3D12Device10::CreateCommittedResource3`), and the view
+/// placed in it has that texture as its own host copy
+/// (`crate::resource` `cast_copy`): its shader views are views of it in the
+/// read format, its barriers that texture's. Where that cannot be, the copy
+/// is made as before and counted by why ([`Uncast`], [`alias_line`]).
+///
+/// Needs `D3D12_FEATURE_DATA_D3D12_OPTIONS12::RelaxedFormatCastingSupported`
+/// and `ID3D12Device10`; without either the switch does nothing (said once).
+/// Read once (not A/B-able: a phase change would leave slots on a texture
+/// another one replaced). Off, nothing more is done than reading the switch
+/// (and saying so); on, the driver is asked once.
+pub(crate) fn cast_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let wanted = crate::switch::on("VICTORY_ALIAS_CAST");
+        if !wanted {
+            tracing::info!("aliased views by relaxed format casting (VICTORY_ALIAS_CAST=0): off, the views are copied");
+            return false;
+        }
+        let relaxed = host().is_some_and(|host| {
+            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            // SAFETY: a feature structure of its size.
+            let known = unsafe {
+                host.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS12,
+                    (&raw mut o).cast(),
+                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+                )
+            };
+            known.is_ok() && o.RelaxedFormatCastingSupported.as_bool()
+        });
+        let device10 = crate::resource::device10().is_some();
+        let on = relaxed && device10;
+        tracing::info!(
+            relaxed_format_casting = relaxed,
+            device10,
+            "aliased views by relaxed format casting (VICTORY_ALIAS_CAST=1): {}",
+            if on {
+                "on, the textures the title aliases are made castable and its views of them are views of the same texture"
+            } else {
+                "asked for, but the driver or the runtime does not offer it: nothing changes, the views are copied"
+            },
+        );
+        on
+    })
+}
+
+/// R32_UINT, R32_SINT and R9G9B9E5_SHAREDEXP (DXGI numbers).
+const R32_UINT: u32 = 42;
+const R32_SINT: u32 = 43;
+const R9G9B9E5: u32 = 67;
+
+/// Whether a view in format `read` of a texture written in format `written`
+/// is served by relaxed format casting ([`cast_on`]): the pairs the copy
+/// behind aliased views already takes as the same bits, texel for texel
+/// ([`direct_pair`]: R32_UINT or R32_SINT written, R9G9B9E5 read). Both are
+/// four bytes a texel, neither planar, compressed nor depth, as the castable
+/// list asks.
+pub(crate) fn cast_pair(written: u32, read: u32) -> bool {
+    matches!(written, R32_UINT | R32_SINT) && read == R9G9B9E5
+}
+
+/// Whether a texture in `format` is read as another texture's view under
+/// relaxed format casting ([`cast_pair`]'s read side).
+pub(crate) fn cast_read_format(format: u32) -> bool {
+    format == R9G9B9E5
+}
+
+/// The castable list a host texture of `format` with resource flags `flags`
+/// (host numbering), `samples` per texel, is made with under relaxed format
+/// casting: its own format and the one the title reads it in
+/// ([`cast_pair`]). Only textures the host renders to or writes (the copy's
+/// source is one: [`crate::resource::alias_of`]), not depth, one sample.
+/// Every such texture gets it, not only those a view is placed in already:
+/// its host copy is made at its first use, mostly before the title's first
+/// read of a view placed in it; one made without could not be given it
+/// later (its contents exist on the host alone).
+pub(crate) fn cast_list(format: u32, flags: u32, samples: u32, buffer: bool) -> Option<[u32; 2]> {
+    const TARGET: u32 = 0x1;
+    const DEPTH: u32 = 0x2;
+    const UNORDERED: u32 = 0x4;
+    let written = !buffer && samples <= 1 && flags & DEPTH == 0 && flags & (TARGET | UNORDERED) != 0;
+    (written && cast_pair(format, R9G9B9E5)).then_some([format, R9G9B9E5])
+}
+
+/// The barrier layout (`D3D12_BARRIER_LAYOUT`) a texture is made in through
+/// the calls that take a castable list, for the legacy state `state` the host
+/// would have made it in: the layouts the enhanced barriers' table gives as
+/// the layout of that legacy state (COMMON, RENDER_TARGET,
+/// UNORDERED_ACCESS). Other states (the shader read and copy states have
+/// only internal "legacy" layouts) have none: such a texture is made as
+/// before, without the list.
+pub(crate) fn cast_layout(state: u32) -> Option<i32> {
+    const COMMON: u32 = 0;
+    const RENDER_TARGET: u32 = 0x4;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    match state {
+        COMMON => Some(D3D12_BARRIER_LAYOUT_COMMON.0),
+        RENDER_TARGET => Some(D3D12_BARRIER_LAYOUT_RENDER_TARGET.0),
+        UNORDERED_ACCESS => Some(D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0),
+        _ => None,
+    }
+}
+
+/// Why an aliased view is copied although relaxed format casting is on
+/// ([`cast_choice`], `crate::resource::uncast`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Uncast {
+    /// The driver refused to make the written texture with the castable list.
+    Refused = 1,
+    /// The written texture was made without the list (its initial state has
+    /// no layout of its own, [`cast_layout`]).
+    Without = 2,
+    /// A shader view of the texture in the view's format could not be made.
+    View = 3,
+    /// A draw or dispatch read the view while it wrote the texture: one
+    /// texture cannot be in a read and a write state at once (the copy gave
+    /// the read its own).
+    ReadWritten = 4,
+    /// A host library (the upscaler, frame generation) took the view: it
+    /// makes its views in the texture's own format.
+    Library = 5,
+    /// Any other (another texture at the view's memory now).
+    Other = 6,
+}
+
+impl Uncast {
+    fn of(n: u8) -> Uncast {
+        match n {
+            1 => Uncast::Refused,
+            2 => Uncast::Without,
+            3 => Uncast::View,
+            4 => Uncast::ReadWritten,
+            5 => Uncast::Library,
+            _ => Uncast::Other,
+        }
+    }
+}
+
+/// What an aliased view gets with relaxed format casting on: `pair`, whether
+/// the two formats qualify ([`cast_pair`]); `made`, how the written texture
+/// was made (`crate::resource::HostTexture::cast`); `uncast`, why the view
+/// was taken off the cast before (0: it was not). `Ok`: a view of the
+/// written texture; `Err(Some(why))`: the copy, counted; `Err(None)`: the
+/// copy, not a view casting would serve.
+pub(crate) fn cast_choice(pair: bool, made: u8, uncast: u8) -> Result<(), Option<Uncast>> {
+    if !pair {
+        return Err(None);
+    }
+    if uncast != 0 {
+        return Err(Some(Uncast::of(uncast)));
+    }
+    match made {
+        crate::resource::CAST_MADE => Ok(()),
+        crate::resource::CAST_REFUSED => Err(Some(Uncast::Refused)),
+        _ => Err(Some(Uncast::Without)),
+    }
+}
+
+/// The shader view of `texture`, made with a castable list
+/// ([`cast_list`]), for a view in another format of a texture the title
+/// placed in its memory: `desc`, the title's view, kept if the texture was
+/// made castable to its format (its levels and layers are the texture's: the
+/// two have the same, `crate::resource::alias_of`); with none, a view of the
+/// whole texture in `format`, of `dimension` (`D3D12_SRV_DIMENSION`
+/// numbering). `None`: no such view can be made.
+pub(crate) fn cast_srv(
+    texture: &ID3D12Resource,
+    desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    format: u32,
+    dimension: Option<u32>,
+) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    // SAFETY: a live resource.
+    let own = unsafe { texture.GetDesc() };
+    let list = cast_list(own.Format.0 as u32, own.Flags.0 as u32, own.SampleDesc.Count, false)?;
+    match desc {
+        Some(d) => list.contains(&(d.Format.0 as u32)).then_some(d),
+        None if list.contains(&format) => whole_view(format, dimension?, own.MipLevels, own.DepthOrArraySize),
+        None => None,
+    }
+}
+
+/// A shader view of a whole texture of `levels` levels and `layers` layers
+/// in `format`, of `dimension` (`D3D12_SRV_DIMENSION` numbering: 2D, 2D
+/// array, 3D; `None` for any other).
+fn whole_view(format: u32, dimension: u32, levels: u16, layers: u16) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    const TEXTURE2D: u32 = 4;
+    const TEXTURE2D_ARRAY: u32 = 5;
+    const TEXTURE3D: u32 = 8;
+    let levels = u32::from(levels);
+    let anonymous = match dimension {
+        TEXTURE2D => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: levels, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+        },
+        TEXTURE2D_ARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: levels, ArraySize: u32::from(layers), ..Default::default() },
+        },
+        TEXTURE3D => D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture3D: D3D12_TEX3D_SRV { MipLevels: levels, ..Default::default() },
+        },
+        _ => return None,
+    };
+    Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32),
+        ViewDimension: D3D12_SRV_DIMENSION(dimension as i32),
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: anonymous,
+    })
+}
+
+/// What the draw or dispatch being prepared on this thread does with
+/// textures, for relaxed format casting ([`cast_draw`]): the list (its
+/// address), the views served by a cast it reads (the written texture's
+/// title resource, the view's), the title textures it writes (targets,
+/// unordered access).
+struct DrawUses {
+    list: usize,
+    reads: Vec<(usize, usize)>,
+    writes: Vec<usize>,
+}
+
+impl DrawUses {
+    /// From here on, a draw of list `list` (a new one: forgets the last).
+    fn begin(&mut self, list: usize) {
+        self.list = list;
+        self.reads.clear();
+        self.writes.clear();
+    }
+
+    /// A use in list `list`: one of another list's begins a draw of its own.
+    fn of(&mut self, list: usize) {
+        if self.list != list {
+            self.begin(list);
+        }
+    }
+
+    /// The draw reads view `placed` of `source` through the cast. False if it
+    /// writes `source` too.
+    fn read(&mut self, source: usize, placed: usize) -> bool {
+        if self.writes.contains(&source) {
+            return false;
+        }
+        if !self.reads.contains(&(source, placed)) {
+            self.reads.push((source, placed));
+        }
+        true
+    }
+
+    /// The draw writes `resource`: the views of it it reads through the cast
+    /// (taken out).
+    fn write(&mut self, resource: usize) -> Vec<usize> {
+        if !self.writes.contains(&resource) {
+            self.writes.push(resource);
+        }
+        let mut read = Vec::new();
+        self.reads.retain(|&(source, placed)| {
+            let hit = source == resource;
+            if hit {
+                read.push(placed);
+            }
+            !hit
+        });
+        read
+    }
+}
+
+thread_local! {
+    static DRAW_USES: std::cell::RefCell<DrawUses> =
+        const { std::cell::RefCell::new(DrawUses { list: 0, reads: Vec::new(), writes: Vec::new() }) };
+}
+
+/// A draw or dispatch of `list` is being prepared on this thread (its views,
+/// then its targets): what the last one read and wrote is forgotten
+/// ([`cast_written`]). Nothing without relaxed format casting.
+pub(crate) fn cast_draw(list: &HostList) {
+    if cast_on() {
+        let at = std::ptr::from_ref(list) as usize;
+        DRAW_USES.with_borrow_mut(|d| d.begin(at));
+    }
+}
+
+/// The draw being prepared on `list` writes title texture `resource` (a
+/// target, an unordered access view): a view of it the same draw reads
+/// through a cast is taken off it ([`Uncast::ReadWritten`]), counted.
+/// Nothing without relaxed format casting.
+pub(crate) fn cast_written(list: &HostList, resource: This) {
+    if !cast_on() || resource.is_null() {
+        return;
+    }
+    let at = std::ptr::from_ref(list) as usize;
+    let read = DRAW_USES.with_borrow_mut(|d| {
+        d.of(at);
+        d.write(resource as usize)
+    });
+    for placed in read {
+        uncast(placed as This, Uncast::ReadWritten, true);
+    }
+}
+
+/// `crate::resource::uncast`, counted by `why` if the view had a cast.
+fn uncast(placed: This, why: Uncast, sticky: bool) {
+    if crate::resource::uncast(placed, why as u8, sticky) {
+        CAST_EVENTS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            tracing::info!(view = ?placed, ?why, "an aliased view taken off the cast: copied as before from here on (VICTORY_ALIAS_CAST)");
+        }
+    }
+}
+
+/// The shader view of a view served by a cast could not be made
+/// ([`cast_srv`]): taken off the cast for good ([`Uncast::View`]).
+pub(crate) fn cast_view_refused(resource: This) {
+    uncast(resource, Uncast::View, true);
+}
+
+/// A host library (the upscaler, frame generation) takes title texture
+/// `resource`: if it is a view served by a cast, it is taken off it for good
+/// ([`Uncast::Library`]) and given a copy of its own: the library makes its
+/// views in the texture's own format.
+pub(crate) fn cast_library(resource: This) {
+    if cast_on() && crate::resource::cast_shared(resource) {
+        uncast(resource, Uncast::Library, true);
+    }
+}
+
+/// [`alias`] by relaxed format casting: `Some(true)` if `placed`'s host copy
+/// is `source`'s (nothing to copy, nothing to move: the reader's state is
+/// asked for by the caller as for any texture); `None`: the copy, as before.
+fn cast_served(list: &HostList, placed: This, source: This) -> Option<bool> {
+    use crate::resource::CastNow;
+    let mut now = crate::resource::cast_now(placed, source);
+    if now == CastNow::Stale {
+        // Another texture lies at the view's memory now: the view lets go of
+        // the old one's copy and is looked at anew.
+        uncast(placed, Uncast::Other, false);
+        now = crate::resource::cast_now(placed, source);
+    }
+    if now != CastNow::Shared {
+        return None;
+    }
+    let at = std::ptr::from_ref(list) as usize;
+    let alone = DRAW_USES.with_borrow_mut(|d| {
+        d.of(at);
+        d.read(source as usize, placed as usize)
+    });
+    if !alone {
+        // The draw writes the texture too: a copy of its own from here on.
+        uncast(placed, Uncast::ReadWritten, true);
+        return None;
+    }
+    ALIAS_CAST[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(true)
 }
 
 /// Lets go of the buffers of [`alias`] no copy was recorded through for a
@@ -326,7 +785,9 @@ pub(crate) fn trim_through() {
         idle.iter().filter_map(|placed| map.remove(placed)).collect()
     };
     for through in gone {
-        crate::vram::TRIMMED[0].fetch_add(through.bytes, Relaxed);
+        if through.buffer.is_some() {
+            crate::vram::TRIMMED[0].fetch_add(through.bytes, Relaxed);
+        }
         crate::host::retire(through);
     }
 }
@@ -334,17 +795,25 @@ pub(crate) fn trim_through() {
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
-/// layer are copied as they are, through a buffer (the host copies between
-/// two formats of one texel width in no other way). Recorded the first time
+/// layer are copied as they are, from texture to texture where the host
+/// copies between the two formats ([`direct_pair`], [`alias_direct`]), else
+/// through a buffer. Recorded the first time
 /// the list reads the view
 /// and again whenever the list used `source` in another way since (wrote
 /// it, or read it itself). Leaves `placed` in the copy destination state,
 /// as [`upload`] does. False if the copy cannot be made: the caller fills
-/// the texture from title memory, as before.
+/// the texture from title memory, as before. With relaxed format casting
+/// ([`cast_on`]) a view whose host copy is `source`'s own is served without
+/// a copy (true, nothing recorded); see [`cast_served`].
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
-    const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
+    // Relaxed format casting (`VICTORY_ALIAS_CAST`): the view is a view of
+    // the written texture itself, nothing is copied.
+    let casting = cast_on();
+    if casting && let Some(served) = cast_served(list, placed, source) {
+        return served;
+    }
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
     let (Some(to), Some(from)) = (
@@ -353,6 +822,16 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     ) else {
         return false;
     };
+    if casting && windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from) {
+        // One texture already (a cast): nothing to copy.
+        return true;
+    }
+    if casting && crate::resource::cast_shared(placed) {
+        // Another texture's, by a cast: never copied into.
+        return false;
+    }
+    // Why it is copied all the same (counted with each copy below).
+    let why = if casting { crate::resource::cast_why(placed, source) } else { 0 };
     let Some(host) = host() else { return false };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
@@ -411,15 +890,23 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
-                let Some(buffer) = host.uav_buffer(bytes[0]) else {
-                    return false;
+                // (No buffer for a pair the host copies from texture to
+                // texture, [`alias_direct`].)
+                let direct = alias_direct() && direct_pair(of_from.Format.0, of_to.Format.0);
+                let buffer = if direct {
+                    None
+                } else {
+                    let Some(buffer) = host.uav_buffer(bytes[0]) else {
+                        return false;
+                    };
+                    crate::host::name(&buffer, || {
+                        format!(
+                            "alias copy {}x{} f{} to f{}",
+                            of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
+                        )
+                    });
+                    Some(buffer)
                 };
-                crate::host::name(&buffer, || {
-                    format!(
-                        "alias copy {}x{} f{} to f{}",
-                        of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                    )
-                });
                 tracing::info!(
                     view = ?placed,
                     texture = ?source,
@@ -428,6 +915,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     parts,
                     written_as = of_from.Format.0,
                     read_as = of_to.Format.0,
+                    direct,
                     "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
                 );
                 let [of_written, of_read] = rows;
@@ -474,9 +962,30 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             SubresourceIndex: index as u32,
         },
     };
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| {
+        format!("alias {} of {source:?} into {placed:?}", if through.buffer.is_some() { "copy" } else { "direct" })
+    });
+    let Some(buffer) = &through.buffer else {
+        // From texture to texture ([`alias_direct`]).
+        // SAFETY: an open list and live textures, the source in the copy
+        // source state and the view's in the copy destination state; the two
+        // have the same parts of the same sizes (checked when made).
+        unsafe {
+            for index in 0..through.parts.len() {
+                list.list.CopyTextureRegion(&part(to, index), 0, 0, 0, &part(from, index), None);
+            }
+        }
+        ALIAS_COPIES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ALIAS_COPIES[1].fetch_add(through.bytes, std::sync::atomic::Ordering::Relaxed);
+        if why != 0 {
+            ALIAS_CAST[usize::from(why)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return alias_copied(list, source, before);
+    };
     let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
+        pResource: unsafe { std::mem::transmute_copy(buffer) },
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: *row,
@@ -487,27 +996,37 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
-    #[cfg(feature = "diagnostics")]
-    list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
+            .ResourceBarrier(&[crate::host::transition(buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+            .ResourceBarrier(&[crate::host::transition(buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
         list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+            .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
     }
-    list.keep(&through.buffer);
+    list.keep(buffer);
+    ALIAS_COPIES[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ALIAS_COPIES[3].fetch_add(through.bytes, std::sync::atomic::Ordering::Relaxed);
+    if why != 0 {
+        ALIAS_CAST[usize::from(why)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    alias_copied(list, source, before)
+}
+
+/// The end of [`alias`], its copy recorded: `before`, the state the list had
+/// `source` in.
+fn alias_copied(list: &HostList, source: This, before: Option<u32>) -> bool {
+    const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
@@ -1012,6 +1531,10 @@ fn claim_upload(
     (!was_uploaded || was_dirty).then_some(!was_uploaded)
 }
 
+/// The store's levels of a host copy made whole from it: how many, and their
+/// bytes ([`crate::resource::HostTexture::prefill`]).
+pub(crate) type Prefill = (u32, Arc<Vec<u8>>);
+
 /// A title texture deferred to submission time so `staging.refresh()` runs
 /// before deciding whether `HostList::prelude` must record `CopyTextureRegion`.
 #[derive(Clone)]
@@ -1107,19 +1630,38 @@ impl PreludeUpload {
         None
     }
 
-    /// Records `CopyTextureRegion` (and any `texstore` prefill) onto `cmd_list`
-    /// (the prelude command list). `self.copy.texture` must already be in
-    /// `D3D12_RESOURCE_STATE_COPY_DEST`; with `card` ([`PreludeUpload::card`]),
-    /// the old copy in `D3D12_RESOURCE_STATE_COPY_SOURCE`, and the list holds
-    /// it until it has run.
-    pub(crate) fn record(&self, host_list: &HostList, cmd_list: &ID3D12GraphicsCommandList, card: Option<&CardCopy>) {
+    /// A host copy made whole from the store (`crate::texstore`): its larger
+    /// levels, taken (once) for the prelude that records this upload
+    /// ([`PreludeUpload::record`]). Taken on the submitting thread, in list
+    /// order, also when the prelude is recorded on the helper
+    /// (`VICTORY_PRELUDE_HELPER`): a prelude with one is recorded there.
+    pub(crate) fn take_prefill(&self) -> Option<Prefill> {
+        self.copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Records `CopyTextureRegion` (and `prefill`, [`PreludeUpload::take_prefill`])
+    /// onto `cmd_list` (the prelude command list). `self.copy.texture` must
+    /// already be in `D3D12_RESOURCE_STATE_COPY_DEST`; with `card`
+    /// ([`PreludeUpload::card`]), the old copy in
+    /// `D3D12_RESOURCE_STATE_COPY_SOURCE`, and the list holds it until it has
+    /// run. `host_list` (the list the prelude goes with) holds the prefill's
+    /// buffer: a prefill comes only with it (the helper records preludes
+    /// without one, `None`).
+    pub(crate) fn record(
+        &self,
+        prefill: Option<Prefill>,
+        host_list: Option<&HostList>,
+        cmd_list: &ID3D12GraphicsCommandList,
+        card: Option<&CardCopy>,
+    ) {
         use std::sync::atomic::Ordering::Relaxed;
         let texture = &self.copy.texture;
         let (mut on_card, mut uploaded) = (0u64, 0u64);
         // A host copy made whole from the store (`crate::texstore`): its larger
         // levels, once, before the ones from title memory.
-        let prefill = self.copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).take();
+        debug_assert!(prefill.is_none() || host_list.is_some(), "a prefill without its list");
         if let Some((levels, bytes)) = prefill
+            && let Some(host_list) = host_list
             && prefill_levels(host_list, cmd_list, &self.copy, levels, &bytes)
         {
             crate::texlate::whole(self.resource);
@@ -1276,6 +1818,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     };
     // SAFETY: a mapped buffer of `bytes` bytes, just made.
     unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+    let _step = list.pass_ours(crate::host::passes::Ours::Textures);
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1817,7 +2360,6 @@ impl Staging {
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
         *self.parts.lock().unwrap_or_else(|e| e.into_inner()) = level_digests(&self.layout, self.first, tiled);
-        self.dirty.store(true, std::sync::atomic::Ordering::Release);
         // (Read whole, unless the caller says otherwise after this.)
         let began = self.began.load(std::sync::atomic::Ordering::Relaxed);
         self.read_at.store(began, std::sync::atomic::Ordering::Relaxed);
@@ -1847,6 +2389,12 @@ impl Staging {
             );
         }
         self.detile_levels(tiled, held, 0..kept);
+        // Dirty once the image is all in the staging buffer, not before
+        // (upstream `9c332a1`): a list's prelude on another thread that
+        // claims the upload ([`claim_upload`]) meanwhile found it dirty and
+        // copied a staging buffer half detiled, and this refresh's own
+        // claim then found it clean.
+        self.dirty.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Detiles the levels `levels` of `tiled` (the title's level numbers)
@@ -2526,6 +3074,28 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 }
 
 #[cfg(test)]
+mod alias_direct_tests {
+    use super::direct_pair;
+
+    /// Only R32_UINT or R32_SINT written and R9G9B9E5 read go from texture
+    /// to texture; every other pair goes through a buffer.
+    #[test]
+    fn only_the_32_bit_integer_to_shared_exponent_pair_is_direct() {
+        // R32_UINT and R32_SINT into R9G9B9E5_SHAREDEXP.
+        assert!(direct_pair(42, 67));
+        assert!(direct_pair(43, 67));
+        // Not the other way, not the same format, not R32_FLOAT (41) or
+        // R32_TYPELESS (39), not into another format.
+        assert!(!direct_pair(67, 42));
+        assert!(!direct_pair(42, 42));
+        assert!(!direct_pair(41, 67));
+        assert!(!direct_pair(39, 67));
+        assert!(!direct_pair(42, 28));
+        assert!(!direct_pair(42, 41));
+    }
+}
+
+#[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
 
@@ -3128,6 +3698,127 @@ mod keep_levels_tests {
             let row = footprint.Footprint.Width.div_ceil(4) as usize * 16;
             let same = (0..rows as usize).all(|r| staged[r * pitch..r * pitch + row] == expected[r * pitch..r * pitch + row]);
             assert!(same, "level {level}");
+        }
+    }
+}
+
+/// Relaxed format casting (`VICTORY_ALIAS_CAST`): the pure parts.
+#[cfg(test)]
+mod cast_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_pairs_the_copy_takes_as_the_same_bits_are_cast() {
+        assert!(cast_pair(R32_UINT, R9G9B9E5));
+        assert!(cast_pair(R32_SINT, R9G9B9E5));
+        // (R32_FLOAT is not in the copy's table; the other way round, a
+        // texture the host writes as R9G9B9E5, does not exist.)
+        assert!(!cast_pair(41, R9G9B9E5));
+        assert!(!cast_pair(R9G9B9E5, R32_UINT));
+        assert!(!cast_pair(R32_UINT, 41));
+        assert!(!cast_pair(R32_UINT, R32_UINT));
+        assert!(cast_read_format(R9G9B9E5) && !cast_read_format(R32_UINT));
+    }
+
+    #[test]
+    fn the_castable_list_is_for_written_r32_textures_alone() {
+        const TARGET: u32 = 0x1;
+        const DEPTH: u32 = 0x2;
+        const UNORDERED: u32 = 0x4;
+        assert_eq!(cast_list(R32_UINT, UNORDERED, 1, false), Some([R32_UINT, R9G9B9E5]));
+        assert_eq!(cast_list(R32_UINT, TARGET, 1, false), Some([R32_UINT, R9G9B9E5]));
+        assert_eq!(cast_list(R32_SINT, TARGET | UNORDERED, 0, false), Some([R32_SINT, R9G9B9E5]));
+        // Filled by the title, depth, multisampled, a buffer, another format.
+        assert_eq!(cast_list(R32_UINT, 0, 1, false), None);
+        assert_eq!(cast_list(R32_UINT, DEPTH | UNORDERED, 1, false), None);
+        assert_eq!(cast_list(R32_UINT, TARGET, 4, false), None);
+        assert_eq!(cast_list(R32_UINT, UNORDERED, 1, true), None);
+        assert_eq!(cast_list(41, UNORDERED, 1, false), None);
+        assert_eq!(cast_list(R9G9B9E5, TARGET, 1, false), None);
+    }
+
+    #[test]
+    fn a_texture_is_made_castable_only_in_a_layout_of_its_legacy_state() {
+        assert_eq!(cast_layout(0), Some(D3D12_BARRIER_LAYOUT_COMMON.0));
+        assert_eq!(cast_layout(0x4), Some(D3D12_BARRIER_LAYOUT_RENDER_TARGET.0));
+        assert_eq!(cast_layout(0x8), Some(D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0));
+        // Shader reads, copies, both of two: no public layout of their own.
+        for state in [0x40, 0x80, 0xc0, 0x400, 0x800, 0xc] {
+            assert_eq!(cast_layout(state), None, "{state:#x}");
+        }
+    }
+
+    #[test]
+    fn the_decision_table() {
+        use crate::resource::{CAST_MADE, CAST_REFUSED, CAST_WITHOUT};
+        // Not a pair casting serves: the copy, uncounted.
+        assert_eq!(cast_choice(false, CAST_MADE, 0), Err(None));
+        assert_eq!(cast_choice(false, CAST_MADE, Uncast::View as u8), Err(None));
+        // A pair, the written texture castable, the view never taken off.
+        assert_eq!(cast_choice(true, CAST_MADE, 0), Ok(()));
+        // The written texture without the list: why.
+        assert_eq!(cast_choice(true, CAST_REFUSED, 0), Err(Some(Uncast::Refused)));
+        assert_eq!(cast_choice(true, CAST_WITHOUT, 0), Err(Some(Uncast::Without)));
+        assert_eq!(cast_choice(true, 0, 0), Err(Some(Uncast::Without)));
+        // Taken off before: its reason, whatever the texture.
+        for why in [Uncast::View, Uncast::ReadWritten, Uncast::Library, Uncast::Other] {
+            assert_eq!(cast_choice(true, CAST_MADE, why as u8), Err(Some(why)));
+        }
+    }
+
+    fn uses() -> DrawUses {
+        DrawUses { list: 0, reads: Vec::new(), writes: Vec::new() }
+    }
+
+    #[test]
+    fn a_draw_that_reads_a_cast_view_and_writes_its_texture_is_found_either_way_round() {
+        let (source, placed, other) = (0x100, 0x200, 0x300);
+        // Read, then written (a target bound after the tables).
+        let mut d = uses();
+        d.begin(1);
+        assert!(d.read(source, placed));
+        assert_eq!(d.write(other), Vec::<usize>::new());
+        assert_eq!(d.write(source), vec![placed]);
+        // Written, then read (an unordered access view before the shader view).
+        let mut d = uses();
+        d.begin(1);
+        d.write(source);
+        assert!(!d.read(source, placed));
+        assert!(d.read(other, placed));
+    }
+
+    #[test]
+    fn what_a_draw_did_is_forgotten_at_the_next_one_and_in_another_list() {
+        let (source, placed) = (0x100, 0x200);
+        let mut d = uses();
+        d.begin(1);
+        d.write(source);
+        d.begin(1);
+        assert!(d.read(source, placed), "the write was the last draw's");
+        d.of(2);
+        assert_eq!(d.write(source), Vec::<usize>::new(), "the read was another list's");
+        d.of(2);
+        assert!(!d.read(source, placed), "the same list goes on");
+    }
+
+    #[test]
+    fn a_view_of_the_whole_texture_is_made_for_the_dimensions_the_title_has() {
+        for (dimension, kind) in [
+            (4, D3D12_SRV_DIMENSION_TEXTURE2D),
+            (5, D3D12_SRV_DIMENSION_TEXTURE2DARRAY),
+            (8, D3D12_SRV_DIMENSION_TEXTURE3D),
+        ] {
+            let view = whole_view(R9G9B9E5, dimension, 4, 6).unwrap();
+            assert_eq!(view.ViewDimension, kind);
+            assert_eq!(view.Format.0 as u32, R9G9B9E5);
+            assert_eq!(view.Shader4ComponentMapping, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        }
+        // SAFETY: the member the dimension says.
+        let array = unsafe { whole_view(R9G9B9E5, 5, 4, 6).unwrap().Anonymous.Texture2DArray };
+        assert_eq!((array.MipLevels, array.ArraySize, array.FirstArraySlice), (4, 6, 0));
+        // Multisampled, cubes, 1D: none.
+        for dimension in [2, 3, 6, 7, 9, 10] {
+            assert!(whole_view(R9G9B9E5, dimension, 1, 1).is_none(), "{dimension}");
         }
     }
 }

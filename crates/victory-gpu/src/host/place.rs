@@ -179,10 +179,11 @@ impl Placed {
     /// At submission, in the order of the steps: the list's upload memory
     /// takes the source's bytes and, if `free` (no flight in the air may write
     /// source or destination), title memory at the destination does. Gives
-    /// the bytes if it took them.
-    pub(super) fn prepare(&self, free: bool) -> Option<Vec<u8>> {
+    /// the bytes if it took them, and, if `keep`, the bytes read of the
+    /// source (`early::forward`).
+    pub(super) fn prepare(&self, free: bool, keep: bool) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
         if !free && self.from.is_none() {
-            return None;
+            return (None, None);
         }
         let mut bytes = vec![0u8; self.len];
         // (What is not there reads as zeros, as any copy's source.)
@@ -191,14 +192,15 @@ impl Placed {
             // SAFETY: the list's own upload memory of that many bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
         }
+        let kept = (keep && self.from.is_some()).then(|| bytes.clone());
         if !free {
-            return None;
+            return (None, kept);
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
-        (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
+        ((read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes), kept)
     }
 }
 
@@ -239,6 +241,15 @@ pub(super) enum Waits {
 /// put the bytes of both copies into title memory, and what a shader made of
 /// them in the first (a counter copied to zero and counted up) may end under
 /// the second's zeros.
+///
+/// `VICTORY_PLACED_FORWARD=1` ([`early::forward`]) does give them, for a copy
+/// whose source the CPU read, to a reader in the PC's memory, undeclared, after
+/// that submission's refreshes: what title memory takes when the flight lands
+/// (the bytes that differ from what it held), and only while nothing else in
+/// the air writes there. A later submission that brings the same bytes up to
+/// date from title memory while the flight is in the air is matched again, and
+/// gives them again after its refresh (or waits, before the refresh); between
+/// the two a list of the first in the air reads title memory's older bytes.
 pub(super) fn others() -> u32 {
     static ON: OnceLock<u32> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_PLACED_OTHERS").ok().as_deref() {
@@ -339,11 +350,35 @@ pub(super) fn read_by_but(runs: &[&HostList], written: &[(usize, usize)], done: 
 #[cfg(feature = "diagnostics")]
 pub(super) static READERS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// Who asked [`wait_for_all`] for a full wait: a copy at its place, before
+/// it; between the two halves of one within a buffer; after it; the source
+/// of a copy into a texture at its place (two each); a joint of parts
+/// (once, when it is made: `super::joints`, which counts its sends).
+#[derive(Clone, Copy)]
+pub(super) enum FullWait {
+    Before = 0,
+    Between = 1,
+    After = 2,
+    Source = 3,
+    Joint = 4,
+}
+
+/// Since the last line: full waits recorded by [`wait_for_all`], by
+/// [`FullWait`] (upstream `1ee967b` makes the copies' waits scoped; first
+/// how many there are).
+static FULL_WAITS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// [`FULL_WAITS`], taken.
+pub(super) fn full_waits() -> [u64; 5] {
+    std::array::from_fn(|i| FULL_WAITS[i].swap(0, Ordering::Relaxed))
+}
+
 /// Everything recorded so far is done, and seen, before what follows.
 ///
 /// # Safety
 /// An open list.
-pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList, who: FullWait) {
+    FULL_WAITS[who as usize].fetch_add(1, Ordering::Relaxed);
     static ENHANCED: OnceLock<bool> = OnceLock::new();
     let enhanced = *ENHANCED.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
@@ -457,12 +492,15 @@ impl HostList {
         };
         let at = to.offset(dst as u64);
         // What the title's CPU wrote around and under it so far goes first.
+        crate::host::copy_wait::asking(crate::host::copy_wait::Asked::PlacedDestination);
         to.refresh(self, dst as u64, len as u64);
+        let _step = self.pass_ours(super::passes::Ours::Placed);
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
-        unsafe { wait_for_all(host, &self.list) };
+        unsafe { wait_for_all(host, &self.list, FullWait::Before) };
         match (&own, &scratch) {
             (Some(from), _) => {
+                crate::host::copy_wait::asking(crate::host::copy_wait::Asked::PlacedSource);
                 from.refresh(self, src as u64, len as u64);
                 let offset = from.offset(src as u64);
                 if from.buffer.as_raw() == to.buffer.as_raw() {
@@ -472,7 +510,7 @@ impl HostList {
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                        wait_for_all(host, &self.list);
+                        wait_for_all(host, &self.list, FullWait::Between);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
                 } else {
@@ -485,7 +523,7 @@ impl HostList {
             },
             (None, None) => return false,
         }
-        unsafe { wait_for_all(host, &self.list) };
+        unsafe { wait_for_all(host, &self.list, FullWait::After) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
@@ -519,14 +557,16 @@ impl HostList {
         let host = host()?;
         let from = shaders_own(src, len)?;
         let between = self.between(host, len as u64)?;
+        crate::host::copy_wait::asking(crate::host::copy_wait::Asked::PlacedTextureSource);
         from.refresh(self, src as u64, len as u64);
         STATS[3].fetch_add(1, Ordering::Relaxed);
+        let _step = self.pass_ours(super::passes::Ours::Placed);
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
-            wait_for_all(host, &self.list);
+            wait_for_all(host, &self.list, FullWait::Source);
             self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
             self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            wait_for_all(host, &self.list);
+            wait_for_all(host, &self.list, FullWait::Source);
         }
         Some(between)
     }

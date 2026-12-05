@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 
 use super::{
     ALIASES_ASKED, ALIASES_DONE, ALIASES_MOVED, Busy, Costed, GROUP, Op, PAGE, Physical, Slice,
-    arrange, async_aliases, lean, lift_thread, map, page_table, physical, pool, port_on,
+    arrange, async_aliases, lean, lift_thread, map, page_table, physical, pool, pool_source, port_on,
     shown_mut, side_by_side, split, unmap, wait_aliases,
 };
 
@@ -111,6 +111,9 @@ pub(super) fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
+    if from != 0 {
+        pool_source(&physical, from);
+    }
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -152,6 +155,11 @@ pub(super) fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     while at < pages.len() {
         let _busy = Busy::begin();
         let mut physical = physical();
+        if at == 0
+            && let Some(&(_, Some(from))) = pages.iter().find(|p| p.1.is_some())
+        {
+            pool_source(&physical, from);
+        }
         let mut ops: Vec<Op> = Vec::new();
         let mut touched = std::collections::HashSet::new();
         for &(to, from) in &pages[at..] {
@@ -210,6 +218,9 @@ pub(super) fn defer_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let mut ok = true;
     let ops: Vec<Op> = {
         let physical = physical();
+        if let Some(&(_, Some(from))) = pages.iter().find(|p| p.1.is_some()) {
+            pool_source(&physical, from);
+        }
         pages
             .iter()
             .map(|&(to, from)| {

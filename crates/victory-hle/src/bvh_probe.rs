@@ -20,7 +20,9 @@
 //!
 //! On while the builder runs (`VICTORY_BVH_BUILDER=1`) unless
 //! `VICTORY_BVH_PROBE=0`; `VICTORY_BVH_PROBE=1` turns it on without the
-//! builder.
+//! builder. With `VICTORY_BVH_CALLS=<file>` the wrappers are bound too (to
+//! write each copy and rehydration into that file, `victory_gpu::bvh_calls`),
+//! counting or not.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,6 +39,32 @@ const NAMES: [&str; 3] = [
 
 /// The DLL's own addresses of [`NAMES`].
 static ORIGINAL: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+/// Whether the calls are written to a file (`VICTORY_BVH_CALLS`).
+fn calls() -> bool {
+    #[cfg(windows)]
+    let on = victory_gpu::bvh_calls::on();
+    #[cfg(not(windows))]
+    let on = false;
+    on
+}
+
+/// Hardware ray tracing beside the title's builder (`VICTORY_HW_RT=1` with
+/// `VICTORY_BVH_BUILDER=1`, `victory_gpu::hwrt::beside`): the wrappers hand
+/// each call to the host's builds too, after the DLL's.
+fn hwrt_beside() -> bool {
+    #[cfg(windows)]
+    let on = victory_gpu::hwrt::beside();
+    #[cfg(not(windows))]
+    let on = false;
+    on
+}
+
+/// Whether the builder's entry points are wrapped: to count, to write, or
+/// to build the host's structures beside (hardware ray tracing).
+fn wraps() -> bool {
+    on() || calls() || hwrt_beside()
+}
 
 /// Whether the probe is on (`VICTORY_BVH_PROBE`, see the module).
 fn on() -> bool {
@@ -211,8 +239,12 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Every so many seconds a line.
 const EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Runs `f` on the counts, and writes the line when it is time.
+/// Runs `f` on the counts, and writes the line when it is time (when
+/// counting: [`on`]).
 fn tally(f: impl FnOnce(&mut Counts, &mut Vec<(u32, u32)>)) {
+    if !on() {
+        return;
+    }
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = state.get_or_insert_with(|| State {
         counts: Counts::default(),
@@ -300,7 +332,7 @@ type CopyFn = extern "system" fn(usize, usize, u64, u64, u32);
 type RehydrateFn = extern "system" fn(usize, usize, u32, *const BuildDesc, *const u64) -> i32;
 
 extern "system" fn build(this: usize, list: usize, count: u32, descs: *const BatchedDesc2) {
-    if !descs.is_null() && count < 1 << 20 {
+    if on() && !descs.is_null() && count < 1 << 20 {
         // SAFETY: the title passes `count` descriptions, valid for the call.
         let all = unsafe { std::slice::from_raw_parts(descs, count as usize) };
         let mut seen = Vec::new();
@@ -331,15 +363,30 @@ extern "system" fn build(this: usize, list: usize, count: u32, descs: *const Bat
     let original = ORIGINAL[0].load(Ordering::Relaxed);
     // SAFETY: the DLL's export of this signature, bound before the title ran.
     let f: BuildFn = unsafe { std::mem::transmute::<usize, BuildFn>(original) };
-    f(this, list, count, descs)
+    f(this, list, count, descs);
+    // Hardware ray tracing beside: the host's builds of the same, after the
+    // DLL's dispatches in the list.
+    #[cfg(windows)]
+    if hwrt_beside() {
+        victory_gpu::hwrt::build_batched2(list as _, count, descs.cast());
+    }
 }
 
 extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: u32) {
     tally(|c, _| c.copies[(mode as usize).min(2)] += 1);
+    #[cfg(windows)]
+    if calls() {
+        victory_gpu::bvh_calls::copy(dest, source, mode);
+    }
     let original = ORIGINAL[1].load(Ordering::Relaxed);
     // SAFETY: as in `build`.
     let f: CopyFn = unsafe { std::mem::transmute::<usize, CopyFn>(original) };
-    f(this, list, dest, source, mode)
+    f(this, list, dest, source, mode);
+    // Hardware ray tracing beside: the host's structure follows the copy.
+    #[cfg(windows)]
+    if hwrt_beside() {
+        victory_gpu::hwrt::copy_as(list as _, dest, source, mode);
+    }
 }
 
 extern "system" fn rehydrate(this: usize, list: usize, count: u32, descs: *const BuildDesc, sizes: *const u64) -> i32 {
@@ -347,23 +394,64 @@ extern "system" fn rehydrate(this: usize, list: usize, count: u32, descs: *const
         c.rehydrate_calls += 1;
         c.rehydrated += u64::from(count);
     });
+    #[cfg(windows)]
+    if calls() {
+        // SAFETY: as in `build`, `count` descriptions and, if not null, as
+        // many 64-bit values.
+        let each = unsafe { rehydrated(count, descs, sizes) };
+        victory_gpu::bvh_calls::rehydrate(count, &each);
+    }
     let original = ORIGINAL[2].load(Ordering::Relaxed);
     // SAFETY: as in `build`.
     let f: RehydrateFn = unsafe { std::mem::transmute::<usize, RehydrateFn>(original) };
-    f(this, list, count, descs, sizes)
+    let result = f(this, list, count, descs, sizes);
+    // Hardware ray tracing beside: the host builds the same structures from
+    // their geometry (its answer is the DLL's).
+    #[cfg(windows)]
+    if hwrt_beside() && result >= 0 {
+        let _ = victory_gpu::hwrt::rehydrate_batched2(list as _, count, descs.cast(), sizes);
+    }
+    result
+}
+
+/// Each structure of a rehydration batch: its destination, source and the
+/// batch's 64-bit value of it (none without that array); at most 4,096.
+///
+/// # Safety
+///
+/// `descs` holds `count` descriptions and `values`, if not null, `count`
+/// values, valid for the call.
+#[cfg(windows)]
+unsafe fn rehydrated(count: u32, descs: *const BuildDesc, values: *const u64) -> Vec<(u64, u64, Option<u64>)> {
+    if descs.is_null() {
+        return Vec::new();
+    }
+    let n = (count as usize).min(4096);
+    // SAFETY: per the contract.
+    let all = unsafe { std::slice::from_raw_parts(descs, n) };
+    let values = (!values.is_null()).then(|| {
+        // SAFETY: per the contract.
+        unsafe { std::slice::from_raw_parts(values, n) }
+    });
+    all.iter().enumerate().map(|(k, d)| (d.dest, d.source, values.map(|v| v[k]))).collect()
 }
 
 /// Our wrapper of export `name` of `dll` found at `address`, if the probe
 /// wraps it.
 fn wrap(dll: &str, name: &str, address: usize) -> usize {
-    if !on() || !dll.eq_ignore_ascii_case("XboxBvhBuilder.dll") {
+    if !wraps() || !dll.eq_ignore_ascii_case("XboxBvhBuilder.dll") {
         return address;
     }
     let Some(i) = NAMES.iter().position(|n| *n == name) else {
         return address;
     };
     ORIGINAL[i].store(address, Ordering::Relaxed);
-    tracing::info!(export = name, "structure builder (VICTORY_BVH_PROBE): the title's calls of this export are counted");
+    if hwrt_beside() {
+        tracing::info!(export = name, "hardware RT beside the title's builder: the host builds its structures from this export's calls too");
+    }
+    if on() {
+        tracing::info!(export = name, "structure builder (VICTORY_BVH_PROBE): the title's calls of this export are counted");
+    }
     match i {
         0 => build as BuildFn as usize,
         1 => copy as CopyFn as usize,
@@ -392,6 +480,38 @@ impl ImportResolver for BuilderProbe<'_> {
             },
             (found, _) => found,
         }
+    }
+}
+
+/// Resolves through `inner`, binding the title's imports of the builder's
+/// batched build and prebuild info to `victory_gpu::bvh_sizes`' wrappers,
+/// which answer compacted sizes at the call (`VICTORY_BVH_SIZE_ANSWER`, on
+/// with `VICTORY_BVH_BUILDER=1` unless `0`). Put outside [`BuilderProbe`]:
+/// the batched build it wraps is the probe's wrapper, still counted.
+pub struct BuilderSizes<'a> {
+    pub inner: &'a dyn ImportResolver,
+}
+
+impl ImportResolver for BuilderSizes<'_> {
+    fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        let found = self.inner.resolve(dll, symbol);
+        #[cfg(windows)]
+        if let (
+            Resolution::Found {
+                address,
+                provenance: Provenance::Title,
+            },
+            ImportSymbol::Name { name, .. },
+        ) = (&found, symbol)
+            && dll.eq_ignore_ascii_case("XboxBvhBuilder.dll")
+            && let Some(wrapper) = victory_gpu::bvh_sizes::wrap(name, *address)
+        {
+            return Resolution::Found {
+                address: wrapper,
+                provenance: Provenance::Title,
+            };
+        }
+        found
     }
 }
 
@@ -469,7 +589,7 @@ mod tests {
     #[test]
     fn only_the_builders_entry_points_are_wrapped() {
         // (The probe is off in tests unless asked: nothing is wrapped.)
-        if !on() {
+        if !wraps() {
             assert_eq!(wrap("XboxBvhBuilder.dll", NAMES[0], 0x1234), 0x1234);
         }
         assert_eq!(wrap("Other.dll", NAMES[0], 0x1234), 0x1234);

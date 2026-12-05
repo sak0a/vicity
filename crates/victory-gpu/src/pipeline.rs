@@ -205,7 +205,7 @@ impl Shader {
     }
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 impl Shader {
     /// The program's name in its container (`CS_Name_1234abcd_Wrapped`
     /// without the hash and the end), or `unnamed` (as the replayer's
@@ -216,7 +216,7 @@ impl Shader {
 }
 
 /// [`Shader::program_name`] of `container`.
-#[cfg(any(test, all(windows, feature = "diagnostics")))]
+#[cfg(any(test, windows))]
 fn program_name(container: &[u8]) -> String {
     for run in container.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_')) {
         if run.len() > 8 && run.ends_with(b"_Wrapped") {
@@ -278,6 +278,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    // Hardware ray tracing: what became of the program's traversal loops.
+    crate::hwrt::note_program(container, &host.ray_queries);
     Ok(Translated {
         host,
         threads,
@@ -834,6 +836,14 @@ mod make;
 #[cfg(windows)]
 pub(crate) fn trim_library() {
     library::trim();
+}
+
+/// For the long-frame line: host pipelines created and loaded from the
+/// library since the start.
+#[cfg(windows)]
+pub(crate) fn made_counts() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [library::MADE.load(Relaxed), library::LOADED.load(Relaxed)]
 }
 
 /// For the overlay: host pipelines made, loaded and started early since the

@@ -96,20 +96,101 @@ after it was given them as an unordered access view.
 | `VICTORY_BVH_BUILDER=1` | the builder's stages run |
 | `VICTORY_BVH_FENCES=0` | no fences around the builder's buffer atomics (beloooo's 72e748ea has them too) |
 | `VICTORY_BVH_SIZES_WAIT=1` | submissions that ask for structures' sizes are waited for (off: no help, slow) |
+| `VICTORY_BVH_SIZE_ANSWER=0` | compacted sizes are not answered at the builder's call (default with the builder: answered, see Known gaps) |
+| `VICTORY_BVH_SIZE_ANSWER_AT=call\|submit` | when an answered compacted size goes into its slot. `call` (default again since 2026-12-02, run ab13-slots-diag): during the builder's call, the earliest store, so a read never finds an answer older than the build's own. `submit`: when the title submits the list the build was recorded into (its `ExecuteCommandLists`, before the call returns); a list not seen submitted has its answers put at the end of the frame of the call (build recorded into no list) or of the frame after it. Every build; one INFO line at start names the mode when sizes are answered (see Known gaps) |
+| `VICTORY_BVH_SIZE_ANSWER_OVER=<n>` | the size put into a compacted-size slot is the largest of the build's own bound and the own bounds (never the raised values, so nothing ratchets up) of the same slot's previous `n` asks, each only if made at most 2 frames before (1; `0`: the own bound alone, as before; at most 8). The title reads either of two consecutive answers, so each is at least the bound of the build it copies. Every build; one INFO line at start names `n`; the log line counts `raised` and `raised_bytes` |
+| `VICTORY_BVH_SIZE_HOLD=<frames>` | the most frames an answered slot keeps the builder's late store out (120); a hold ends earlier when its stores have been kept out or the title writes the slot |
 | `VICTORY_BVH_BOUNDS=0` | the builder's accesses are not bounded |
 | `VICTORY_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics) |
 | `VICTORY_BVH_QUARANTINE=1` | nothing it stores comes back to title memory |
 | `VICTORY_MEMORY_CARD_MB` | the most of it on the card (4096) |
 | `VICTORY_MEMORY_CARD_SHARE` | on the card only while the card's memory is under this share of its budget, in percent (97) |
+| `VICTORY_ARENA_STAGING=1` | each arena of the unified pool has a 64 MiB staging buffer in the PC's memory, as before (default: none, the arena is its own CPU side; `docs/ray-tracing-cost.md`) |
 | `VICTORY_UP_QUEUE_KEEP_MB` | the up queue's buffers (`-Fast`) hold at most so much (256; `0` unbounded): unbounded they grew to 2.3 GB with the builder and put the card over its budget (`docs/ray-tracing-cost.md`) |
-| `VICTORY_MEMORY_DUMP=<folder>` | a file `go` there writes the arenas out (diagnostics) |
+| `VICTORY_MEMORY_DUMP=<folder>` | a file `go` there writes the arenas out into `<folder>/dump-<frame>/`: `arena-<n>.bin` for every arena and `pages.txt`; then `go` is deleted, so another `go` makes another dump (any number in a run). `pages.txt` has `walked <address>` (what the reading programs were given in the last 8 frames), `built`, `packed`, `frame`, `faults <taken from faults> <cap in all, 0: none>`, `reader <program> <addresses>`, then `<title page> <arena> <offset>`, then the pages the directory gives title buffers' copies: `buffer <title page> <copy> <offset in the copy>` (`<copy>`: the directory's number of the copy, its view slot + 1) and `window <title page> <copy>` (windows of title memory outside buffers). Per title buffer's copy with pages there a line `buffer_source <copy> <kind> <start> <bytes>`, and its bytes in `buffer-<copy>.bin` if it has at most 4 MiB (256 MiB of them in all). They are read from the copy's CPU side when the dump is asked, not copied on the card with the arenas. `<kind>`: `shared` the copy is in the PC's memory and the card reads and writes it there (its bytes as the card has them, but for submissions still running), `cpu` the copy is in the card's memory and this is its CPU side (may be older), `title` title memory in place, `none` not written (too big, or past the 256 MiB). All arenas are copied in one list when the PC's memory for them can be had (2 GB for 30 arenas, given back once written); if not, the rest come in later frames and the log line says they are not all of one frame. The files are written on a thread of their own; the log says "title memory by address: the arenas are written out" with `arenas=<n>` and the folder (diagnostics; `memory.rs` `mod dump`) |
+| `VICTORY_MEMORY_FAULTS_ALL=<n>` | the most pages taken from the faults in a run, decimal (2048; `0`: no cap). Once it is reached shaders write their faults into a buffer on the card that nobody reads, and a page a ray touches that is not there is never brought in. Above 2048 or with no cap the faults leave the last 1,024 of the 49,152 pages for the builder. Every build; an INFO line at start names the caps when they are not the defaults |
+| `VICTORY_MEMORY_FAULTS_FRAME=<n>` | the most pages taken from the faults in a frame, decimal, at least 1 (128). Every build |
+| `VICTORY_MEMORY_FAULTS_WATCH=1` | past the cap in all the faults are still read every frame (no buffer on the card instead) and counted, nothing is brought in: the ten-second line then ends with "; past the cap (VICTORY_MEMORY_FAULTS_WATCH, <n> frames) per frame <a> pages touched that had no copy, <b> of them the title's, <c> not; some of the title's [...]" (up to 12 addresses, spread). To measure what rays touch that is missing without changing what is held; the fault stores keep crossing the bus. Every build |
+| `VICTORY_BVH_CALLS=<file>` | each call of the builder DLL is appended to the file as a line, to join with a dump offline (see "The calls file" below). Every build. Unset, nothing is wrapped for it. Set, the wrappers of `bvh_probe.rs` and `bvh_sizes.rs` are bound even when counting or answering is off; sizes are then not answered (`victory-gpu` `bvh_calls.rs`) |
 | `VICTORY_BVH_PROBE` | the title's calls of its builder DLL counted (builds and refits by level, triangles, instances, flags, copies, rehydrations), a line every 5 s; on with the builder, `0` off (`victory-hle` `bvh_probe.rs`) |
-| `VICTORY_RT_STAMPS=1` | timestamps around every builder and structure-reading dispatch in an ordinary run: the card's ms a frame of each, with the costliest programs, every 5 s (diagnostics; `host/rtstamps.rs`) |
+| `VICTORY_RT_STAMPS=1` | timestamps around every builder and structure-reading dispatch in an ordinary run: the card's ms a frame of each, with the costliest programs, every 5 s; the programs that run the node test also count the lanes a loop limit stopped, at the end of the same line ("; lanes cut at the loop limit <n> per frame; most: <program> <n>, ..."; a translation of their own, keyed apart) (diagnostics; `host/rtstamps.rs`) |
+| `VICTORY_LOOP_CUTS=1` | every compute program with a loop counts the lanes a loop limit cut (each such lane adds 1 to a root UAV of the program's own, pointed at a dword per dispatch, read back once its list has run); every 5 s an INFO line of its own, "loop cuts on the card per frame (VICTORY_LOOP_CUTS): <n> lanes cut in <d> dispatches of <p> programs; most: <program> <lanes> in <dispatches> (limit <limit>), ...; <s> programs with loops not counted": per frame, up to 16 programs, most lanes first, named as the stamps name them, the limits of a program's loops as `256/4096` when they differ; "not counted": programs whose counter had no room in the host root signature's 64 dwords, translated without it. Then "; <n> dispatches past the per-list capacity not counted" past 4,096 counting dispatches in a list, "; <n> dispatches whose counts did not read back" if a read-back failed. Every compute program with a loop is translated in the counting variant, keyed apart in the shader cache (the first run with it translates them anew); pixel programs are not counted (a UAV in a pixel shader costs it its early depth test, and the graphics root signature is shared with the vertex stage). Independent of `VICTORY_RT_STAMPS`; with both, the stamps' cut lanes count the timed programs' loops whatever they walk (diagnostics; `host/loopcuts.rs`) |
+| `VICTORY_BVH_LOOP_LIMIT=<n>` | the iteration limit of a compute loop that runs the node test (a traversal), decimal or `0x` hex, at least 16 (default 256; `0` or `off`: the compute limit, 4,096, as before); the other loops keep theirs, and `VICTORY_SHADER_LOOP_LIMIT` (diagnostics) overrides it. Every build; a translation change, keyed in the shader cache; translator version 13; one INFO line at start names the limit in effect (`docs/ray-tracing-cost.md`, 2026-12-02) |
 | `VICTORY_BVH_PAGE_REUSE=0` | the node test looks the second half of a 128-byte box node up in the directory again, as before (default: read through the first half's copy unless the node crosses a 64 KiB page; a translation change) |
+| `VICTORY_BVH_INVERTED_MISS=0` | the node test enters a present child's inverted box (minimum above maximum on an axis) as the box between its corners, as before (default: missed, as AMD GPURT's `fast_intersect_bbox` does; a translation change, keyed in the shader cache; translator version 12) |
 | `VICTORY_UPLOAD_LOW=0`, `VICTORY_LENT_HEAP=0` | lists' upload memory above 2^40, no view heap for lists without one, as before |
+| `VICTORY_PLACED_FORWARD=1` | a submission that brings another host copy up to date over the bytes of a copy at its place in a flight in the air (one a fill went through, `VICTORY_PLACED_THROUGH`) does not wait for that flight: after its refreshes the copy's bytes, read on the CPU when the copy was prepared, go into the reader's CPU side where they differ from what title memory held then, oldest copy first. Waits as before (off, the default) where the copy's source was not read on the CPU, something else in the air writes those bytes (a shader's declared write, a read-back, a texture, a value behind a flight, a copy done on the card, a flight being landed, a newer copy title memory took), the reader is not in the PC's memory, or `VICTORY_PLACED_OTHERS=2`. Every build; per frame one INFO line "copies at their place forwarded per frame (VICTORY_PLACED_FORWARD=1): ..." (`host/early.rs`, `docs/ray-tracing-cost.md`, 2026-12-02) |
+| `VICTORY_CARD_STEPS_FORWARD=1` | with `VICTORY_PLACED_FORWARD=1`: `VICTORY_CARD_STEPS=2` does a submission's fills of what flights write on the card even when it reads through another host copy what a copy at its place put, if all of that is forwarded (off, the default: refused, "what flights put through one host copy is read through another", and the fill waits for the flights). Counted at the end of the forward line: "submissions taken to the card past a forward" |
 
 Every ten seconds the log has a line "title memory by address: ..." with pages,
-dispatches, faults and what came.
+dispatches, faults and what came; "faults in all <n> of <cap>" (or "of no
+cap") counts the pages taken from faults so far against the cap in all.
+
+### The calls file (`VICTORY_BVH_CALLS`)
+
+One line per event. Each line is `<kind> <frame> <ms>` and then fields.
+`<frame>` is the frame counter (`frame.rs` `current`) at the call, on the
+title's thread. `memory.rs` takes its frame from the same counter, so it
+compares with the dump's `frame <n>` and `built` lines. The host records the
+title's list a frame or two after the call, so a `built` frame can be that
+much later than the `build` line. `<ms>` counts from the process start.
+Addresses are hex with `0x`; a zero address is `0`. The file is appended to:
+a `run <frame> <ms> pid=<n> unix=<seconds>` line starts each run. It is
+written out once a second and at exit.
+
+- `build <frame> <ms> level=<top|bottom> flags=<hex> geometries=<n>
+  triangles=<n> instances=<n> dest=<addr> source=<addr> update=<0|1>
+  scratch=<addr> bound=<bytes|?> size_slot=<addr|0> size_answered=<bytes|0>
+  size_own=<bytes|0> posts=<n> shape=<hex|?>`: one per element of a batched
+  build. `size_answered` is the value put in the slot, `size_own` the build's
+  own bound (they differ where `VICTORY_BVH_SIZE_ANSWER_OVER` raised it).
+  `bound` is the build's own bound when a size was answered, else the largest `ResultDataMaxSizeInBytes` the
+  title's prebuild calls were told for that shape (`?`: none known; no new
+  call into the DLL is made for it). `size_slot` is the first postbuild
+  slot of the compacted-size kind. `posts` counts the element's postbuild
+  descs. `shape` is the key `bvh_sizes` keeps bounds by: the builder object
+  and the inputs' shape, without addresses. Triangles of geometry without
+  indices are its vertices over 3.
+- `build_unread <frame> <ms> count=<n> descs=<addr>`: a batch that could not
+  be read.
+- `prebuild <frame> <ms> level=… flags=… geometries=… triangles=…
+  instances=… result_max=<bytes> scratch=<bytes> update_scratch=<bytes>
+  stream=<0|1> shape=<hex|?>`: `stream` says whether the title passed a
+  stream desc (the build names none, so bounds told with and without one
+  share a shape).
+- `copy <frame> <ms> dest=<addr> source=<addr> mode=<n>`: D3D12's modes,
+  0 clone, 1 compact, 2 visualize for tools, 3 serialize, 4 deserialize.
+  The probe's line counts 0, 1 and the rest.
+- `rehydrate <frame> <ms> count=<n>`, then per structure (at most 4,096)
+  `rehydrated <frame> <ms> <dest> source=<addr> value=<hex>`. `value` is the
+  call's 64-bit array entry for it; what it means is not known.
+- `compacted <frame> <ms> slot=<addr> value=<bytes> answered=<bytes>`: the
+  builder's late store into an answered slot was kept out of title memory.
+  `value` is the compacted size it stored. `partial=1`: only part of the
+  slot was in what landed, so `value` is partly ours.
+- `hold_end <frame> <ms> slot=<addr> why=<why>`: a hold ended otherwise than
+  by its stores. `other_write`: title memory no longer held our answer.
+  `age`: `VICTORY_BVH_SIZE_HOLD` frames went by. `other_ask`: a later build
+  asked the slot for another kind of information, or for a size whose bound
+  was not known. `unmapped`: the slot's memory was gone at a later answer.
+- `answer_stored <frame> <ms> slot=<addr> value=<bytes> at=<submit|frame_end>
+  asked_frame=<n>`: an answer went into its slot
+  (`VICTORY_BVH_SIZE_ANSWER_AT=submit`); `value` is the value stored. `at=submit`: the
+  title submitted the list the build was recorded into (or a later build
+  into the same slot, whose answer must follow this one). `at=frame_end`:
+  the list was not seen submitted by the end of the frame after the call
+  (of the call's frame, for a build recorded into no list). `asked_frame`
+  is the frame of the call, the `build` line's frame. The `build` line's
+  `size_answered` is what was worked out at the call; it is in the slot
+  only from its `answer_stored` line on. With `call` there are no
+  `answer_stored` lines: the answer is in from the `build` line on.
+
+The DLL has no separate postbuild-info call (its exports: the batched and
+single builds, copy, prebuild info, three rehydrations, two validations,
+`Set64BitMortonCodes`), so there is no `size_ask` line. The title imports
+only the batched build, copy, prebuild info, the batched rehydration
+(`Batched2X`) and `Set64BitMortonCodes`; the first four are wrapped, so
+every build, copy and rehydration it asks for has a line.
 
 ## Known gaps
 
@@ -121,7 +202,88 @@ dispatches, faults and what came.
   slot held before, another structure's size, and the copy wrote over the
   neighbours. Waiting for a submission that asks (`VICTORY_BVH_SIZES_WAIT=1`)
   did not mend it and costs some 20 ms a frame (light-15): the title asks in
-  every frame, and what it read was as old as before. Open.
+  every frame, and what it read was as old as before. Since 2026-12-02 the
+  size is answered at the call (`VICTORY_BVH_SIZE_ANSWER`, on with the
+  builder; `crates/victory-gpu/src/bvh_sizes.rs`, after jaxe PR #131): the
+  builder's batched build and prebuild info are wrapped at import binding,
+  each compacted-size slot gets the builder's own bound for those inputs
+  (`ResultDataMaxSizeInBytes`, remembered from the title's prebuild calls
+  by builder object and input shape, the largest told where the title
+  passed different stream descs: the batched build names none we read)
+  before the real call, and again after it while the slot still holds that
+  call's answer (a generation per answer). The builder's late store into
+  the slot is kept out of title memory until as many stores as answers put
+  there have been kept out, the title writes the slot itself, or
+  `VICTORY_BVH_SIZE_HOLD` frames (120) have gone by. Both ways what shaders
+  wrote reaches title memory keep it out: `shadow.rs`'s `put_changed`
+  (copy-backs, and the relay's merges with `VICTORY_LAND=0`) and
+  `land.rs`'s `piece_with` (the relay's pieces with `VICTORY_LAND`, on by
+  default: in a default run the slots' small buffer, under the 1 MiB of
+  `VICTORY_CARD_BUFFERS_MIN_MB=1`, is a copy in the PC's memory and lands
+  there through `Shadow::land_back`), which cuts a held slot out of the
+  piece's parts. Either one near answered slots holds their lock across its
+  write, so it cannot put bytes read before an answer over it. Not kept
+  out, by design: what the title's own copies write (read-backs, texture
+  read-backs, copies done on the CPU), which ends the hold as the title's
+  own write does; and title memory in place (`VICTORY_PORT_CONSTANTS=1`'s
+  32-bit heap), which the card writes itself: a slot there could not be
+  kept. The cost is pool room (each compacted structure takes its
+  uncompacted bound). Not yet measured in a run: look for "compacted sizes
+  answered at the builder's call so far" in the log (`extra_reserved_bytes`
+  against `kept_compacted_bytes` is the extra pool room,
+  `ended_by_other_write` and `ended_by_age` how holds ended) and, with
+  `VICTORY_BVH_TRACE=1`, asks marked "(answered at the builder's call)".
+  Working, `kept_out` grows with `answered` and `ended_by_other_write`
+  stays small; `kept_out` near 0 with `ended_by_other_write` near
+  `answered` says the stores come some other way (the slot in place, say).
+
+  2026-12-02, run ab12-calls (calls file `D:\victory-runs\ab12-calls.txt`,
+  dump `ab11-dumps\dump-8992`): the answer went in too early. The title
+  reuses its slots every frame: 11,989 of some 21,000 slot asks come one
+  frame after the last ask of the same slot. It issues the compaction copy
+  two frames after the build (3,034 of 3,052 copies), before that frame's
+  builds. It sizes the copy's destination with what it read from the slot
+  during the frame after the build. On the console the card writes the
+  slot when the list with the build runs, so in that frame the slot still
+  holds the earlier build's size, even after the title has recorded the
+  next build into it. We wrote at the call: when the title read after its
+  next call, it got the later build's answer. From the room between the
+  copies' destinations: 399 copies got their own build's answer (slot not
+  asked again), 47 their own although the slot was asked again, 53 a later
+  build's. One example: room 382,976 bytes for a build whose own bound was
+  7,003,136 (34,325 triangles). In 598 of 3,052 compactions the slot held
+  less than the structure's real compacted size when the copy was asked,
+  and the copy wrote megabytes over the neighbours. In the dump, 656 of
+  4,452 instances name a bottom level whose header another structure wrote
+  over. Rays walking them hit the loop limit ("lanes cut"), and lighting is
+  wrong. Since then the answer goes in when the title submits the list the
+  build was recorded into (`VICTORY_BVH_SIZE_ANSWER_AT=submit`, default;
+  `queue.rs` `execute` calls `bvh_sizes::submitted`), before
+  `ExecuteCommandLists` returns. The builder's `list` argument is the same
+  object the title submits. A list not seen submitted has its answers put
+  at the end of the frame after the call (`frame.rs`, when the frame
+  counter moves). A slot's answers go in in the order of the calls. Its
+  hold begins when the answer goes in, not at the call. The log line gains
+  `stored_at_call`, `stored_at_submit`, `stored_at_frame_end`, `dropped`
+  and `waiting`. Not yet measured in a run. If copies still get a later
+  build's room, the title reads the slot after it submitted the next
+  build's list in the same frame; the next step would be to put an answer
+  in only when the frame after its submission begins.
+
+  2026-12-02, run ab13-slots-diag (calls file `D:\victory-runs\ab13-calls.txt`,
+  21,836 answers, all stored at submission): the store at submission was
+  measured and did not help: 112 compaction copies still got a later build's
+  answer as their room (132 with the store at the call), and 51 got less
+  room than the structure's real compacted size (71 before). The title reads
+  the slot on another thread during the frame after the build, before or
+  after the next build's answer goes in (the later answer when that frame is
+  long, median 113 ms; its own when it is short, median 43 ms), so no time of
+  the store is safe; the room was always the build's own answer or the next
+  one's, never an earlier one. So the answer is now the larger of two
+  consecutive bounds of the slot (`VICTORY_BVH_SIZE_ANSWER_OVER=1`, default),
+  put in at the call again (`VICTORY_BVH_SIZE_ANSWER_AT=call`, default). The
+  cost is about 35-45% more reserved room for compacted structures, measured
+  from the log as 2.7-3.0 GB against 2.0 GB cumulative over a 7 minute run.
 - What a structure that was written over says of its size sent the builder's
   copy of it through gigabytes of other structures; bounded now
   (`VICTORY_BVH_BOUNDS`). Pages touched that are not there: 2,500 a frame
@@ -141,6 +303,19 @@ dispatches, faults and what came.
 - Not publicly documented, and assumed: the instruction's rounding, the order
   of two boxes entered at the same distance, and the result for a ray exactly
   through an edge.
+- A present child's inverted box (minimum above maximum on some axis): the
+  slab test takes each axis's near and far as the minimum and maximum of its
+  two plane distances, which is the same for a box and its mirror, so it used
+  to be entered as the box between its corners. AMD's software stand-in for
+  the hardware test (GPURT `fast_intersect_bbox`, `IntersectCommon.hlsl`)
+  picks entry and exit planes by the sign of the inverse direction, which
+  makes such a box an empty interval: a miss. Both the reference and the
+  emitted test now miss it (`VICTORY_BVH_INVERTED_MISS`, on; `0` restores the
+  old rule). A reading of AMD's source, not a measurement of the console;
+  GPURT still enters a box inverted by at most its few ulps of growth, this
+  does not. Ported from ProjectLeonida/mandy PR #3036 by upipibi, a port of
+  HQasper's `VICTORY_BVH_INVERTED_MISS` (VIctory-NVIDIA 72230a3e1); the
+  randomized comparison with GPURT's rule is `bvh::tests`.
 
 ## Without rays: the stand-in (`crates/victory-gpu/src/ambient.rs`)
 

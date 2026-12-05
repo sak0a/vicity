@@ -39,10 +39,11 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
-/// Patches `prepared` for the PC FSR upscaler at 4K with `preset` and loads
-/// AMD's DLL (and frame generation's, if asked for); the image cache folder
-/// of the patched image. `from_menu`: the profile is the menu's choice, so
-/// the version is too unless VICTORY_FSR_VERSION is set.
+/// Patches `prepared` for the PC FSR upscaler with `preset`, at the stock
+/// 3840x2160 output or the 2560x1440 one `VICTORY_OUTPUT` asks for, and
+/// loads AMD's DLL (and frame generation's, if asked for); the image cache
+/// folder of the patched image. `from_menu`: the profile is the menu's
+/// choice, so the version is too unless VICTORY_FSR_VERSION is set.
 #[cfg(windows)]
 fn use_fsr(
     prepared: &mut victory_loader::PreparedImage,
@@ -66,7 +67,8 @@ fn use_fsr(
         // No title code has run yet.
         unsafe { std::env::set_var("VICTORY_FSR_VERSION", version.trim()) };
     }
-    fsr_4k::prepare_fsr_4k(prepared, preset)?;
+    let output = fsr_4k::asked_output()?;
+    fsr_4k::prepare_fsr(prepared, preset, output)?;
     // Select the provider before the first lookup builds the import registry.
     victory_hle::modules::fidelityfx::use_host_dir(dir)
         .map_err(anyhow::Error::msg)
@@ -79,8 +81,10 @@ fn use_fsr(
     }
     // SAFETY: Windows supports setting the environment across threads.
     // No title code has run or queried DXGI yet.
+    // (The stock 3840x2160 at a 1440p output too: the title's SDR mode
+    // stays 4K, as Series S keeps it with its 1080p output; fsr_4k.)
     unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
-    cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))
+    cfg.cache_subdir(&fsr_4k::cache_name(preset, output))
 }
 
 #[cfg(windows)]
@@ -225,6 +229,7 @@ pub fn run(
     };
     let with_dlls = victory_hle::bink::SkipMovies { inner: &with_dlls };
     let with_dlls = victory_hle::bvh_probe::BuilderProbe { inner: &with_dlls };
+    let with_dlls = victory_hle::bvh_probe::BuilderSizes { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -376,12 +381,23 @@ pub fn run(
         unsafe { victory_loader::queue_hook::apply_asked(image.base(), size, hook as usize) };
     }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
-    // VICTORY_UPSCALER; each off without it).
+    // VICTORY_UPSCALER; each off without it). With the PC FSR upscaler the
+    // output was set with its profile (fsr_4k) and the rest does not apply.
     #[cfg(windows)]
     if execute && fsr.is_none() {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+    }
+    #[cfg(windows)]
+    if execute && fsr.is_some() {
+        let unused: Vec<&str> = ["VICTORY_RENDER_SCALE", "VICTORY_FFX_SCALE", "VICTORY_UPSCALER"]
+            .into_iter()
+            .filter(|name| std::env::var_os(name).is_some())
+            .collect();
+        if !unused.is_empty() {
+            tracing::warn!(?unused, "not used with the PC FSR upscaler (VICTORY_FSR_4K): its profile sets the render size");
+        }
     }
     // Experimental glass screen-space reflections (VICTORY_GLASS_SSR=1):
     // widens the reflection pre-pass SSR mask from opaque+water (0x05) to
@@ -416,11 +432,25 @@ pub fn run(
     // Our own dumps beside it: on an unhandled exception, and when the
     // frames stop (VICTORY_DUMP, VICTORY_HANG_DUMP).
     victory_loader::write_dumps_to(temp.with_file_name("dumps"));
+    // After a hang dump: the host's fences and what is in the air
+    // (`VICTORY_HANG_REMOVE=1`: then the device is removed, for its
+    // device-removed data).
+    #[cfg(windows)]
+    victory_loader::report_hangs_with(victory_hle::hang_report);
     victory_loader::watch_for_hangs(victory_hle::frames_begun);
     // What ends the process when nothing can be allocated (the commit limit
     // reached), a stack overflow, or the console closed: to both logs.
     victory_core::last_words::init(Some(&temp.with_file_name("crashes.log")));
     victory_hle::runtime::use_console_timers();
+    // The sampling profiler (`VICTORY_PROFILE`) and the audio recorder
+    // (`VICTORY_AUDIO_CAPTURE`), in any build: nothing is started unless
+    // their variable is set. (Without the diagnostics the profile's frame
+    // phase is 0 throughout: `victory_gpu::frame_phase`.)
+    #[cfg(windows)]
+    {
+        victory_loader::profile_on_schedule(victory_hle::frame_phase, victory_hle::title_threads);
+        victory_hle::modules::audio::capture::start();
+    }
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
@@ -445,12 +475,11 @@ pub fn run(
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
-/// memory saved on a crash.
+/// memory saved on a crash. (The profiler and the audio recorder are
+/// started in any build, before this.)
 #[cfg(all(windows, feature = "diagnostics"))]
 fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) {
     victory_loader::dump_stacks_on_schedule();
-    victory_loader::profile_on_schedule(victory_hle::frame_phase);
-    victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
     timers(image.base(), image.info().size_of_image as usize);
     poke(image.base(), image.info().size_of_image as usize);

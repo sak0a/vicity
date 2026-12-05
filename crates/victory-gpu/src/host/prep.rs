@@ -108,6 +108,36 @@ pub(crate) fn early_copy() -> bool {
     mode() == Mode::Full
 }
 
+/// Whether the early-prep workers take windows too (`VICTORY_PREP_WINDOWS=1`,
+/// off by default; only with `VICTORY_SUBMIT_PREP=full`, [`early_copy`]).
+///
+/// Without it a worker takes almost none (run 9, `quick-cuts-r8.md`
+/// section 8): every copy a submission refreshes is held by its flight until
+/// it lands, and with 17-18 flights in the air a window is never free; the
+/// copies are refreshed one after another on the one worker, part 0's only.
+/// With it:
+///
+/// - a submission's holds of the plain windows it only refreshes end once
+///   its flight is in the line (`super::lane_only`, which says why that is
+///   as safe as the lane's own refreshes under flights); copies shaders
+///   write, copies with a side in the card's memory and the other copies
+///   are held until the flight lands, as before;
+/// - the spans of all the submission's parts (not part 0's alone) are
+///   refreshed, longest first, by the worker and by the kept threads when
+///   they have nothing of the lane's to do ([`Spread`]); a window is asked
+///   about (its guards) inside its refresh, as the lane's refresh does;
+/// - what a flight writes is looked at again after the copy is taken
+///   (`super::air_now`), and copies done on the card that have not landed
+///   count as written by flights, as for the lane's refreshes.
+///
+/// Submissions behind a wait get nothing early, as before. The lane refreshes
+/// everything at its turn as before: what the title wrote after a worker's
+/// refresh is found then.
+pub(crate) fn windows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    early_copy() && *ON.get_or_init(|| crate::switch::on("VICTORY_PREP_WINDOWS"))
+}
+
 /// Whether R2 is on or may come on in this run (`VICTORY_AB` names it): what
 /// it needs known about flights and our own writes is then kept all the time,
 /// as both outlive a change of the switch. The same answer for the whole run.
@@ -182,7 +212,7 @@ pub(crate) fn record_m4_gap(gap_us: u64) {
 }
 
 /// R2 counters since the last frame-rate line.
-static R2_STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static R2_STATS: [AtomicU64; R2_COUNT] = [const { AtomicU64::new(0) }; R2_COUNT];
 pub(crate) const S_QUEUED: usize = 0;
 pub(crate) const S_DONE: usize = 1;
 pub(crate) const S_CANCELLED: usize = 2;
@@ -200,6 +230,28 @@ pub(crate) const S_FRONTS_REUSED: usize = 13;
 pub(crate) const S_LANE_WAIT_NS: usize = 14;
 pub(crate) const S_WORKER_US: usize = 15;
 pub(crate) const S_PLAN_STALE: usize = 16;
+// `VICTORY_PREP_WINDOWS=1` ([`windows`]): windows the workers refreshed, and
+// the bytes they copied into them; copies held, by why (a flight writes the
+// span, a submission holds the copy, another worker copies it, shaders'
+// writes pending, nothing to copy); spans of the parts after part 0 refreshed;
+// holds of plain windows let go with the submission's preparing; with
+// `VICTORY_SUBMIT_PREP_CHECK=1` windows taken early compared at the turn, of
+// them those that differed from title memory, and their 64 KiB pages that
+// did, and those not compared.
+pub(crate) const S_WIN_TAKEN: usize = 17;
+pub(crate) const S_WIN_BYTES: usize = 18;
+pub(crate) const S_HELD_AIR: usize = 19;
+pub(crate) const S_HELD_SUBMISSION: usize = 20;
+pub(crate) const S_HELD_WORKER: usize = 21;
+pub(crate) const S_HELD_WRITES: usize = 22;
+pub(crate) const S_HELD_NO_COPY: usize = 23;
+pub(crate) const S_LATER_PARTS: usize = 24;
+pub(crate) const S_LANE_ONLY: usize = 25;
+pub(crate) const S_CHECK_WINDOWS: usize = 26;
+pub(crate) const S_CHECK_WINDOW_DIFFS: usize = 27;
+pub(crate) const S_CHECK_WINDOW_PAGES: usize = 28;
+pub(crate) const S_CHECK_WINDOW_NOT: usize = 29;
+const R2_COUNT: usize = 30;
 
 #[inline]
 pub(crate) fn stat_add(which: usize, n: u64) {
@@ -274,6 +326,9 @@ pub(super) struct PrepResult {
     pub(super) copy_write_gen: u64,
     /// Upload fills copied early.
     pub(super) early_fills: Vec<EarlyFill>,
+    /// With [`windows`] and `VICTORY_SUBMIT_PREP_CHECK=1`: the windows taken
+    /// early, with the spans refreshed ([`check_windows_at_turn`]).
+    pub(super) early_windows: Vec<(Arc<crate::shadow::Shadow>, usize, usize)>,
     // R3 Stage 1 extension point:
     // Per-submission resolved descriptor tables, persistent view holds, and
     // refresh sets computed at submit+translated time belong right here.
@@ -617,7 +672,7 @@ fn plan_steps(
 }
 
 /// Runs the `Planning`, `Asking`, and `Copying` stages for one submission.
-fn run_prep(prep: &SubmissionPrep) {
+fn run_prep(prep: &Arc<SubmissionPrep>) {
     let started = Instant::now();
     // Claim `Queued -> Planning`.
     {
@@ -689,9 +744,14 @@ fn run_prep(prep: &SubmissionPrep) {
         Vec::new()
     };
 
+    // `VICTORY_PREP_WINDOWS=1`: the spans of all the parts, each marked if
+    // only the later parts ask for it so ([`spans_of_all_parts`]).
+    let spread = do_copy && windows();
+    let all_spans = if spread && !part0_fronts.is_empty() { spans_of_all_parts(&fronts) } else { Vec::new() };
+
     // Prepare the copy plan (shadow spans) for part 0 while we still have
     // `&fronts`, before storing `fronts` into `result`.
-    let copy_spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = if do_copy && !part0_fronts.is_empty() {
+    let copy_spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = if do_copy && !part0_fronts.is_empty() && !spread {
         // Build `ListFront` slice references via a quick join over part 0.
         let part0_owned: Vec<ListFront> = fronts
             .iter()
@@ -766,6 +826,9 @@ fn run_prep(prep: &SubmissionPrep) {
         let mut shadows_held = 0u64;
         let mut early_fills = Vec::new();
 
+        // `VICTORY_PREP_WINDOWS=1`: on this thread and the kept threads.
+        let early_windows = if all_spans.is_empty() { Vec::new() } else { Spread::run(prep, all_spans, &covered) };
+
         crate::watch::with_local_ahead(&covered, || {
             // 3a. Buffer shadows that no active flight holds.
             for (shadow, from, to) in copy_spans {
@@ -806,6 +869,7 @@ fn run_prep(prep: &SubmissionPrep) {
         let mut res = prep.result.lock().unwrap_or_else(|e| e.into_inner());
         res.copy_write_gen = copy_write_gen;
         res.early_fills = early_fills;
+        res.early_windows = early_windows;
     }
 
     let mut p = prep.phase.lock().unwrap_or_else(|e| e.into_inner());
@@ -814,6 +878,214 @@ fn run_prep(prep: &SubmissionPrep) {
     drop(p);
     stat_add(S_DONE, 1);
     stat_add(S_WORKER_US, started.elapsed().as_micros() as u64);
+}
+
+/// `VICTORY_PREP_WINDOWS=1`: what the lane refreshes in front of the lists of
+/// all of `fronts`' parts (lists in order; a new part where the part number
+/// goes up: lists behind a wait), as its `refresh_front` joins them when the
+/// parts are joined into one submission; each marked if part 0's lists alone
+/// would not ask for the span so (a later part asks for it, or for more of
+/// it); longest first. (A later part's span refreshed now takes the title's
+/// bytes before its wait is met: the lane's refresh at its turn, after the
+/// wait, takes what the title wrote since, as it does after a worker's
+/// refresh of part 0.)
+fn spans_of_all_parts(fronts: &[FoldedList]) -> Vec<(Arc<crate::shadow::Shadow>, usize, usize, bool)> {
+    let owned = |f: &FoldedList| ListFront {
+        copies: f.front.copies.clone(),
+        whole: f.front.whole.clone(),
+        textures: Vec::new(),
+        #[cfg(feature = "diagnostics")]
+        exact: Vec::new(),
+    };
+    let all: Vec<ListFront> = fronts.iter().map(owned).collect();
+    let parts: Vec<usize> = (1..fronts.len()).filter(|&n| fronts[n].part_index != fronts[n - 1].part_index).collect();
+    let first: Vec<ListFront> = fronts.iter().filter(|f| f.part_index == 0).map(owned).collect();
+    let part0: super::ByCopy<(usize, usize)> =
+        join_fronts(&first, &[]).into_iter().map(|(shadow, from, to)| (Arc::as_ptr(&shadow) as usize, (from, to))).collect();
+    let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize, bool)> = join_fronts(&all, &parts)
+        .into_iter()
+        .map(|(shadow, from, to)| {
+            let later = part0.get(&(Arc::as_ptr(&shadow) as usize)) != Some(&(from, to));
+            (shadow, from, to, later)
+        })
+        .collect();
+    spans.sort_by_key(|s| Reverse(s.2.saturating_sub(s.1)));
+    spans
+}
+
+/// `VICTORY_PREP_WINDOWS=1`: a submission's early refreshes, taken one at a
+/// time by its worker and by the kept threads when they have nothing of the
+/// lane's to do (`crate::shadow::wide_later`: never by a thread that waits
+/// for its own work, so the lane's refreshes come first, and at most half of
+/// the kept threads at once).
+struct Spread {
+    prep: Arc<SubmissionPrep>,
+    /// Copy, from, to, of a part after part 0 only; longest first.
+    spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize, bool)>,
+    /// What the early asking covers ([`crate::watch::with_local_ahead`]).
+    covered: Vec<(usize, usize)>,
+    /// What flights may write, as seen before the first span (`super::air_now`).
+    air: (u64, Vec<(usize, usize)>),
+    /// The next span to take.
+    next: std::sync::atomic::AtomicUsize,
+    /// Threads taking spans now; the worker waits for none.
+    busy: Mutex<usize>,
+    idle: Condvar,
+    /// With `VICTORY_SUBMIT_PREP_CHECK=1`: the windows refreshed.
+    windows: Mutex<Vec<(Arc<crate::shadow::Shadow>, usize, usize)>>,
+}
+
+impl Spread {
+    /// Refreshes `spans` early; with `VICTORY_SUBMIT_PREP_CHECK=1` the
+    /// windows refreshed come back. Returns once no thread takes a span of
+    /// them any more (a kept thread that comes to them later finds none).
+    fn run(
+        prep: &Arc<SubmissionPrep>,
+        spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize, bool)>,
+        covered: &[(usize, usize)],
+    ) -> Vec<(Arc<crate::shadow::Shadow>, usize, usize)> {
+        let helpers = crate::shadow::later_threads().min(spans.len().saturating_sub(1));
+        let spread = Arc::new(Spread {
+            prep: prep.clone(),
+            spans,
+            covered: covered.to_vec(),
+            air: super::air_now(),
+            next: std::sync::atomic::AtomicUsize::new(0),
+            busy: Mutex::new(0),
+            idle: Condvar::new(),
+            windows: Mutex::new(Vec::new()),
+        });
+        for _ in 0..helpers {
+            let spread = spread.clone();
+            // (Refused when the kept threads have enough waiting: this thread
+            // takes the spans then.)
+            if !crate::shadow::wide_later(Box::new(move || spread.work())) {
+                break;
+            }
+        }
+        spread.work();
+        let mut busy = spread.busy.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy > 0 {
+            busy = spread.idle.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(busy);
+        std::mem::take(&mut *spread.windows.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Takes spans until there are none, or the lane has come to the
+    /// submission.
+    fn work(&self) {
+        *self.busy.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        loop {
+            // (Counted busy before looking: the worker that saw none busy
+            // stopped taking only once they were all taken, or after `stop`,
+            // which this sees.)
+            if self.prep.stop.load(Ordering::Acquire) {
+                break;
+            }
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            if i >= self.spans.len() {
+                break;
+            }
+            self.take(i);
+        }
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        *busy -= 1;
+        if *busy == 0 {
+            self.idle.notify_all();
+        }
+    }
+
+    /// Refreshes span `i` if no submission holds its copy and no flight
+    /// writes it.
+    fn take(&self, i: usize) {
+        use crate::shadow::EarlyHeld;
+        let (shadow, from, to, later) = &self.spans[i];
+        let (shadow, from, to) = (shadow, *from, *to);
+        let held = |why: usize| {
+            stat_add(S_SHADOWS_HELD, 1);
+            stat_add(why, 1);
+        };
+        if super::touches(&self.air.1, from, to) {
+            held(S_HELD_AIR);
+            return;
+        }
+        let _early_lock = match shadow.try_early_lock_why() {
+            Ok(lock) => lock,
+            Err(why) => {
+                held(match why {
+                    EarlyHeld::NoCopy => S_HELD_NO_COPY,
+                    EarlyHeld::WritesPending => S_HELD_WRITES,
+                    EarlyHeld::Held => S_HELD_SUBMISSION,
+                    EarlyHeld::Busy => S_HELD_WORKER,
+                });
+                return;
+            }
+        };
+        // A flight that joined the line since the look above (one whose hold
+        // of this copy ended before the lock was had is in it): looked at
+        // again, with the copy held.
+        if super::air_added() != self.air.0 && super::touches(&super::air_now().1, from, to) {
+            held(S_HELD_AIR);
+            return;
+        }
+        let window = shadow.is_window();
+        if !shadow.nothing_new(from, to - from) {
+            // (A window is asked about by its guards inside its refresh, as at
+            // the lane's; a copy the kernel watches answers from the early
+            // asking where it covers it, as on the worker before.)
+            let copied = if shadow.asked_ahead() {
+                crate::watch::with_local_ahead(&self.covered, || shadow.update(from, to - from))
+            } else {
+                shadow.update(from, to - from)
+            };
+            if copied > 0 {
+                stat_add(S_SHADOWS_COPIED, 1);
+            }
+            if window {
+                stat_add(S_WIN_BYTES, copied as u64);
+            }
+        }
+        if window {
+            stat_add(S_WIN_TAKEN, 1);
+            if check_on() {
+                self.windows.lock().unwrap_or_else(|e| e.into_inner()).push((shadow.clone(), from, to));
+            }
+        }
+        if *later {
+            stat_add(S_LATER_PARTS, 1);
+        }
+    }
+}
+
+/// `VICTORY_PREP_WINDOWS=1` with `VICTORY_SUBMIT_PREP_CHECK=1`, at the turn of
+/// `runs`, after all its refreshes: each window the workers took early for
+/// them, against title memory. A window that differs holds bytes the turn's
+/// refresh did not take: a write the asking at the turn did not find (or one
+/// the title makes while this compares, which a frame or two of the count
+/// shows apart from one that stays). Counted; what is copied is as without.
+pub(super) fn check_windows_at_turn(runs: &[&HostList]) {
+    let mut preps: Vec<Arc<SubmissionPrep>> = Vec::new();
+    for (prep, _) in runs.iter().filter_map(|list| list.prep()) {
+        if !preps.iter().any(|p| Arc::ptr_eq(p, &prep)) {
+            preps.push(prep);
+        }
+    }
+    for prep in preps {
+        let windows = std::mem::take(&mut prep.result().early_windows);
+        for (shadow, from, to) in windows {
+            match shadow.differs_from_title(from, to) {
+                Some(pages) => {
+                    stat_add(S_CHECK_WINDOWS, 1);
+                    if pages > 0 {
+                        stat_add(S_CHECK_WINDOW_DIFFS, 1);
+                        stat_add(S_CHECK_WINDOW_PAGES, pages);
+                    }
+                }
+                None => stat_add(S_CHECK_WINDOW_NOT, 1),
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1082,15 +1354,46 @@ pub(crate) fn line(frames: f64) {
         );
     }
 
-    let s: [u64; 17] = std::array::from_fn(|i| R2_STATS[i].swap(0, Ordering::Relaxed));
+    let s: [u64; R2_COUNT] = std::array::from_fn(|i| R2_STATS[i].swap(0, Ordering::Relaxed));
     if !wanted() && s[S_QUEUED] == 0 {
         return;
     }
+    // `VICTORY_PREP_WINDOWS=1` ([`windows`]): nothing added to the line without.
+    let windows = if windows() || s[S_WIN_TAKEN..R2_COUNT].iter().any(|&v| v != 0) {
+        let n = |i: usize| s[i] as f64 / f;
+        let mut said = format!(
+            "; windows (VICTORY_PREP_WINDOWS=1): taken early {:.1} ({:.2} MB copied), spans of parts after part 0 taken {:.1}; \
+             held by why: a flight writes there {:.1}, a submission holds the copy {:.1}, another worker copies it {:.1}, shaders' writes \
+             pending {:.1}, nothing to copy {:.1}; holds of plain windows let go with the preparing {:.1}",
+            n(S_WIN_TAKEN),
+            n(S_WIN_BYTES) / (1 << 20) as f64,
+            n(S_LATER_PARTS),
+            n(S_HELD_AIR),
+            n(S_HELD_SUBMISSION),
+            n(S_HELD_WORKER),
+            n(S_HELD_WRITES),
+            n(S_HELD_NO_COPY),
+            n(S_LANE_ONLY),
+        );
+        if check_on() {
+            said += &format!(
+                "; checked at the turn (VICTORY_SUBMIT_PREP_CHECK=1): windows taken early {:.1}, mismatched {:.2} ({:.1} pages of 64 KiB), \
+                 not compared {:.1}",
+                n(S_CHECK_WINDOWS),
+                n(S_CHECK_WINDOW_DIFFS),
+                n(S_CHECK_WINDOW_PAGES),
+                n(S_CHECK_WINDOW_NOT),
+            );
+        }
+        said
+    } else {
+        String::new()
+    };
     tracing::info!(
         "R2 submission prep (VICTORY_SUBMIT_PREP={:?}, check={}) per frame: queued {:.1}, done {:.1}, cancelled {:.1}, behind wait {:.1}, \
          floor stale {:.1}; fronts reused {:.1} (stale {:.1}); ask ranges reused {:.1}, missing {:.1}, dirty bucket {:.1}; \
          check diffs {:.2} ({:.1} pages); early copies: shadows {:.1} (held {:.1}), fills skipped {:.1}; \
-         lane waited {:.2} ms, workers {:.2} ms",
+         lane waited {:.2} ms, workers {:.2} ms{windows}",
         mode(),
         check_on(),
         s[S_QUEUED] as f64 / f,
@@ -1195,6 +1498,7 @@ mod tests {
                 wait_floor: queue_floor(queue),
                 copy_write_gen: crate::watch::our_write_gen(),
                 early_fills,
+                early_windows: Vec::new(),
             },
         );
         fn turn<'a>(prep: &Arc<SubmissionPrep>, list: usize, steps: &[Step], front: &'a ListFront) -> TurnList<'a> {
@@ -1242,6 +1546,7 @@ mod tests {
                     wait_floor: queue_floor(queue),
                     copy_write_gen: crate::watch::our_write_gen(),
                     early_fills: fills.found.iter().map(|f| f.0).collect(),
+                    early_windows: Vec::new(),
                 },
             );
             super::super::put_among(&mut steps, 0, &[]);
@@ -1305,6 +1610,108 @@ mod tests {
         let ours = TurnList { prep: None, id: 1, mark: (0, 0), writes_title: true, front: &front };
         let its = TurnList { prep: Some((prep, 0)), id: 2, mark: (1, 2), writes_title: false, front: &front };
         assert!(Turn::of(&[ours, its], &[], &[], true).fills.is_empty());
+    }
+
+    /// `VICTORY_PREP_WINDOWS=1`: the hold of a plain window a submission only
+    /// refreshes comes apart from that of a copy that keeps its hold until
+    /// the flight lands; a worker is told why it may not take a copy.
+    #[test]
+    fn a_plain_windows_hold_ends_with_the_preparing_and_others_are_kept() {
+        use crate::shadow::{EarlyHeld, Shadow};
+        let mut room = vec![0u8; 3 * 4096];
+        let window = Shadow::unbacked_window(0x20_0000, room.as_mut_ptr(), 4096);
+        let buffer = Shadow::unbacked(0x30_0000, room[4096..].as_mut_ptr(), 4096, false);
+        let carded = Shadow::unbacked(0x40_0000, room[2 * 4096..].as_mut_ptr(), 4096, true);
+        assert!(window.plain_window());
+        assert!(!buffer.plain_window(), "not a window");
+        assert!(!carded.plain_window(), "a side in the card's memory");
+        let guards = vec![window.acquire_flight(), buffer.acquire_flight(), carded.acquire_flight()];
+        assert_eq!(window.try_early_lock_why().err(), Some(EarlyHeld::Held));
+        let mut kept = Vec::new();
+        let lane = super::super::lane_only(guards, &mut kept);
+        assert_eq!(lane.len(), 1);
+        assert!(Arc::ptr_eq(lane[0].shadow(), &window));
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|g| !Arc::ptr_eq(g.shadow(), &window)));
+        drop(lane);
+        let busy = window.try_early_lock_why().ok().expect("its hold let go");
+        assert_eq!(window.try_early_lock_why().err(), Some(EarlyHeld::Busy));
+        drop(busy);
+        assert_eq!(buffer.try_early_lock_why().err(), Some(EarlyHeld::Held), "held until the flight lands");
+        drop(kept);
+        assert!(buffer.try_early_lock().is_some());
+        // Shaders' writes pending: neither plain nor given to a worker.
+        window.writing(0x20_0000, 16);
+        assert!(!window.plain_window());
+        assert_eq!(window.try_early_lock_why().err(), Some(EarlyHeld::WritesPending));
+        assert!(super::super::lane_only(vec![window.acquire_flight()], &mut Vec::new()).is_empty());
+    }
+
+    /// The spans of all the parts of a submission, joined as the lane joins
+    /// them, longest first; those part 0 alone would not ask for marked.
+    #[test]
+    fn the_spans_of_all_parts_are_joined_and_those_of_later_parts_marked() {
+        use crate::shadow::Shadow;
+        let mut room = vec![0u8; 3 * 0x1000];
+        let a = Shadow::unbacked(0x10_0000, room.as_mut_ptr(), 0x1000, false);
+        let b = Shadow::unbacked(0x20_0000, room[0x1000..].as_mut_ptr(), 0x1000, false);
+        let c = Shadow::unbacked(0x30_0000, room[0x2000..].as_mut_ptr(), 0x1000, false);
+        let key = |s: &Arc<Shadow>| Arc::as_ptr(s) as usize;
+        let list = |part_index: usize, copies: Vec<(&Arc<Shadow>, usize, usize)>| FoldedList {
+            list_id: 0,
+            part_index,
+            front: ListFront {
+                copies: copies.iter().map(|&(s, from, to)| (key(s), from, to, false)).collect(),
+                whole: copies.iter().map(|&(s, from, to)| (s.clone(), from, to)).collect(),
+                textures: Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                exact: Vec::new(),
+            },
+            mark: (0, 0),
+        };
+        let fronts = vec![
+            list(0, vec![(&a, 0x10_0100, 0x10_0200), (&c, 0x30_0000, 0x30_0040)]),
+            list(0, vec![(&c, 0x30_0010, 0x30_0020)]),
+            // Behind a wait.
+            list(1, vec![(&a, 0x10_0180, 0x10_0400), (&b, 0x20_0010, 0x20_0020)]),
+        ];
+        let spans: Vec<(usize, usize, usize, bool)> = spans_of_all_parts(&fronts).into_iter().map(|(s, from, to, later)| (key(&s), from, to, later)).collect();
+        assert_eq!(
+            spans,
+            vec![(key(&a), 0x10_0100, 0x10_0400, true), (key(&c), 0x30_0000, 0x30_0040, false), (key(&b), 0x20_0010, 0x20_0020, true)]
+        );
+        // Part 0 alone: nothing marked.
+        let spans = spans_of_all_parts(&fronts[..2]);
+        assert_eq!(spans.len(), 2);
+        assert!(spans.iter().all(|s| !s.3));
+    }
+
+    /// Spans of copies a submission holds are left alone, a stopped spread
+    /// looks at nothing, and nothing stays held after either.
+    #[test]
+    fn a_spread_leaves_what_a_submission_holds_and_stops_when_told() {
+        use crate::shadow::Shadow;
+        let mut room = vec![0u8; 4 * 0x1000];
+        let copies: Vec<Arc<Shadow>> =
+            (0..4).map(|i| Shadow::unbacked_window(0x50_0000 + i as u64 * 0x10_0000, room[i * 0x1000..].as_mut_ptr(), 0x1000)).collect();
+        let spans = || -> Vec<(Arc<Shadow>, usize, usize, bool)> {
+            copies.iter().enumerate().map(|(i, c)| (c.clone(), 0x50_0000 + i * 0x10_0000, 0x50_0000 + i * 0x10_0000 + 0x800, false)).collect()
+        };
+        let guards: Vec<_> = copies.iter().map(|c| c.acquire_flight()).collect();
+        let prep = SubmissionPrep::for_recordings(1, 0x77, None, false);
+        let before = R2_STATS[S_HELD_SUBMISSION].load(Ordering::Relaxed);
+        assert!(Spread::run(&prep, spans(), &[]).is_empty());
+        assert!(R2_STATS[S_HELD_SUBMISSION].load(Ordering::Relaxed) - before >= 4);
+        drop(guards);
+        for copy in &copies {
+            assert!(copy.try_early_lock().is_some(), "nothing left held");
+        }
+        prep.stop.store(true, Ordering::Release);
+        let guards: Vec<_> = copies.iter().map(|c| c.acquire_flight()).collect();
+        let before = R2_STATS[S_HELD_SUBMISSION].load(Ordering::Relaxed);
+        assert!(Spread::run(&prep, spans(), &[]).is_empty());
+        assert_eq!(R2_STATS[S_HELD_SUBMISSION].load(Ordering::Relaxed), before, "stopped: nothing looked at");
+        drop(guards);
     }
 
     /// A copy is filled ahead of a turn or held for a submission, never both:

@@ -1,18 +1,40 @@
 # Starts the title with the settings this fork is played with (README.md, "How to run it").
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
+#   (where running scripts is disabled: powershell -ExecutionPolicy Bypass -File .\scripts\play.ps1 -Exe ...)
 # The frame rate is capped at 30 (VICTORY_FRAME_INTERVAL_MS=33.333; 0 uncaps); intro movies play (-SkipIntro / VICTORY_SKIP_BINK=intro skips the starting intro only).
 # -Fast, -Stream and -SoftPages (below) are on by default; -NoFast, -NoStream and -NoSoftPages leave one
 # out (-NoSoftPages: the streaming path of 2026-11-27 11:55), and -Safe leaves out all three unless named.
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
-# -Fsr3         AMD's PC FidelityFX upscaler, FSR 3.1, in place of the title's console one (quality 2560x1440,
-#               balanced 2258x1270 or performance 1920x1080 in, 3840x2160 out, the title's own output size):
+# -HwRt         a trial: the title's ray tracing on the card's ray tracing hardware (VICTORY_HW_RT=1; DXR 1.1
+#               needed, else as without it). Alone it runs in place of the title's structure builder (its
+#               traversal loops lifted to ray queries, VICTORY_BVH_BUILDER not set). With -RayTracing too it runs
+#               beside the title's builder (VICTORY_BVH_BUILDER=1 as well: both kinds of structure built, loops
+#               not lifted keep their software walk; more card memory, for comparing). The log's "hardware RT
+#               (VICTORY_HW_RT=1): on" line says which mode runs.
+# -Fsr3         AMD's PC FidelityFX upscaler, FSR 3.1, in place of the title's console one (nativeaa 3840x2160
+#               (also 'native': no upscaling, FSR's anti-aliasing only), quality 2560x1440, balanced 2258x1270 or
+#               performance 1920x1080 in, 3840x2160 out, the title's own output size; with -Output 2560x1440:
+#               2560x1440, 1706x960, 1505x847 or 1280x720 in, 2560x1440 out):
 #               the newest FSR 3.1.x amd_fidelityfx_upscaler_dx12.dll offers, even on a card with FSR 4. Upscaling
 #               only (frame generation: -FrameGen). The DLL's folder: [paths].fidelityfx_dir in victory.toml or
 #               VICTORY_FIDELITYFX_DIR. The log names the version ("selected PC upscaler"), the sizes at the first
 #               upscaling; the menu's Stats tab (F1) shows it under Upscaler.
-# -Fsr4K        the same profiles; -FsrVersion 3 (the default: FSR 3.1) or 4 (FSR 4.1.2 where AMD's SDK offers it
-#               for the card, FSR 3.1 otherwise). -Fsr3 <profile> is -Fsr4K <profile> -FsrVersion 3.
+# -Fsr4K        the same profiles; -FsrVersion 3 (the default: FSR 3.1) or 4 (the highest FSR 4.x offered for the
+#               card, the driver's own included, FSR 3.1 otherwise; the log's "selected PC upscaler" line says what
+#               was offered and what was taken). -Fsr3 <profile> is -Fsr4K <profile> -FsrVersion 3.
+#               Also, with -More: VICTORY_FSR_SHARPNESS=<0..1> (FSR's sharpening in place of the title's, 0 off;
+#               unset: the title's), VICTORY_FSR_DEBUG=1 (the SDK's debug checking, its messages in our log, and a
+#               "dispatch settings" line every 300 upscalings) or 2 (also FSR's debug view over the picture).
+# -Output       with -Fsr3/-Fsr4K: 3840x2160 (the default, as without it) or 2560x1440, the size FSR upscales to
+#               and the swap chain's (VICTORY_OUTPUT). For 1440p the title is given Series S's video settings (its
+#               menus drawn at 4K and scaled, as Series S does for its 1080p; the HUD otherwise comes out 1.5x too
+#               big); the display mode it is told stays 3840x2160. The game may keep the size in its saved
+#               settings: back them up before trying it.
+# -Tearing      frames shown as soon as they are presented, not at the screen's next refresh
+#               (VICTORY_TEARING=1: DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING and DXGI_PRESENT_ALLOW_TEARING at sync
+#               interval 0, where DXGI offers it; the log's "tearing" line says whether it is on). For a
+#               variable-refresh screen; best with -Borderless.
 # -FrameGen     with -Fsr3/-Fsr4K: AMD's FSR frame generation, a frame made between each two of the title's
 #               (VICTORY_FSR_FRAMEGEN=1; README.md, "Frame generation"). Needs amd_fidelityfx_framegeneration_dx12.dll
 #               next to the upscaler's DLL, from the same AMD FSR SDK 2.4.0 (Kits\FidelityFX\signedbin); without
@@ -22,9 +44,15 @@
 #               smears over moving backgrounds); latency grows by about one frame. The overlay's FPS shows presented
 #               frames and the title's ("real"). For an even picture cap the title at half the display's refresh:
 #               -More @{VICTORY_FRAME_INTERVAL_MS='16.667'} on 120 Hz. Without -FrameGen, what the menu chose last.
-# -Borderless   the window over the whole primary screen without a frame, the picture at its own size in the
-#               middle, black around it where the screen is wider (3840x2160 on 5120x2160: 640 columns each side);
-#               without it the window keeps the picture's 16:9 inside the work area (3754x2112 there), scaled.
+#               FSR 4 gets the title's camera and resets at camera cuts (-More @{VICTORY_FRAMEGEN_CAMERA='0'} or
+#               VICTORY_FRAMEGEN_CUTS='0' for the old behaviour); VICTORY_FRAMEGEN_PACING='b' tunes FFX's pacing.
+# -Borderless   the window over the whole of a monitor of the adapter that renders (its primary one where it
+#               owns the desktop's primary output), at the monitor's size, without a frame, the process DPI aware
+#               so sizes are the screen's pixels; the picture at its own size in the middle, black around it
+#               where the screen is larger (3840x2160 on 5120x2160: 640 columns each side; 2560x1440 on a
+#               2560x1440 screen: pixel for pixel). Where that adapter has no monitor the window keeps its frame
+#               (said in the log). Without it the window keeps the picture's 16:9 inside the work area
+#               (3754x2112 there), scaled.
 # -DualSense    the PS5 build's light bar, adaptive triggers and haptics on a DualSense (VICTORY_DUALSENSE=1);
 # -DualShock    the light bar only on a DualShock 4 (VICTORY_DUALSHOCK=1). Either pad is read over HID
 #               (with rumble) whether or not these are given, so Steam Input is not needed.
@@ -130,17 +158,22 @@
 # -Console      series-x (the default) or series-s: the console model the title sees. It picks its
 #               resolution and memory budgets by it.
 # -Victory      another victory.exe to run with these same settings (an older build, to compare)
+# -SettingsOut  also write the settings the run gets, NAME=value a line, to that file (scripts\gate.ps1)
+# -DryRun       print the settings and the command line, start nothing
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [string]$Exe,
     [string]$Victory,
     [switch]$Safe,
     [switch]$RayTracing,
-    [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
-    [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr3,
+    [switch]$HwRt,
+    [ValidateSet('nativeaa', 'native', 'quality', 'balanced', 'performance')][string]$Fsr4K,
+    [ValidateSet('nativeaa', 'native', 'quality', 'balanced', 'performance')][string]$Fsr3,
     [ValidateSet('3', '3.1', '4')][string]$FsrVersion = '3',
+    [ValidateSet('3840x2160', '2560x1440')][string]$Output,
     [switch]$FrameGen,
     [switch]$Borderless,
+    [switch]$Tearing,
     [switch]$SkipIntro,
     [switch]$DualSense,
     [switch]$DualShock,
@@ -161,7 +194,9 @@ param(
     [switch]$WarmAll,
     [switch]$Shaders,
     [int]$Jobs = 0,
-    [hashtable]$More = @{}
+    [hashtable]$More = @{},
+    [string]$SettingsOut,
+    [switch]$DryRun
 )
 if ($WarmAll) { $Warm = $true }
 # -Fast, -Stream and -SoftPages are the defaults (2026-11-28: every run is played with them);
@@ -201,16 +236,24 @@ if ($Safe) {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
+# (Hardware ray tracing: in place of the title's builder, or beside it with -RayTracing.)
+if ($HwRt) { $settings.VICTORY_HW_RT = '1' }
 if ($Fsr3) {
     if ($Fsr4K -and $Fsr4K -ne $Fsr3) { Write-Host "-Fsr3 ${Fsr3} and -Fsr4K ${Fsr4K}: give one profile."; exit 1 }
     $Fsr4K = $Fsr3; $FsrVersion = '3'
 }
+if ($Fsr4K -eq 'native') { $Fsr4K = 'nativeaa' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant(); $settings.VICTORY_FSR_VERSION = $FsrVersion }
+if ($Output) {
+    if (-not $Fsr4K) { Write-Host "-Output needs -Fsr3 or -Fsr4K: the output size is the PC upscaler's."; exit 1 }
+    $settings.VICTORY_OUTPUT = $Output
+}
 if ($FrameGen) {
     if (-not $Fsr4K) { Write-Host "-FrameGen needs -Fsr3 or -Fsr4K: frame generation takes the PC upscaler's depth and motion vectors."; exit 1 }
     $settings.VICTORY_FSR_FRAMEGEN = '1'
 }
 if ($Borderless) { $settings.VICTORY_BORDERLESS = '1' }
+if ($Tearing) { $settings.VICTORY_TEARING = '1' }
 if ($SkipIntro) { $settings.VICTORY_SKIP_BINK = 'intro' }
 if ($DualSense) { $settings.VICTORY_DUALSENSE = '1' }
 if ($DualShock) { $settings.VICTORY_DUALSHOCK = '1' }
@@ -258,7 +301,7 @@ if ($GpuOpt) {
     $settings.VICTORY_LEGACY_MUL = 'data'; $settings.VICTORY_SUBMIT_PREP = 'full'
 }
 if ($Log) {
-    $name = 'play-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Cbv) { '-cbv' } elseif ($Fast) { '-fast' } else { '' }) + $(if ($SoftPages) { '-softpages' } else { '' }) + '.log'
+    $name = 'play-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Cbv) { '-cbv' } elseif ($Fast) { '-fast' } else { '' }) + $(if ($SoftPages) { '-softpages' } else { '' }) + $(if ($HwRt) { '-hwrt' } else { '' }) + '.log'
     $settings.VICTORY_LOG_FILE = Join-Path $env:LOCALAPPDATA "revictory\logs\$name"
     Write-Host "Log: $($settings.VICTORY_LOG_FILE)"
 }
@@ -275,8 +318,17 @@ foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 if (-not $Victory) { $Victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe" }
 $victory = $Victory
 Write-Host "victory.exe: $victory"
-if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
-if (-not $Warm -and -not $Shaders -and -not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
+if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; if (-not $DryRun) { exit 1 } }
+if (-not $Warm -and -not $Shaders -and -not $DryRun -and -not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
+$resolved = @($settings.Keys | Sort-Object | ForEach-Object { "$_=$($settings[$_])" })
+if ($SettingsOut) { Set-Content -Path $SettingsOut -Value $resolved -Encoding utf8 }
+if ($DryRun) {
+    $what = if ($Shaders) { 'shaders' } elseif ($WarmAll) { 'warm' } elseif ($Warm) { 'warm --used' } else { "run `"$Exe`" --execute$(if ($Console) { " --console $Console" })" }
+    Write-Host "Would run (from $(Resolve-Path (Join-Path $PSScriptRoot '..'))): `"$victory`" $what"
+    Write-Host "with these settings (and VICTORY_FIDELITYFX_DIR when nothing names it):"
+    $resolved | ForEach-Object { Write-Host "  $_" }
+    exit 0
+}
 # (Other settings left over in this window go; where your files are stays.)
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_FIDELITYFX_DIR'
 $inherited = @(Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths })

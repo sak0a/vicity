@@ -13,6 +13,8 @@ use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
 
+pub mod adapters;
+
 pub struct Host {
     pub device: ID3D12Device,
 }
@@ -67,14 +69,6 @@ fn software(desc: &DXGI_ADAPTER_DESC1) -> bool {
         || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c)
 }
 
-fn adapter_matches(requested: &str, index: u32, name: &str) -> bool {
-    if let Ok(wanted) = requested.parse::<u32>() {
-        wanted == index
-    } else {
-        !requested.is_empty() && name.to_lowercase().contains(&requested.to_lowercase())
-    }
-}
-
 fn adapter_desc(device: &ID3D12Device) -> windows::core::Result<DXGI_ADAPTER_DESC1> {
     // SAFETY: plain adapter queries for a live device.
     unsafe {
@@ -101,12 +95,15 @@ fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL
 }
 
 /// Create the device used by the runtime and offline pipeline checks.
-/// An explicit DXGI index or name in `VICTORY_D3D12_ADAPTER` takes priority.
-/// Otherwise prefer a high-performance SM 6.6 adapter, then try DXGI's
-/// default if there is no suitable enumerated adapter.
+/// An explicit DXGI index or name in `VICTORY_D3D12_ADAPTER` takes priority
+/// (a number that is no adapter's index here is read as part of a name, so
+/// `9070` finds an RX 9070: [`adapters::pin`]). Otherwise prefer a
+/// high-performance SM 6.6 adapter, then try DXGI's default if there is no
+/// suitable enumerated adapter. `adapters::pick` says the same without
+/// making a device.
 pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
-    let requested = std::env::var("VICTORY_D3D12_ADAPTER").unwrap_or_default();
-    let requested = requested.trim();
+    let requested = adapters::requested();
+    let requested = requested.as_str();
     // SAFETY: plain adapter queries and device creation.
     unsafe {
         let create = |adapter: Option<&IDXGIAdapter1>| -> windows::core::Result<ID3D12Device> {
@@ -118,17 +115,10 @@ pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
             device.ok_or_else(windows::core::Error::empty)
         };
         if !requested.is_empty() {
-            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            for index in 0.. {
-                let Ok(adapter) = factory.EnumAdapters1(index) else {
-                    break;
-                };
-                let desc = adapter.GetDesc1()?;
-                let name = String::from_utf16_lossy(&desc.Description);
-                if !software(&desc) && adapter_matches(requested, index, name.trim_end_matches('\0'))
-                {
-                    return create(Some(&adapter));
-                }
+            let factory: IDXGIFactory1 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let listed = adapters::enumerate(&factory)?;
+            if let Some(index) = adapters::pin(requested, &listed).index() {
+                return create(Some(&factory.EnumAdapters1(index)?));
             }
             return Err(windows::core::Error::new(
                 DXGI_ERROR_NOT_FOUND,
@@ -158,13 +148,27 @@ pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
 #[cfg(test)]
 #[test]
 fn an_explicit_adapter_matches_an_index_or_name() {
-    let nvidia = "NVIDIA GeForce RTX 3050 Laptop GPU";
-    let integrated = "Intel(R) UHD Graphics";
-    assert!(adapter_matches("1", 1, nvidia));
-    assert!(!adapter_matches("1", 0, integrated));
-    assert!(adapter_matches("geforce rtx 3050", 1, nvidia));
-    assert!(!adapter_matches("nvidia", 0, integrated));
-    assert!(!adapter_matches("", 0, integrated));
+    use adapters::{Adapter, Pick, pin};
+    let adapter = |index: u32, name: &str| Adapter {
+        index,
+        name: name.to_owned(),
+        vendor_id: 0,
+        device_id: 0,
+        dedicated_mb: 0,
+        software: false,
+        luid: (index, 0),
+        outputs: Vec::new(),
+    };
+    let laptop = [adapter(0, "Intel(R) UHD Graphics"), adapter(1, "NVIDIA GeForce RTX 3050 Laptop GPU")];
+    assert_eq!(pin("1", &laptop), Pick::ByIndex(1));
+    assert_eq!(pin("0", &laptop), Pick::ByIndex(0));
+    assert_eq!(pin("geforce rtx 3050", &laptop), Pick::ByName(1));
+    assert_eq!(pin("nvidia", &laptop[..1]), Pick::NoMatch);
+    assert_eq!(pin("", &laptop), Pick::NoMatch);
+    // A number that is no index here is part of a name: VICTORY_D3D12_ADAPTER=9070
+    // matched nothing and a run rendered nothing for 420 s (2026-12-02).
+    assert_eq!(pin("3050", &laptop), Pick::ByName(1));
+    assert_eq!(pin("4090", &laptop), Pick::NoMatch);
 }
 
 impl Host {
@@ -758,6 +762,8 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
+        loop_limits: Vec::new(),
+        ray_queries: Default::default(),
     }
 }
 

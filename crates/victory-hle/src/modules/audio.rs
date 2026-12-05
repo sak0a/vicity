@@ -26,7 +26,9 @@ use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
-#[cfg(all(windows, feature = "diagnostics"))]
+// (In any build: `VICTORY_AUDIO_CAPTURE` records the release build too,
+// nothing started without it.)
+#[cfg(windows)]
 pub mod capture;
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;

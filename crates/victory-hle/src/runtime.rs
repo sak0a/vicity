@@ -17,6 +17,9 @@ pub fn set_main_image(base: usize) {
     crate::title_settings::start(base);
     #[cfg(all(windows, target_arch = "x86_64"))]
     crate::title_cheats::start(base);
+    // Who reads title memory (`VICTORY_LAND_READS`, `VICTORY_CARD_OWNS`).
+    #[cfg(windows)]
+    victory_gpu::note_title_image(base);
 }
 
 pub fn main_image() -> Option<usize> {
@@ -223,6 +226,12 @@ fn tag_end(text: &str) -> Option<usize> {
 static TITLE: Mutex<Option<Title>> = Mutex::new(None);
 
 pub fn set_title(title: Title) {
+    // The title's folder of ours (the storage folder's parent): per-title
+    // things of the renderer (`VICTORY_CARD_OWNS_ALL`'s kept list).
+    #[cfg(windows)]
+    if let Some(dir) = title.storage.parent().filter(|d| !d.as_os_str().is_empty()) {
+        victory_gpu::note_title_data(dir);
+    }
     *TITLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(title);
 }
 

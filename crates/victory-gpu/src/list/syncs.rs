@@ -166,16 +166,29 @@ pub(crate) fn count(plan: Plan) {
 pub(crate) fn line(frames: f64) {
     let s = STATS.each_ref().map(|s| s.swap(0, Relaxed) as f64 / frames);
     let kept = KEPT.swap(0, Relaxed) as f64 / frames;
-    if s[0] > 0.0 || kept > 0.0 {
+    // Full waits of ours (`crate::host::place::wait_for_all`), by who asked.
+    #[cfg(windows)]
+    let ours = crate::host::full_waits().map(|n| n as f64 / frames);
+    #[cfg(not(windows))]
+    let ours = [0.0f64; 5];
+    if s[0] > 0.0 || kept > 0.0 || ours.iter().any(|&n| n > 0.0) {
         tracing::info!(
             "pipeline syncs per frame: {:.0}, of them {:.0} cache operations only, left out (VICTORY_SYNC_CACHE_ONLY), \
              {:.0} cache operations and the prefetch parser's wait (no host wait; argument clamps begin anew), \
              {:.0} full waits; waits of the title that did not hold the prefetch parser, the argument clamps' batch \
-             kept open across them (VICTORY_BATCH_PFP): {kept:.1}",
+             kept open across them (VICTORY_BATCH_PFP): {kept:.1}; full waits of ours recorded {:.1} (wait_for_all): before \
+             a buffer copy at its place {:.1}, between the halves of one within a buffer {:.1}, after one {:.1}, around the \
+             source of a copy into a texture at its place {:.1}, joints of parts made {:.2}",
             s[0],
             s[1],
             s[2],
-            s[3]
+            s[3],
+            ours.iter().sum::<f64>(),
+            ours[0],
+            ours[1],
+            ours[2],
+            ours[3],
+            ours[4],
         );
     }
 }

@@ -88,7 +88,7 @@ fn make(host: &Host, value: u64) -> Option<Joint> {
         let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
         let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).ok()?;
         super::name(&list, || "victory: joint of parts (a full wait)".to_owned());
-        super::place::wait_for_all(host, &list);
+        super::place::wait_for_all(host, &list, super::place::FullWait::Joint);
         list.Close().ok()?;
         Some(Joint { _allocator: allocator, list: list.cast().ok()?, sent: value })
     }

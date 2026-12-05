@@ -193,7 +193,7 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
         let asked = crate::watch::writes(title.at, title.at + BLOCK, true).expect("a view").0;
         let mut notes = Notes::default();
         // SAFETY: vectors of `len` bytes.
-        let put = unsafe { piece(title.at + from, now.as_ptr(), held.as_mut_ptr(), &parts, true, &mut notes, std::ptr::null()) };
+        let put = unsafe { piece(title.at + from, now.as_ptr(), held.as_mut_ptr(), &parts, true, &mut notes, std::ptr::null(), false) };
         notes.flush();
         let mut expect_held = base.clone();
         let mut expect = there.clone();
@@ -214,6 +214,48 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
     }
 }
 
+/// A slot holding a compacted size answered at the builder's call
+/// (`crate::bvh_sizes`) keeps the answer when a piece lands the builder's
+/// late store into it, through either address; the bytes around it land,
+/// and the CPU side takes the card's bytes there. The hold over, the
+/// builder's next store lands.
+#[test]
+fn a_piece_keeps_an_answered_slot() {
+    let _one = crate::watch::one_test_at_a_time();
+    assert!(crate::safecopy::on());
+    let title = Title::new(BLOCK);
+    let (from, slot) = (0x100, title.at + 0x108);
+    let value = |title: &Title| u64::from_le_bytes(title.bytes()[0x108..0x110].try_into().expect("eight"));
+    for beside in [false, true] {
+        // SAFETY: inside the view; the guard goes first.
+        unsafe {
+            crate::watch::writing(title.at, BLOCK);
+            std::ptr::write_bytes((title.at + from) as *mut u8, 0x11, 64);
+            (slot as *mut u64).write(0x4000);
+        }
+        let hold = crate::bvh_sizes::TestHold::new(slot as u64, 0x4000);
+        let mut held = [0x11u8; 64];
+        let mut now = held;
+        now[4..8].fill(0x22);
+        now[8..16].copy_from_slice(&0x1800u64.to_le_bytes());
+        now[16..20].fill(0x22);
+        let land = |now: &[u8; 64], held: &mut [u8; 64]| {
+            let mut notes = Notes::default();
+            // SAFETY: arrays of 64 bytes.
+            unsafe { piece_at(title.at + from, now.as_ptr(), held.as_mut_ptr(), &[(0, 64)], true, &mut notes, beside, std::ptr::null()) };
+            notes.flush();
+        };
+        land(&now, &mut held);
+        let bytes = &title.bytes()[from..from + 64];
+        assert_eq!(value(&title), 0x4000, "beside {beside}");
+        assert!(bytes[4..8] == [0x22; 4] && bytes[16..20] == [0x22; 4] && bytes[20..] == [0x11; 44], "beside {beside}");
+        assert!(held == now && !hold.stands(), "beside {beside}: the store taken, the hold over");
+        now[8..16].copy_from_slice(&0x2800u64.to_le_bytes());
+        land(&now, &mut held);
+        assert_eq!(value(&title), 0x2800, "beside {beside}");
+    }
+}
+
 /// A piece whose title memory is away only while the runtime changes a
 /// mapping lands when that is done; where it stays away the copy's CPU side
 /// takes the card's bytes (`take`) or not.
@@ -229,7 +271,7 @@ fn a_piece_waits_for_a_change_of_mapping() {
     for take in [true, false] {
         let mut held = [0u8; 100];
         // SAFETY: arrays of 100 bytes.
-        let put = unsafe { piece(at, now.as_ptr(), held.as_mut_ptr(), &[(0, 100)], take, &mut Notes::default(), std::ptr::null()) };
+        let put = unsafe { piece(at, now.as_ptr(), held.as_mut_ptr(), &[(0, 100)], take, &mut Notes::default(), std::ptr::null(), false) };
         assert_eq!((put, held), (0, [if take { 9 } else { 0 }; 100]));
     }
     let (began, wait) = std::sync::mpsc::channel();
@@ -243,7 +285,7 @@ fn a_piece_waits_for_a_change_of_mapping() {
     wait.recv().unwrap();
     let mut held = [0u8; 100];
     // SAFETY: as above.
-    let put = unsafe { piece(at, now.as_ptr(), held.as_mut_ptr(), &[(0, 100)], true, &mut Notes::default(), std::ptr::null()) };
+    let put = unsafe { piece(at, now.as_ptr(), held.as_mut_ptr(), &[(0, 100)], true, &mut Notes::default(), std::ptr::null(), false) };
     change.join().unwrap();
     assert_eq!((put, held), (100, now));
     // SAFETY: committed by now.
@@ -332,7 +374,7 @@ fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
                     let offset = address - at;
                     // SAFETY: each job its own pieces of the two vectors.
                     unsafe {
-                        piece(address, now.as_ptr().add(offset), (into + offset) as *mut u8, &[(0, len)], true, &mut notes, std::ptr::null());
+                        piece(address, now.as_ptr().add(offset), (into + offset) as *mut u8, &[(0, len)], true, &mut notes, std::ptr::null(), false);
                     }
                 }
                 notes.flush();

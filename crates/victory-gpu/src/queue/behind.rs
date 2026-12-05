@@ -1395,6 +1395,13 @@ pub(super) fn present(
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 
+/// For the long-frame line (`crate::host`): the microseconds of [`STOOD`]
+/// with nothing in the line and at lists not yet translated, as they stand
+/// (the frame-rate line takes them back to 0; the caller keeps the last).
+pub(super) fn stood() -> [u64; 2] {
+    [STOOD[STOOD_EMPTY].load(Relaxed), STOOD[STOOD_LISTS].load(Relaxed)]
+}
+
 /// For the frame-rate line.
 pub(super) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();

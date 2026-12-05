@@ -174,10 +174,46 @@ pub fn triangle_vertices(words: &[u32; 28], k: u32) -> [[f32; 3]; 3] {
     })
 }
 
+/// Whether a present child's box whose minimum is above its maximum on any
+/// axis is missed (`VICTORY_BVH_INVERTED_MISS=0`: it is not, as before).
+/// The slab test below takes each axis's near and far as the minimum and
+/// maximum of the two plane distances, which is the same for a box and its
+/// mirror, so without this an inverted box is entered as the box between
+/// its two corners. AMD's software stand-in for the hardware test (GPURT
+/// `fast_intersect_bbox`, `src/shaders/IntersectCommon.hlsl`, used where
+/// the intrinsic is not) picks each axis's entry and exit plane by the sign
+/// of the inverse direction, so an inverted box is an empty interval there:
+/// a miss whichever way the ray runs (unless inverted by no more than the
+/// few ulps that test grows a box by). A reading of AMD's source, not a
+/// measurement of the console's instruction. Part of the translation: the
+/// shader cache keys on it (and on the translator version, bumped to 12
+/// for it).
+///
+/// Ported from ProjectLeonida/mandy PR #3036 by upipibi
+/// (`LEONIDA_BVH_INVERTED_MISS`, "the ray-box test misses a present
+/// child's inverted box"), itself a port of HQasper's
+/// `VICTORY_BVH_INVERTED_MISS` (VIctory-NVIDIA 72230a3e1, opt-in there).
+pub fn inverted_miss() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_INVERTED_MISS").is_none_or(|v| v != "0"))
+}
+
 /// The box test: child pointers of the boxes the ray enters, `NONE` for
 /// the others; sorted by entry distance when `sort`, in child order
 /// otherwise.
 pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) -> [u32; 4] {
+    boxes_as(children, boxes, ray, sort, inverted_miss())
+}
+
+/// [`boxes`], with a present child's inverted box missed as
+/// `inverted_miss` says ([`inverted_miss`]). Pure, for tests.
+pub(crate) fn boxes_as(
+    children: &[u32; 4],
+    boxes: &[[f32; 6]; 4],
+    ray: &Ray,
+    sort: bool,
+    inverted_miss: bool,
+) -> [u32; 4] {
     // An infinite inverse (a direction component of 0) would turn an
     // origin exactly on a box's face into a NaN. (Maximum then minimum, as
     // the emitted code: a NaN becomes the lower bound, where `clamp` would
@@ -199,8 +235,16 @@ pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) 
         // A box whose minimum x is NaN is switched off. A child that is not
         // there may have inverted infinite bounds, which every ray enters at
         // minus infinity: it would be first of the sorted children and end
-        // the walk before them (DexNom/VIctory bc3cd4b0).
-        if children[n] != NONE && !b[0].is_nan() && leave >= enter.max(0.0) && enter < ray.extent {
+        // the walk before them (DexNom/VIctory bc3cd4b0). A present child's
+        // inverted box is missed too ([`inverted_miss`]); a NaN compares
+        // false here, so the NaN rule above decides it.
+        let inverted = inverted_miss && (b[0] > b[3] || b[1] > b[4] || b[2] > b[5]);
+        if children[n] != NONE
+            && !b[0].is_nan()
+            && !inverted
+            && leave >= enter.max(0.0)
+            && enter < ray.extent
+        {
             ids[n] = children[n];
             distances[n] = enter;
         }
@@ -299,6 +343,148 @@ pub(crate) mod tests {
         let bounds = [inside(30.0), [up, up, up, down, down, down], inside(10.0), [up, up, up, down, down, down]];
         let ray = Ray::new([0.0; 3], [1.0, 0.0, 0.0], 100.0);
         assert_eq!(boxes(&[8, NONE, 16, NONE], &bounds, &ray, true), [16, 8, NONE, NONE]);
+    }
+
+    /// A present child whose box is inverted (on x and y; on y alone; on z
+    /// alone; on all three with infinite bounds) is missed, whichever way
+    /// the ray runs; with [`inverted_miss`] off it is entered as the box
+    /// between its corners. A flat box (minimum equal to maximum) is
+    /// entered either way. (Cases after ProjectLeonida/mandy PR #3036.)
+    #[test]
+    fn a_present_childs_inverted_box_is_missed() {
+        let inside = |x: f32| [x - 1.0, -1.0, -1.0, x + 1.0, 1.0, 1.0];
+        let only_y = [9.0, 1.0, -1.0, 11.0, -1.0, 1.0];
+        let only_z = [19.0, -1.0, 1.0, 21.0, 1.0, -1.0];
+        let alone = [inside(30.0), only_y, only_z, inside(5.0)];
+        let ray = Ray::new([0.0; 3], [1.0, 0.0, 0.0], 100.0);
+        let children = [8, 16, 24, 32];
+        let each = |miss| boxes_as(&children, &alone, &ray, true, miss);
+        assert_eq!(each(false), [32, 16, 24, 8]);
+        assert_eq!(each(true), [32, 8, NONE, NONE]);
+        let inverted = [21.0, 1.0, -1.0, 19.0, -1.0, 1.0];
+        let (up, down) = (f32::INFINITY, f32::NEG_INFINITY);
+        let flat = [40.0, -1.0, -1.0, 40.0, 1.0, 1.0];
+        let bounds = [inside(30.0), inverted, [up, up, up, down, down, down], flat];
+        let entered = |ray: &Ray, sort, miss| boxes_as(&children, &bounds, ray, sort, miss);
+        assert_eq!(entered(&ray, true, false), [24, 16, 8, 32]);
+        assert_eq!(entered(&ray, true, true), [8, 32, NONE, NONE]);
+        assert_eq!(entered(&ray, false, true), [8, NONE, NONE, 32]);
+        // The other way: the slab ends swap, the answer does not.
+        let back = Ray::new([50.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 100.0);
+        assert_eq!(entered(&back, true, true), [32, 8, NONE, NONE]);
+        // Inverted on x only, along y (x is not the ray's axis), from
+        // inside the corners' box: still missed.
+        let across = [[1.0, -1.0, -1.0, -1.0, 1.0, 1.0], UNIT, OFF, OFF];
+        let ray_y = Ray::new([0.0, -5.0, 0.0], [0.0, 1.0, 0.0], 100.0);
+        let across_as = |sort, miss| boxes_as(&children, &across, &ray_y, sort, miss);
+        assert_eq!(across_as(true, true), [16, NONE, NONE, NONE]);
+        assert_eq!(across_as(false, false), [8, 16, NONE, NONE]);
+        // Through `intersect`, both node forms (the 16-bit one rounds the
+        // infinite minimum to the largest half, still above -inf).
+        let node = [inside(30.0), inverted, [up, up, up, down, down, down], flat];
+        if inverted_miss() {
+            let want = [8, NONE, NONE, 32];
+            assert_eq!(intersect(&box32(children, node), 5, &ray, false), want);
+            assert_eq!(intersect(&box16(children, node), 4, &ray, false), want);
+        }
+    }
+
+    /// An oracle that does not share the slab code above: AMD GPURT's
+    /// software box test, `fast_intersect_bbox` (`IntersectCommon.hlsl`,
+    /// MIT), which picks each axis's entry and exit plane by the sign of
+    /// the inverse direction, and its hit rule `min_t <= max_t` with no
+    /// growth (`box_grow_ulp` 0). Whether the box `b` is entered.
+    fn gpurt_enters(b: &[f32; 6], ray: &Ray, inverse: [f32; 3]) -> bool {
+        let (mut lo, mut hi) = ([0f32; 3], [0f32; 3]);
+        for a in 0..3 {
+            let t_min = (b[a] - ray.origin[a]) * inverse[a];
+            let t_max = (b[3 + a] - ray.origin[a]) * inverse[a];
+            (lo[a], hi[a]) = if inverse[a] >= 0.0 { (t_min, t_max) } else { (t_max, t_min) };
+        }
+        // HLSL max3/min3 (fmax/fmin: a NaN operand gives the other one).
+        let enter = lo[0].max(lo[1]).max(lo[2]);
+        let leave = hi[0].min(hi[1]).min(hi[2]);
+        if enter.is_nan() || leave.is_nan() {
+            return false;
+        }
+        enter.max(0.0) <= leave.min(ray.extent)
+    }
+
+    /// Random rays against random present boxes, ordinary, inverted on one
+    /// axis, inverted on all (and the inf/-inf slots), and flat: the
+    /// reference's unsorted result agrees with [`gpurt_enters`] on every
+    /// one, and without [`inverted_miss`] it does not.
+    #[test]
+    fn the_box_test_agrees_with_gpurts_on_random_rays() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut unit = move || (next() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
+        let children = [8, 16, 24, 32];
+        let (mut differ_on, mut differ_off) = ([0u32; 4], [0u32; 4]);
+        for _ in 0..200_000 {
+            let origin = [10.0 * unit(), 10.0 * unit(), 10.0 * unit()];
+            let mut direction = [unit(), unit(), unit()];
+            for d in &mut direction {
+                if d.abs() < 1e-3 {
+                    *d = 0.5;
+                }
+            }
+            let ray = Ray::new(origin, direction, 5.0 + 20.0 * unit().abs());
+            let mut bounds = [[0f32; 6]; 4];
+            for (n, b) in bounds.iter_mut().enumerate() {
+                let centre = [8.0 * unit(), 8.0 * unit(), 8.0 * unit()];
+                let size = [6.0 * unit().abs(), 6.0 * unit().abs(), 6.0 * unit().abs()];
+                *b = std::array::from_fn(|k| {
+                    centre[k % 3] + if k < 3 { -size[k] } else { size[k - 3] }
+                });
+                match n {
+                    // Inverted on one axis.
+                    1 => {
+                        let a = (next() % 3) as usize;
+                        b.swap(a, 3 + a);
+                    }
+                    // Inverted on every axis, or the empty slot's
+                    // infinite bounds on a present child.
+                    2 => {
+                        if next() % 4 == 0 {
+                            let (up, down) = (f32::INFINITY, f32::NEG_INFINITY);
+                            *b = [up, up, up, down, down, down];
+                        } else {
+                            for a in 0..3 {
+                                b.swap(a, 3 + a);
+                            }
+                        }
+                    }
+                    // Flat on an axis.
+                    3 => {
+                        let a = (next() % 3) as usize;
+                        b[3 + a] = b[a];
+                    }
+                    _ => {}
+                }
+            }
+            #[allow(clippy::manual_clamp)]
+            let inverse = ray.inverse.map(|x| x.max(-f32::MAX).min(f32::MAX));
+            for (miss, differ) in [(true, &mut differ_on), (false, &mut differ_off)] {
+                let got = boxes_as(&children, &bounds, &ray, false, miss);
+                for n in 0..4 {
+                    if (got[n] != NONE) != gpurt_enters(&bounds[n], &ray, inverse) {
+                        differ[n] += 1;
+                    }
+                }
+            }
+        }
+        // Ordinary, one axis, every axis, flat.
+        eprintln!("differ from GPURT's rule: {differ_on:?} with, {differ_off:?} without");
+        assert_eq!(differ_on, [0; 4], "with the inverted rule");
+        assert_eq!(differ_off[0], 0);
+        assert_eq!(differ_off[3], 0);
+        assert!(differ_off[1] > 0 && differ_off[2] > 0, "the oracle sees the old rule: {differ_off:?}");
     }
 
     /// The smallest 16-bit float not below `x` (`up`) or not above it.

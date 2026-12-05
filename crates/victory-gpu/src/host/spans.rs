@@ -78,6 +78,19 @@ fn on() -> bool {
 
 static SPANS_MADE: Mutex<Option<Option<Spans>>> = Mutex::new(None);
 
+/// Ticks the card worked on submissions, by the stamps read so far, and the
+/// ticks of a millisecond (bits of an `f64`; 0 before the first).
+static WORKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TICKS_PER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The milliseconds the card worked on submissions by the stamps read so far
+/// (for `super::passes`), if the spans are on.
+pub(crate) fn working_ms() -> Option<f64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ticks_per_ms = f64::from_bits(TICKS_PER_MS.load(Relaxed));
+    (on() && ticks_per_ms > 0.0).then(|| WORKED.load(Relaxed) as f64 / ticks_per_ms)
+}
+
 thread_local! {
     /// The kind of the title queue whose submission this thread makes now
     /// (`crate::queue::behind`): 0 drawing, 1 parts of several joined, 2
@@ -125,6 +138,8 @@ impl Host {
         };
         let took = spans.sums.add(start, end);
         spans.sums.by_kind[usize::from(spans.kinds[i]).min(3)] += took;
+        WORKED.fetch_add(took, std::sync::atomic::Ordering::Relaxed);
+        TICKS_PER_MS.store(spans.ticks_per_ms.to_bits(), std::sync::atomic::Ordering::Relaxed);
         spans.kinds[i] = TITLE_KIND.get().min(3) as u8;
         Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
     }
@@ -231,7 +246,7 @@ pub(super) fn line(frames: f64) {
     let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
     tracing::info!(
         "the card's own stamps per frame: {:.1} submissions, working {:.1} ms (of the title's drawing queue {:.1}, \
-         its compute queue {:.1}, its copy queue {:.1}, parts of several joined {:.1}), idle between them {:.1} ms, the longest {:.1} ms",
+         its compute queue {:.1}, its copy queue {:.1}, parts of several joined {:.1}), idle between them {:.1} ms, the longest {:.1} ms{}",
         s.count as f64 / frames,
         ms(s.busy),
         ms(s.by_kind[0]),
@@ -239,7 +254,8 @@ pub(super) fn line(frames: f64) {
         ms(s.by_kind[3]),
         ms(s.by_kind[1]),
         ms(s.between),
-        s.longest as f64 / spans.ticks_per_ms
+        s.longest as f64 / spans.ticks_per_ms,
+        super::awake::load_text(frames),
     );
 }
 

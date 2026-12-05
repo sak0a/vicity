@@ -147,6 +147,7 @@ explained at the bottom; `Enter` plays, `Esc` closes.
 | **Translate**, **Warm used**, **Warm all** | Shaders and pipelines ahead of time, in a window of their own. **Translate and warm before playing** does the first two before every start |
 | **More** | Any other setting, `VICTORY_NAME=value` with `;` between several. These win over the rest |
 | **Controls** | Keyboard and mouse ([Controls](#controls)): click a row, then press a key or mouse button for it (right-click a row to add an extra key, middle-click to put its default back; `Esc` cancels, `Delete` keeps only the first key), mouse sensitivity, invert Y, mouse look, **Reset controls**. Saved at once |
+| **PS5 PAD** | A DualSense or DualShock 4 ([PlayStation controllers](#playstation-controllers)): what each button does, the keyboard's keys for the same, and **Pad effects** (the PS5 build's adaptive triggers, light bar and haptics) |
 | **Logs** | Opens `%LOCALAPPDATA%\revictory\logs`. What the game's process printed is in `launcher-output.txt` there |
 
 The window hides while the game runs and comes back with its exit code. The FSR profile
@@ -279,9 +280,12 @@ View, Menu, LS, RS).
 
 `-DualShock` (`VICTORY_DUALSHOCK = '1'`) shows the light bar colours on a DualShock 4.
 
-In the launcher both are **PlayStation pad effects** on the Game & Tools tab (Off,
-DualSense, DualShock 4). The launcher passes only its own settings to the game, so the
-other settings below go in its launch overrides, not in the shell.
+In the launcher both are **Pad effects** on the **PS5 PAD** tab (Off, DualSense,
+DualShock 4). That tab also draws the pad with what each button does on foot and the
+keyboard's keys for the same (a click on a row changes them on the Controls tab). The
+touchpad's click opens the map like Create; the PS and mute buttons do nothing. The
+launcher passes only its own settings to the game, so the other settings below go in its
+launch overrides, not in the shell.
 
 | Setting | What it does |
 |---|---|

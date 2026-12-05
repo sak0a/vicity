@@ -91,11 +91,13 @@ enum Tab {
     Graphics,
     Performance,
     Controls,
+    /// A PlayStation pad: what its buttons do, and the PS5 build's effects.
+    PlayStation,
     Tools,
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [Tab::Home, Tab::Graphics, Tab::Performance, Tab::Controls, Tab::Tools];
+    const ALL: [Tab; 6] = [Tab::Home, Tab::Graphics, Tab::Performance, Tab::Controls, Tab::PlayStation, Tab::Tools];
 
     fn prev(self) -> Tab {
         let i = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
@@ -121,6 +123,7 @@ enum What {
     TabGraphics,
     TabPerformance,
     TabControls,
+    TabPlayStation,
     TabTools,
     Minimize,
     Close,
@@ -156,6 +159,8 @@ enum What {
     Browse,
     Prepare,
     SkipIntro,
+    // PS5 PAD tab: a row of `PS_ROWS`, and the pad effects
+    PsRow(u8),
     Pad,
     Shaders,
     Warm,
@@ -264,6 +269,64 @@ const CONTROL_ROWS: [ControlRow; 18] = [
     control("Look", "R STICK", &[20, 21, 22, 23], Part::RightStick, &[(114, 138), (60, 44)]),
 ];
 
+/// A PlayStation face button's symbol, drawn (no font has all four).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Symbol {
+    Triangle,
+    Circle,
+    Cross,
+    Square,
+}
+
+/// A row of the PS5 PAD tab: a row of [`CONTROL_ROWS`] (its action and
+/// keys) under the PlayStation pad's name, the part of the drawn DualSense
+/// it is, and its leader line, as [`ControlRow`]'s. The PlayStation pad's
+/// D-pad sits above its left stick and its sticks low in the middle, so the
+/// rows go in another order than the Controls tab's.
+struct PsRow {
+    control: usize,
+    tag: &'static str,
+    symbol: Option<Symbol>,
+    part: Part,
+    route: &'static [(i32, i32)],
+}
+
+const fn ps(control: usize, tag: &'static str, symbol: Option<Symbol>, part: Part, route: &'static [(i32, i32)]) -> PsRow {
+    PsRow { control, tag, symbol, part, route }
+}
+
+/// Left column, then right, each in the order their lines reach the pad.
+/// What the HID reader makes of each: cross, circle, square and triangle
+/// are the Xbox pad's A, B, X and Y, Create (and the touchpad's click) View,
+/// Options Menu (`gameinput/hid.rs`).
+const PS_ROWS: [PsRow; 18] = [
+    ps(0, "L2", None, Part::LeftTrigger, &[(-180, -150), (-160, -136)]),
+    ps(1, "L1", None, Part::LeftBumper, &[(-186, -114), (-170, -106)]),
+    ps(2, "CREATE", None, Part::View, &[(-150, -78), (-104, -88)]),
+    ps(5, "D-PAD \u{2191}", None, Part::PadUp, &[(-180, -42), (-150, -66), (-137, -60)]),
+    ps(6, "D-PAD \u{2190}", None, Part::PadLeft, &[(-176, -6), (-156, -38)]),
+    ps(7, "D-PAD \u{2193}", None, Part::PadDown, &[(-152, 30), (-130, -14)]),
+    ps(8, "D-PAD \u{2192}", None, Part::PadRight, &[(-118, 66), (-112, -33)]),
+    ps(3, "L3", None, Part::LeftStick, &[(-98, 102), (-66, 38)]),
+    ps(4, "L STICK", None, Part::LeftStick, &[(-56, 138), (-52, 44)]),
+    ps(9, "R2", None, Part::RightTrigger, &[(180, -150), (160, -136)]),
+    ps(10, "R1", None, Part::RightBumper, &[(186, -114), (170, -106)]),
+    ps(11, "OPTIONS", None, Part::Menu, &[(150, -78), (104, -88)]),
+    ps(12, "TRIANGLE", Some(Symbol::Triangle), Part::FaceY, &[(180, -42), (150, -66), (140, -64)]),
+    ps(13, "CIRCLE", Some(Symbol::Circle), Part::FaceB, &[(176, -6), (160, -32)]),
+    ps(15, "CROSS", Some(Symbol::Cross), Part::FaceA, &[(152, 30), (133, -8)]),
+    ps(14, "SQUARE", Some(Symbol::Square), Part::FaceX, &[(116, 66), (108, -30)]),
+    ps(16, "R3", None, Part::RightStick, &[(98, 102), (66, 38)]),
+    ps(17, "R STICK", None, Part::RightStick, &[(56, 138), (52, 44)]),
+];
+
+const PS_HELP: &str = "This button of a DualSense or DualShock 4, what it does on foot, and the keyboard's keys for the same. Click to change the keys (Controls tab).";
+
+const fn ps_row(i: usize) -> Widget {
+    let (x, y) = if i < 9 { (30, 96 + 36 * i as i32) } else { (786, 96 + 36 * (i as i32 - 9)) };
+    Widget { what: What::PsRow(i as u8), scope: Scope::Tab(Tab::PlayStation), kind: Kind::Bind, label: CONTROL_ROWS[PS_ROWS[i].control].action, help: PS_HELP, at: [x, y, 336, 32] }
+}
+
 /// The drawn pad's middle on the Controls tab.
 const PAD_CENTER: (i32, i32) = (576, 262);
 /// A stick row's four bindings, in its order.
@@ -280,12 +343,13 @@ const fn bind_row(i: usize) -> Widget {
     Widget { what: What::Bind(i as u8), scope: Scope::Tab(Tab::Controls), kind: Kind::Bind, label: CONTROL_ROWS[i].action, help, at: [x, y, 336, 32] }
 }
 
-const WIDGETS: [Widget; 58] = [
+const WIDGETS: [Widget; 77] = [
     // --- Global top bar ---
     Widget { what: What::TabHome, scope: Scope::Global, kind: Kind::Tab, label: "HOME", help: "Launcher home screen.", at: [280, 12, 92, 28] },
     Widget { what: What::TabGraphics, scope: Scope::Global, kind: Kind::Tab, label: "GRAPHICS", help: "Upscaling, frame generation, frame cap, and display options.", at: [374, 12, 112, 28] },
     Widget { what: What::TabPerformance, scope: Scope::Global, kind: Kind::Tab, label: "PERFORMANCE", help: "Renderer optimizations, presets, and launch overrides.", at: [488, 12, 132, 28] },
     Widget { what: What::TabControls, scope: Scope::Global, kind: Kind::Tab, label: "CONTROLS", help: "Keyboard and mouse: which keys press which button of the game's pad, mouse look and its speed.", at: [622, 12, 116, 28] },
+    Widget { what: What::TabPlayStation, scope: Scope::Global, kind: Kind::Tab, label: "PS5 PAD", help: "A DualSense or DualShock 4: what each button does, and the PS5 build's adaptive triggers, light bar and haptics.", at: [874, 12, 112, 28] },
     Widget { what: What::TabTools, scope: Scope::Global, kind: Kind::Tab, label: "GAME & TOOLS", help: "Game executable location, shader translation, and pipeline warming.", at: [740, 12, 132, 28] },
     Widget { what: What::Minimize, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2014}", help: "Minimize launcher.", at: [1068, 12, 34, 28] },
     Widget { what: What::Close, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2715}", help: "Save settings and close launcher.", at: [1106, 12, 34, 28] },
@@ -334,15 +398,34 @@ const WIDGETS: [Widget; 58] = [
     Widget { what: What::InvertY, scope: Scope::Tab(Tab::Controls), kind: Kind::Switch, label: "Invert mouse Y", help: "Moving the mouse forward looks down.", at: [382, 472, 190, 36] },
     Widget { what: What::MouseLook, scope: Scope::Tab(Tab::Controls), kind: Kind::Switch, label: "Mouse look", help: "A click in the game's window gives it the mouse to look around with (the cursor hides); Esc, F1 or leaving the window gives it back. Off: the mouse only presses its buttons.", at: [580, 472, 190, 36] },
     button(What::ResetControls, Scope::Tab(Tab::Controls), "RESET CONTROLS", [786, 472, 336, 36], "Every key and mouse setting back to its default: the game's pad layout on foot, the PC way."),
+    // --- PS5 PAD tab ---
+    ps_row(0),
+    ps_row(1),
+    ps_row(2),
+    ps_row(3),
+    ps_row(4),
+    ps_row(5),
+    ps_row(6),
+    ps_row(7),
+    ps_row(8),
+    ps_row(9),
+    ps_row(10),
+    ps_row(11),
+    ps_row(12),
+    ps_row(13),
+    ps_row(14),
+    ps_row(15),
+    ps_row(16),
+    ps_row(17),
+    Widget { what: What::Pad, scope: Scope::Tab(Tab::PlayStation), kind: Kind::Step, label: "Pad effects", help: "DualSense: the PS5 build's adaptive triggers, light bar, haptics (over USB only) and rumble. DualShock 4: its light bar. Off: the pad still works (buttons, sticks, rumble).", at: [30, 472, 470, 36] },
     // --- Game & Tools tab ---
     button(What::Browse, Scope::Tab(Tab::Tools), "BROWSE", [572, 106, 110, 40], "Where the game is. Found by itself if this program is in the game's folder."),
     row(What::Prepare, Tab::Tools, Kind::Switch, "Translate and warm before playing", 198, "Does both before every start. Quick when there is nothing new."),
     row(What::SkipIntro, Tab::Tools, Kind::Switch, "Skip starting intro", 240, "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally."),
-    row(What::Pad, Tab::Tools, Kind::Step, "PlayStation pad effects", 282, "DualSense: the PS5 build's adaptive triggers, light bar and haptics (haptics over USB only). DualShock 4: its light bar. The pads work without this (read over HID, with rumble)."),
-    button(What::Shaders, Scope::Tab(Tab::Tools), "TRANSLATE", [42, 362, 204, 42], "Translates the game's shaders ahead of time. Once after each update; may take a while."),
-    button(What::Warm, Scope::Tab(Tab::Tools), "WARM USED", [260, 362, 204, 42], "Compiles what you have met so far, so it does not stutter next time."),
-    button(What::WarmAll, Scope::Tab(Tab::Tools), "WARM ALL", [478, 362, 204, 42], "Compiles everything ever recorded. Long the first time; goes on where it was stopped."),
-    button(What::ToolsLogs, Scope::Tab(Tab::Tools), "OPEN LOGS FOLDER", [42, 456, 240, 40], "Opens the folder where run logs and launcher output are kept."),
+    button(What::Shaders, Scope::Tab(Tab::Tools), "TRANSLATE", [42, 336, 204, 42], "Translates the game's shaders ahead of time. Once after each update; may take a while."),
+    button(What::Warm, Scope::Tab(Tab::Tools), "WARM USED", [260, 336, 204, 42], "Compiles what you have met so far, so it does not stutter next time."),
+    button(What::WarmAll, Scope::Tab(Tab::Tools), "WARM ALL", [478, 336, 204, 42], "Compiles everything ever recorded. Long the first time; goes on where it was stopped."),
+    button(What::ToolsLogs, Scope::Tab(Tab::Tools), "OPEN LOGS FOLDER", [42, 438, 240, 40], "Opens the folder where run logs and launcher output are kept."),
     // --- Global bottom bar ---
     Widget { what: What::StatusArea, scope: Scope::Global, kind: Kind::BottomLink, label: "System status", help: "Click to open Game & Tools or locate the game executable.", at: [28, 572, 850, 64] },
     button(What::Play, Scope::Global, "PLAY", [896, 578, 228, 52], "Starts the game. This window comes back when it ends."),
@@ -882,6 +965,7 @@ fn tab_of(what: What) -> Option<Tab> {
         What::TabGraphics => Some(Tab::Graphics),
         What::TabPerformance => Some(Tab::Performance),
         What::TabControls => Some(Tab::Controls),
+        What::TabPlayStation => Some(Tab::PlayStation),
         What::TabTools => Some(Tab::Tools),
         _ => None,
     }
@@ -1051,15 +1135,6 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
             meta.push(("SCOPE", "Startup intro only (4K)".into(), TEAL));
             meta.push(("CUTSCENES", "Preserved".into(), SUBTEXT));
         }
-        What::Pad => {
-            let (effects, colour) = match s.choices.pad {
-                1 => ("Triggers \u{00b7} light bar \u{00b7} haptics", TEAL),
-                2 => ("Light bar", TEAL),
-                _ => ("None (input and rumble only)", SUBTEXT),
-            };
-            meta.push(("EFFECTS", effects.into(), colour));
-            meta.push(("HAPTICS", "DualSense over USB only".into(), SUBTEXT));
-        }
         What::Browse | What::Prepare | What::Shaders | What::Warm | What::WarmAll | What::ToolsLogs => {
             let found = Path::new(&s.choices.exe).is_file();
             meta.push(("GAME BINARY", if found { "Located".into() } else { "Not selected".into() }, if found { TEAL } else { AMBER }));
@@ -1117,7 +1192,7 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
         Tab::Graphics => "Click a row to toggle or step. Right-click a stepper to step back.",
         Tab::Performance => "Click a row to toggle or step. Right-click a stepper to step back.",
         Tab::Tools => "Enter launches the game  \u{00b7}  Esc returns Home.",
-        Tab::Home | Tab::Controls => "",
+        Tab::Home | Tab::Controls | Tab::PlayStation => "",
     };
     c.text(footer_hint, [x, BOTTOM_Y - 56, w, 34], 11, 400, FAINT, DT_WORDBREAK);
 }
@@ -1145,12 +1220,12 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
             c.round_argb([42, 106, 518, 40], 3, 0xff00_0000 | FIELD_RGB);
             c.stroke_round_argb([42, 106, 518, 40], 3, 1.0, BORDER_CRISP_ARGB);
             c.text("BEFORE PLAYING", [42, 170, 640, 22], 13, 700, INK, LINE);
-            c.text("SHADERS & PIPELINE CACHE", [42, 334, 260, 22], 13, 700, INK, LINE);
+            c.text("SHADERS & PIPELINE CACHE", [42, 306, 260, 22], 13, 700, INK, LINE);
             let (summary, scol) = cache_summary(s.cache);
-            c.text(&summary, [306, 334, 376, 22], 12, 600, scol, LINE | DT_RIGHT);
-            c.text("DIAGNOSTICS", [42, 426, 640, 22], 13, 700, INK, LINE);
+            c.text(&summary, [306, 306, 376, 22], 12, 600, scol, LINE | DT_RIGHT);
+            c.text("DIAGNOSTICS", [42, 408, 640, 22], 13, 700, INK, LINE);
         }
-        Tab::Home | Tab::Controls => return,
+        Tab::Home | Tab::Controls | Tab::PlayStation => return,
     }
 
     // Determine which widget is highlighted (hovered tab widget, else remembered selection).
@@ -1540,6 +1615,274 @@ fn draw_controls_stage(c: &Canvas, s: &State) {
     );
 }
 
+/// A PlayStation face button's symbol around `(x, y)`, `r` from its middle.
+fn draw_symbol(c: &Canvas, symbol: Symbol, x: i32, y: i32, r: i32, width: f32, argb: u32) {
+    let (xf, yf, rf) = (x as f32, y as f32, r as f32);
+    let line = |a: (f32, f32), b: (f32, f32)| c.line_argb(a.0.round() as i32, a.1.round() as i32, b.0.round() as i32, b.1.round() as i32, width, argb);
+    match symbol {
+        Symbol::Triangle => {
+            let top = (xf, yf - rf);
+            let left = (xf - rf * 0.95, yf + rf * 0.7);
+            let right = (xf + rf * 0.95, yf + rf * 0.7);
+            line(top, left);
+            line(left, right);
+            line(right, top);
+        }
+        Symbol::Circle => c.ring_argb(x, y, r, width, argb),
+        Symbol::Cross => {
+            let d = rf * 0.85;
+            line((xf - d, yf - d), (xf + d, yf + d));
+            line((xf - d, yf + d), (xf + d, yf - d));
+        }
+        Symbol::Square => {
+            let d = rf * 0.8;
+            line((xf - d, yf - d), (xf + d, yf - d));
+            line((xf + d, yf - d), (xf + d, yf + d));
+            line((xf + d, yf + d), (xf - d, yf + d));
+            line((xf - d, yf + d), (xf - d, yf - d));
+        }
+    }
+}
+
+/// Where a leader line leaves row `r` of the PS5 PAD tab.
+fn ps_row_edge(r: usize) -> (i32, i32) {
+    let [x, y, w, h] = ps_row(r).at;
+    (if r < 9 { x + w } else { x }, y + h / 2)
+}
+
+/// An original outline in the PlayStation pad's layout (no artwork of
+/// anyone's): a light shell with a dark middle, the touchpad with the light
+/// bar beside it (`light`, its colour), Create and Options, the D-pad's
+/// four keys, the four symbol buttons, both sticks low in the middle with the
+/// PS and mute buttons between them, L1/L2 and R1/R2; leader lines from the
+/// rows, the row in use (`lit`) in rose.
+fn draw_dualsense(c: &Canvas, lit: Option<usize>, light: u32) {
+    let (cx, cy) = PAD_CENTER;
+    let at = |(dx, dy): (i32, i32)| (cx + dx, cy + dy);
+    let part = lit.and_then(|r| PS_ROWS.get(r)).map(|row| row.part);
+    let glow = |p: Part| part == Some(p);
+    const LIT: u32 = 0xff00_0000 | ROSE_BRIGHT;
+    const KEY: u32 = 0xff2b2834;
+    const KEY_EDGE: u32 = 0x60000000;
+    // L2/R2, then L1/R1, behind the shell.
+    for (side, trigger_part, bumper_part) in [(-1, Part::LeftTrigger, Part::LeftBumper), (1, Part::RightTrigger, Part::RightBumper)] {
+        let trigger = [if side < 0 { cx - 166 } else { cx + 100 }, cy - 152, 66, 34];
+        c.round_argb(trigger, 12, if glow(trigger_part) { 0xff4a2448 } else { 0xff2d2a36 });
+        let (width, edge) = if glow(trigger_part) { (2.0, LIT) } else { (1.0, 0x66ffffff) };
+        c.stroke_round_argb(trigger, 12, width, edge);
+        let bumper = [if side < 0 { cx - 172 } else { cx + 80 }, cy - 118, 92, 20];
+        c.round_argb(bumper, 8, if glow(bumper_part) { 0xff55294f } else { 0xff3a3644 });
+        let (width, edge) = if glow(bumper_part) { (2.0, LIT) } else { (1.0, 0x80ffffff) };
+        c.stroke_round_argb(bumper, 8, width, edge);
+    }
+    // The shell: wide on top, its grips flaring down and out.
+    const SHELL: [(i32, i32); 28] = [
+        (0, -96), (60, -98), (112, -104), (150, -98), (172, -76), (184, -38), (192, 16), (196, 76), (190, 114), (172, 134),
+        (148, 130), (128, 104), (104, 74), (70, 58), (0, 62), (-70, 58), (-104, 74), (-128, 104), (-148, 130), (-172, 134),
+        (-190, 114), (-196, 76), (-192, 16), (-184, -38), (-172, -76), (-150, -98), (-112, -104), (-60, -98),
+    ];
+    let shell = SHELL.map(|(dx, dy)| ((cx + dx) as f32, (cy + dy) as f32));
+    c.curve_argb(&shell, 0xfff1eef6, 0xffc9c3d6, 0xd0ffffff);
+    // The dark middle the sticks sit in.
+    const MIDDLE: [(i32, i32); 14] = [
+        (-96, -40), (-50, -32), (0, -30), (50, -32), (96, -40), (112, -8), (104, 30), (84, 54), (48, 62), (0, 64),
+        (-48, 62), (-84, 54), (-104, 30), (-112, -8),
+    ];
+    let middle = MIDDLE.map(|(dx, dy)| ((cx + dx) as f32, (cy + dy) as f32));
+    c.curve_argb(&middle, 0xff24212d, 0xff121018, 0x50ffffff);
+    // The touchpad, and the light bar along its sides.
+    let pad = [cx - 82, cy - 102, 164, 64];
+    c.round_argb(pad, 10, 0xffe2deea);
+    c.stroke_round_argb(pad, 10, 1.0, 0x50000000);
+    for side in [-1, 1] {
+        let (x0, x1) = (cx + side * 86, cx + side * 92);
+        c.line_argb(x0, cy - 96, x1, cy - 42, 7.0, (light & 0x00ff_ffff) | 0x4000_0000);
+        c.line_argb(x0, cy - 96, x1, cy - 42, 2.6, light);
+    }
+
+    // Leader lines, under the buttons they end at; the lit one last, on
+    // top, with a dot where it ends. Their colour shows on the dark ground
+    // and on the light shell.
+    let mut order: Vec<usize> = (0..PS_ROWS.len()).filter(|&r| Some(r) != lit).collect();
+    order.extend(lit.filter(|&r| r < PS_ROWS.len()));
+    for r in order {
+        let mut from = ps_row_edge(r);
+        let (width, argb) = if lit == Some(r) { (1.6, LIT) } else { (1.0, 0xc0968ab0) };
+        for (i, &point) in PS_ROWS[r].route.iter().enumerate() {
+            let to = if i == 0 { (cx + point.0, from.1) } else { at(point) };
+            c.line_argb(from.0, from.1, to.0, to.1, width, argb);
+            from = to;
+        }
+        c.circle_argb(from.0, from.1, 2, if lit == Some(r) { LIT } else { 0xff968ab0 });
+    }
+
+    // Create and Options beside the touchpad.
+    for (dx, p) in [(-100, Part::View), (100, Part::Menu)] {
+        let key = [cx + dx - 4, cy - 96, 8, 16];
+        c.round_argb(key, 4, if glow(p) { LIT } else { KEY });
+        c.stroke_round_argb(key, 4, 1.0, if glow(p) { LIT } else { KEY_EDGE });
+    }
+    // The D-pad: four keys of their own.
+    let (x, y) = at((-130, -40));
+    for ((dx, dy), p) in [((0, -1), Part::PadUp), ((0, 1), Part::PadDown), ((-1, 0), Part::PadLeft), ((1, 0), Part::PadRight)] {
+        let key = if dx == 0 { [x - 7, if dy < 0 { y - 26 } else { y + 8 }, 14, 18] } else { [if dx < 0 { x - 26 } else { x + 8 }, y - 7, 18, 14] };
+        c.round_argb(key, 3, if glow(p) { LIT } else { KEY });
+        c.stroke_round_argb(key, 3, 1.0, KEY_EDGE);
+        let (dxf, dyf) = (dx as f32, dy as f32);
+        let (tx, ty) = (x as f32 + dxf * 17.0, y as f32 + dyf * 17.0);
+        let (px_, py_) = (dyf, -dxf);
+        let tip = (tx + dxf * 4.0, ty + dyf * 4.0);
+        c.triangle_argb([tip, (tx + px_ * 4.0, ty + py_ * 4.0), (tx - px_ * 4.0, ty - py_ * 4.0)], if glow(p) { 0xffffffff } else { 0xb0ffffff });
+    }
+    // The symbol buttons, each symbol in a colour of ours.
+    for (symbol, (dx, dy), rgb, p) in [
+        (Symbol::Triangle, (130, -62), TEAL, Part::FaceY),
+        (Symbol::Circle, (152, -40), ROSE_BRIGHT, Part::FaceB),
+        (Symbol::Cross, (130, -18), 0x7fa8ff, Part::FaceA),
+        (Symbol::Square, (108, -40), 0xe58ae0, Part::FaceX),
+    ] {
+        let (x, y) = at((dx, dy));
+        c.circle_argb(x, y, 11, if glow(p) { 0xff4a2448 } else { KEY });
+        c.ring_argb(x, y, 11, 1.0, KEY_EDGE);
+        if glow(p) {
+            c.ring_argb(x, y, 15, 2.0, LIT);
+        }
+        draw_symbol(c, symbol, x, y, 5, 1.6, 0xff00_0000 | if glow(p) { INK } else { rgb });
+    }
+    // The sticks, low in the middle.
+    for ((dx, dy), p) in [((-52, 22), Part::LeftStick), ((52, 22), Part::RightStick)] {
+        let (x, y) = at((dx, dy));
+        c.circle_argb(x, y, 22, 0xff0c0a10);
+        let (width, edge) = if glow(p) { (2.0, LIT) } else { (1.0, 0x70ffffff) };
+        c.ring_argb(x, y, 22, width, edge);
+        c.circle_argb(x, y, 14, if glow(p) { 0xff57304f } else { 0xff2b2834 });
+        c.ring_argb(x, y, 14, 1.0, 0x50ffffff);
+        c.ring_argb(x, y, 9, 1.0, 0x24ffffff);
+    }
+    // The PS button (our monogram, not its logo) and the mute button.
+    let (x, y) = at((0, 26));
+    c.circle_argb(x, y, 10, 0xff1a1722);
+    c.ring_argb(x, y, 10, 1.0, 0x60ffffff);
+    c.draw_vi_monogram(x as f32 - 5.0, y as f32 - 4.0, 8.0, 0xcc00_0000 | ROSE);
+    c.round_argb([x - 7, y + 18, 14, 5], 2, 0xff3a3644);
+}
+
+/// Small key caps from `right` leftward, as many as fit after `left`.
+fn draw_key_caps(c: &Canvas, names: &[String], left: i32, right: i32, y: i32, h: i32) {
+    let mut cx = right;
+    for name in names.iter().rev() {
+        let cw = (c.text_width(name, 11, 700) + 14).max(24);
+        if cx - cw < left {
+            break;
+        }
+        cx -= cw;
+        let cap = [cx, y + 5, cw, h - 10];
+        let mouse = name.ends_with("MB") || name.starts_with("MB");
+        c.round_argb(cap, 4, if mouse { 0x2a00_0000 | ROSE } else { 0x22ffffff });
+        c.stroke_round_argb(cap, 4, 1.0, if mouse { 0x9000_0000 | ROSE } else { 0x58ffffff });
+        c.text(name, cap, 11, 700, SUBTEXT, LINE | DT_CENTER);
+        cx -= 5;
+    }
+}
+
+fn draw_playstation_stage(c: &Canvas, s: &State) {
+    c.gradient_diag_argb([0, TOP_H, WIDTH, BOTTOM_Y - TOP_H], SHELL_TOP_ARGB, SHELL_BOT_ARGB);
+    c.text("PLAYSTATION PAD", [30, 64, 400, 22], 13, 700, INK, LINE);
+    c.text(
+        "DualSense, DualSense Edge or DualShock 4, USB or Bluetooth: no Steam Input needed  \u{00b7}  keys: the keyboard's for the same",
+        [380, 64, 742, 22],
+        11,
+        400,
+        DIM,
+        LINE | DT_RIGHT,
+    );
+
+    let hot_row = s.hot.and_then(|n| match WIDGETS[n].what {
+        What::PsRow(r) => Some(usize::from(r)),
+        _ => None,
+    });
+    // The light bar: the PS5 build's default blue when its effects are on.
+    let light = match s.choices.pad {
+        1 | 2 => 0xff3d8bff,
+        _ => 0xff5a5f7a,
+    };
+    draw_dualsense(c, hot_row, light);
+
+    for (n, w) in WIDGETS.iter().enumerate() {
+        if w.scope != Scope::Tab(Tab::PlayStation) {
+            continue;
+        }
+        let hot = s.hot == Some(n);
+        let [x, y, wide, h] = w.at;
+        match w.what {
+            What::PsRow(r) => {
+                let row = &PS_ROWS[usize::from(r)];
+                let control = &CONTROL_ROWS[row.control];
+                c.round_argb(w.at, 3, if hot { 0x2affffff } else { 0x14ffffff });
+                c.stroke_round_argb(w.at, 3, 1.0, if hot { 0x66ffffff } else { HAIRLINE_SOFT_ARGB });
+                let chip = [x + 6, y + 6, 58, h - 12];
+                c.round_argb(chip, 3, 0x2800_0000 | ROSE);
+                match row.symbol {
+                    Some(symbol) => draw_symbol(c, symbol, chip[0] + chip[2] / 2, chip[1] + chip[3] / 2, 6, 1.6, 0xff00_0000 | ROSE_TOGGLE),
+                    None => c.text(row.tag, chip, 10, 700, ROSE_TOGGLE, LINE | DT_CENTER),
+                }
+                c.text(control.action, [x + 72, y, 130, h], 13, 600, INK, LINE);
+                let label_end = x + 72 + c.text_width(control.action, 13, 600) + 10;
+                let names = row_keys(control, &s.controls);
+                if names.is_empty() {
+                    c.text("NO KEY", [label_end, y, x + wide - 6 - label_end, h], 11, 700, FAINT, LINE | DT_RIGHT);
+                } else {
+                    draw_key_caps(c, &names, label_end, x + wide - 6, y, h);
+                }
+            }
+            What::Pad => {
+                c.round_argb(w.at, 3, if hot { 0x2affffff } else { 0x14ffffff });
+                c.stroke_round_argb(w.at, 3, 1.0, if hot { 0x66ffffff } else { HAIRLINE_SOFT_ARGB });
+                c.text(w.label, [x + 12, y, 180, h], 13, 600, INK, LINE);
+                let (all, at) = values(What::Pad, &s.choices);
+                let value = all.get(at).map_or("", String::as_str);
+                c.text(value, [x + wide - 220, y, 166, h], 13, 700, if s.choices.pad == 0 { DIM } else { INK }, LINE | DT_RIGHT);
+                c.text("\u{2039}", [x + wide - 48, y - 2, 20, h], 19, 600, INK, LINE | DT_CENTER);
+                c.text("\u{203a}", [x + wide - 26, y - 2, 20, h], 19, 600, INK, LINE | DT_CENTER);
+            }
+            _ => {}
+        }
+    }
+
+    // What the chosen effects do.
+    let effects: [(&str, bool); 4] = match s.choices.pad {
+        1 => [("ADAPTIVE TRIGGERS", true), ("LIGHT BAR", true), ("HAPTICS (USB)", true), ("PS5 RUMBLE", true)],
+        2 => [("ADAPTIVE TRIGGERS", false), ("LIGHT BAR", true), ("HAPTICS (USB)", false), ("PS5 RUMBLE", false)],
+        _ => [("ADAPTIVE TRIGGERS", false), ("LIGHT BAR", false), ("HAPTICS (USB)", false), ("PS5 RUMBLE", false)],
+    };
+    let mut ex = 516;
+    for (name, on) in effects {
+        let cw = c.text_width(name, 10, 700) + 20;
+        let chip = [ex, 478, cw, 24];
+        c.round_argb(chip, 3, if on { 0x2400_0000 | TEAL } else { 0x10ffffff });
+        c.stroke_round_argb(chip, 3, 1.0, if on { 0x9000_0000 | TEAL } else { HAIRLINE_SOFT_ARGB });
+        c.text(name, chip, 10, 700, if on { TEAL } else { FAINT }, LINE | DT_CENTER);
+        ex += cw + 8;
+    }
+
+    c.text(
+        "Hover a row to find its button  \u{00b7}  Click a row to change its keyboard keys  \u{00b7}  The touchpad's click also opens the map  \u{00b7}  PS and mute buttons do nothing",
+        [44, 428, 1064, 32],
+        12,
+        400,
+        DIM,
+        LINE,
+    );
+    c.text(
+        "Read over HID beside any Xbox pad  \u{00b7}  The effects need VICTORY_DUALSENSE (or DUALSHOCK), which this sets  \u{00b7}  Haptics need USB",
+        [30, 516, 1092, 24],
+        11,
+        400,
+        FAINT,
+        LINE,
+    );
+}
+
 fn draw_bottom_bar(c: &Canvas, s: &State) {
     c.fill_rect_argb([0, BOTTOM_Y, WIDTH, BOTTOM_H], BOTTOM_BAR_ARGB);
     c.line_argb(0, BOTTOM_Y, WIDTH, BOTTOM_Y, 1.0, HAIRLINE_ARGB);
@@ -1642,7 +1985,7 @@ fn draw_bottom_bar(c: &Canvas, s: &State) {
             let hovered_help = s
                 .hot
                 .map(|idx| &WIDGETS[idx])
-                .filter(|w| w.what != What::StatusArea && (w.scope == Scope::Global || matches!(s.tab, Tab::Home | Tab::Controls)))
+                .filter(|w| w.what != What::StatusArea && (w.scope == Scope::Global || matches!(s.tab, Tab::Home | Tab::Controls | Tab::PlayStation)))
                 .map(|w| w.help);
 
             let (detail, detail_col): (String, u32) = if let Some(help) = hovered_help {
@@ -1716,6 +2059,7 @@ fn draw(c: &Canvas, s: &State) {
         Tab::Home => draw_home(c, s, a),
         Tab::Graphics | Tab::Performance | Tab::Tools => draw_settings_stage(c, s),
         Tab::Controls => draw_controls_stage(c, s),
+        Tab::PlayStation => draw_playstation_stage(c, s),
     }
 
     draw_top_bar(c, s);
@@ -1917,6 +2261,18 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
     }
     if w.scope == Scope::Tab(Tab::Controls) {
         return controls_pressed(window, n, x, back);
+    }
+    if let What::PsRow(r) = w.what {
+        // The keys of its action are changed where all keys are.
+        let row = PS_ROWS[usize::from(r)].control;
+        switch_tab(window, Tab::Controls);
+        with(|s| {
+            s.selected = WIDGETS.iter().position(|w| w.what == What::Bind(row as u8));
+            s.capture = Some(Capture { row, step: 0, extra: back, since: Instant::now() });
+            s.controls_note.clear();
+        });
+        again(window);
+        return;
     }
     match w.kind {
         Kind::Tab => {
@@ -2600,6 +2956,24 @@ mod tests {
     }
 
     #[test]
+    fn every_control_has_one_row_of_the_playstation_tab() {
+        let mut seen = vec![0; CONTROL_ROWS.len()];
+        for row in &PS_ROWS {
+            seen[row.control] += 1;
+            // The same part of the pad as on the Controls tab.
+            assert_eq!(row.part, CONTROL_ROWS[row.control].part, "{}", row.tag);
+            assert!(!row.route.is_empty(), "{}", row.tag);
+        }
+        assert!(seen.iter().all(|&n| n == 1), "{seen:?}");
+        // The symbol buttons are the Xbox pad's by place: triangle Y, circle B,
+        // cross A, square X.
+        for (symbol, xbox) in [(Symbol::Triangle, "Y"), (Symbol::Circle, "B"), (Symbol::Cross, "A"), (Symbol::Square, "X")] {
+            let row = PS_ROWS.iter().find(|r| r.symbol == Some(symbol)).unwrap();
+            assert_eq!(CONTROL_ROWS[row.control].tag, xbox);
+        }
+    }
+
+    #[test]
     fn a_row_takes_the_keys_pressed_for_it() {
         let mut s = State {
             choices: Choices::default(),
@@ -2865,5 +3239,13 @@ mod tests {
             ..state(Tab::Controls)
         };
         render(&hovered, shot("controls-hover").as_deref());
+
+        // The PS5 PAD tab with the DualSense's effects on, a row hovered.
+        let playstation = State {
+            choices: Choices { pad: 1, ..sample.clone() },
+            hot: WIDGETS.iter().position(|w| w.what == What::PsRow(12)),
+            ..state(Tab::PlayStation)
+        };
+        render(&playstation, shot("playstation-hover").as_deref());
     }
 }

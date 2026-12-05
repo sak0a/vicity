@@ -14,6 +14,7 @@ then for higher frame rates and a correct picture.
 - [Quick start](#quick-start)
 - [The launcher](#the-launcher)
 - [Script options](#script-options)
+- [PlayStation controllers](#playstation-controllers)
 - [The portable scripts](#the-portable-scripts)
 - [The in-game overlay](#the-in-game-overlay)
 - [AMD FSR upscaling and frame generation](#amd-fsr-upscaling-and-frame-generation)
@@ -171,6 +172,8 @@ the game was set to last.
 | `-Fsr4K <profile> -FsrVersion 4` | FSR 4 where the card has it |
 | `-FrameGen` | With `-Fsr3`/`-Fsr4K`: AMD's FSR frame generation |
 | `-Borderless` | Full-screen window without a frame, the picture at its own size in the middle (black sides on a wider screen) |
+| `-DualSense` | DualSense: the PS5 build's light bar, adaptive triggers and haptics ([PlayStation controllers](#playstation-controllers)) |
+| `-DualShock` | DualShock 4: the PS5 build's light bar colours |
 | `-Build release` | Runs `target\release\victory.exe` instead of `target\diag` |
 | `-Victory <path>` | Runs another `victory.exe` with the same settings (to compare builds) |
 | `-Shaders`, `-Warm`, `-WarmAll` | Prepare shaders and pipelines instead of playing ([Quick start](#quick-start)) |
@@ -192,6 +195,42 @@ Useful settings for `-More`:
 | `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Picks a GPU by index or part of its name (hybrid-graphics PCs) |
 
 Every `VICTORY_…` setting is described in a comment where the code reads it.
+
+## PlayStation controllers
+
+A DualSense, DualSense Edge or DualShock 4 (USB or Bluetooth) works without Steam
+Input or DS4Windows: pads XInput does not list are read over HID and fill the slots
+XInput leaves empty, with rumble. Other HID gamepads are read too (`VICTORY_PAD_BUTTONS`
+names a different button order: twelve HID button numbers for A, B, X, Y, LB, RB, LT, RT,
+View, Menu, LS, RS).
+
+`-DualSense` (`VICTORY_DUALSENSE = '1'`) adds what the title's PS5 build does with the pad:
+
+- **Adaptive triggers**: weapon resistance, feedback, vibration and the R2 throttle notch
+  in vehicles, as the PS5 build sends them;
+- **Light bar**: its colours (police lights and the like);
+- **Haptics**: the title's `PadHaptics` sounds on the controller's actuators, through
+  its USB audio endpoint ("Speakers (DualSense Wireless Controller)"). Haptics need USB;
+  the triggers and light bar work on Bluetooth too;
+- **Rumble curve**: single-strength rumble split between the motors as on the PS5.
+
+`-DualShock` (`VICTORY_DUALSHOCK = '1'`) shows the light bar colours on a DualShock 4.
+
+In the launcher both are **PlayStation pad effects** on the Game & Tools tab (Off,
+DualSense, DualShock 4). The launcher passes only its own settings to the game, so the
+other settings below go in its launch overrides, not in the shell.
+
+| Setting | What it does |
+|---|---|
+| `VICTORY_HAPTICS_GAIN_DB = '8'` | Haptics level in dB (default 8) |
+| `VICTORY_RUMBLE_GAIN = '2'` | Motor level multiplier for HID-read Sony pads (0.5 to 8, default 2) |
+| `VICTORY_DUALSENSE_RUMBLE = '0'` | Leaves the HID pad's motors alone |
+| `VICTORY_PAD_EFFECTS_LOG = '1'` / `VICTORY_HAPTICS_LOG = '1'` | Logs the title's pad effects / the haptics stream |
+
+The hooks check the title's code before patching it and log a warning and stay off on
+a build they do not recognise. Ported from
+[VIctory xmem](https://github.com/lobomfz/VIctory-xmem), where it runs under Wine on Linux;
+here the controller is reached through Windows' HID API.
 
 ## The portable scripts
 

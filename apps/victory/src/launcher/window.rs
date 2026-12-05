@@ -31,7 +31,7 @@ use windows_sys::Win32::UI::Shell::SHCreateMemStream;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::choices::{
-    CAPS, Choices, INPLACE_MODES, PROFILES, THREAD_PROFILES, extra, logical_cpus, thread_counts, threads_for,
+    CAPS, Choices, INPLACE_MODES, PADS, PROFILES, THREAD_PROFILES, extra, logical_cpus, thread_counts, threads_for,
 };
 use super::{
     BUSY, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, fmt_num, home, keep, kept, probe_cache, start, wide,
@@ -143,6 +143,7 @@ enum What {
     Browse,
     Prepare,
     SkipIntro,
+    Pad,
     Shaders,
     Warm,
     WarmAll,
@@ -186,7 +187,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 33] = [
+const WIDGETS: [Widget; 34] = [
     // --- Global top bar ---
     Widget { what: What::TabHome, scope: Scope::Global, kind: Kind::Tab, label: "HOME", help: "Launcher home screen.", at: [331, 12, 96, 28] },
     Widget { what: What::TabGraphics, scope: Scope::Global, kind: Kind::Tab, label: "GRAPHICS", help: "Upscaling, frame generation, frame cap, and display options.", at: [429, 12, 116, 28] },
@@ -219,10 +220,11 @@ const WIDGETS: [Widget; 33] = [
     button(What::Browse, Scope::Tab(Tab::Tools), "BROWSE", [572, 106, 110, 40], "Where the game is. Found by itself if this program is in the game's folder."),
     row(What::Prepare, Tab::Tools, Kind::Switch, "Translate and warm before playing", 198, "Does both before every start. Quick when there is nothing new."),
     row(What::SkipIntro, Tab::Tools, Kind::Switch, "Skip starting intro", 240, "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally."),
-    button(What::Shaders, Scope::Tab(Tab::Tools), "TRANSLATE", [42, 336, 204, 42], "Translates the game's shaders ahead of time. Once after each update; may take a while."),
-    button(What::Warm, Scope::Tab(Tab::Tools), "WARM USED", [260, 336, 204, 42], "Compiles what you have met so far, so it does not stutter next time."),
-    button(What::WarmAll, Scope::Tab(Tab::Tools), "WARM ALL", [478, 336, 204, 42], "Compiles everything ever recorded. Long the first time; goes on where it was stopped."),
-    button(What::ToolsLogs, Scope::Tab(Tab::Tools), "OPEN LOGS FOLDER", [42, 438, 240, 40], "Opens the folder where run logs and launcher output are kept."),
+    row(What::Pad, Tab::Tools, Kind::Step, "PlayStation pad effects", 282, "DualSense: the PS5 build's adaptive triggers, light bar and haptics (haptics over USB only). DualShock 4: its light bar. The pads work without this (read over HID, with rumble)."),
+    button(What::Shaders, Scope::Tab(Tab::Tools), "TRANSLATE", [42, 362, 204, 42], "Translates the game's shaders ahead of time. Once after each update; may take a while."),
+    button(What::Warm, Scope::Tab(Tab::Tools), "WARM USED", [260, 362, 204, 42], "Compiles what you have met so far, so it does not stutter next time."),
+    button(What::WarmAll, Scope::Tab(Tab::Tools), "WARM ALL", [478, 362, 204, 42], "Compiles everything ever recorded. Long the first time; goes on where it was stopped."),
+    button(What::ToolsLogs, Scope::Tab(Tab::Tools), "OPEN LOGS FOLDER", [42, 456, 240, 40], "Opens the folder where run logs and launcher output are kept."),
     // --- Global bottom bar ---
     Widget { what: What::StatusArea, scope: Scope::Global, kind: Kind::BottomLink, label: "System status", help: "Click to open Game & Tools or locate the game executable.", at: [28, 572, 850, 64] },
     button(What::Play, Scope::Global, "PLAY", [896, 578, 228, 52], "Starts the game. This window comes back when it ends."),
@@ -312,6 +314,7 @@ fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
         What::FramegenVersion => fixed(&["FSR 4", "FSR 3.1"], usize::from(c.framegen_3)),
         What::Console => fixed(&["Xbox Series X", "Xbox Series S"], usize::from(c.series_s)),
         What::Inplace => fixed(&INPLACE_MODES, usize::from(c.inplace.min(2))),
+        What::Pad => fixed(&PADS.map(|(_, name)| name), usize::from(c.pad).min(PADS.len() - 1)),
         What::Threads => {
             let cpus = logical_cpus();
             let names: Vec<String> = THREAD_PROFILES
@@ -349,6 +352,7 @@ fn choose(what: What, at: usize, c: &mut Choices) {
         What::FramegenVersion => c.framegen_3 = at == 1,
         What::Console => c.series_s = at == 1,
         What::Inplace => c.inplace = at.min(2) as u8,
+        What::Pad => c.pad = at.min(PADS.len() - 1) as u8,
         What::Threads => c.threads = at.min(THREAD_PROFILES.len() - 1),
         What::Cap => {
             if let Some((v, _)) = CAPS.get(at) {
@@ -844,6 +848,15 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
             meta.push(("SCOPE", "Startup intro only (4K)".into(), TEAL));
             meta.push(("CUTSCENES", "Preserved".into(), SUBTEXT));
         }
+        What::Pad => {
+            let (effects, colour) = match s.choices.pad {
+                1 => ("Triggers \u{00b7} light bar \u{00b7} haptics", TEAL),
+                2 => ("Light bar", TEAL),
+                _ => ("None (input and rumble only)", SUBTEXT),
+            };
+            meta.push(("EFFECTS", effects.into(), colour));
+            meta.push(("HAPTICS", "DualSense over USB only".into(), SUBTEXT));
+        }
         What::Browse | What::Prepare | What::Shaders | What::Warm | What::WarmAll | What::ToolsLogs => {
             let found = Path::new(&s.choices.exe).is_file();
             meta.push(("GAME BINARY", if found { "Located".into() } else { "Not selected".into() }, if found { TEAL } else { AMBER }));
@@ -929,10 +942,10 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
             c.round_argb([42, 106, 518, 40], 3, 0xff00_0000 | FIELD_RGB);
             c.stroke_round_argb([42, 106, 518, 40], 3, 1.0, BORDER_CRISP_ARGB);
             c.text("BEFORE PLAYING", [42, 170, 640, 22], 13, 700, INK, LINE);
-            c.text("SHADERS & PIPELINE CACHE", [42, 306, 260, 22], 13, 700, INK, LINE);
+            c.text("SHADERS & PIPELINE CACHE", [42, 334, 260, 22], 13, 700, INK, LINE);
             let (summary, scol) = cache_summary(s.cache);
-            c.text(&summary, [306, 306, 376, 22], 12, 600, scol, LINE | DT_RIGHT);
-            c.text("DIAGNOSTICS", [42, 408, 640, 22], 13, 700, INK, LINE);
+            c.text(&summary, [306, 334, 376, 22], 12, 600, scol, LINE | DT_RIGHT);
+            c.text("DIAGNOSTICS", [42, 426, 640, 22], 13, 700, INK, LINE);
         }
         Tab::Home => return,
     }
@@ -1854,6 +1867,7 @@ mod tests {
             What::Console,
             What::Inplace,
             What::Threads,
+            What::Pad,
         ] {
             let all = values(what, &c).0.len();
             for at in 0..all {

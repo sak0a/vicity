@@ -1,9 +1,16 @@
-# ReVIctory
+# Vicity
+
+*Vicity is the name of this project from December 2026 on; it was called ReVIctory
+before. Only the name in the documentation changed: the programs are still
+`victory*.exe`, the switches still start with `VICTORY_`, and everything the runtime
+writes still goes to `%LOCALAPPDATA%\revictory`.*
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that
 runs an Xbox Series title natively on Windows from files you supply yourself. This
-fork targets AMD RDNA 4 (Radeon RX 9070 XT) and aims for a **steady 30 fps** first,
-then for higher frame rates and a correct picture.
+fork targets AMD RDNA 4 (Radeon RX 9070 XT). Its aim is **ray tracing at 40 to 60 fps
+at 1440p on the Series X settings, never under 30 fps and without visible stutter**.
+The first milestone, an average of 30 fps in every test scene, is reached in the
+lighter scenes and not yet in the heaviest (see [Status](#status)).
 
 > **This repository contains no game files, code or assets.** You need your own copy
 > of the game. The project is not affiliated with or endorsed by the game's developer
@@ -30,20 +37,52 @@ then for higher frame rates and a correct picture.
 
 ## Status
 
-*As of 2026-11-29.* Measured on one PC: Ryzen 9 9950X3D, 64 GB RAM, Radeon RX 9070 XT
-(16 GB), game on an internal NVMe drive, Series X profile (2560×1440 rendered, 3840×2160
-output), diag build, default settings.
+*As of 2026-12-05.* Measured on one PC: Ryzen 7 9800X3D, 32 GB RAM, Radeon RX 9070 XT
+(16 GB), game on an internal NVMe drive, a 60 Hz display. Release build, Series X
+profile, **hardware ray tracing on**, 2560×1440 rendered and shown without upscaling
+unless a row says otherwise, 60 fps cap. Each figure is the median of a 240 s run;
+runs of the same build differ by about ±1 fps.
+
+This describes the `rt-30fps` branch, where the work happens; `main` holds an older
+state of the code.
+
+| Scene | Settings | Frame rate | Frames over 50 ms |
+|---|---|---|---|
+| Chapter 3, standing | native 1440p | **30–31 fps** | 5–20 % |
+| Chapter 3, standing | FSR 4 Quality | **32.7 fps** | 2–4 % |
+| Chapter 3, walking | native 1440p | 32–33 fps | 10 % |
+| Chapter 3, walking | FSR 4 Quality with frame generation | 33 fps made, about 60 pictures a second shown | |
+| Chapter 3, standing | Series S profile | 32 fps | 0 % |
+| Vice City at night, by the night club (the heaviest scene), standing | native 1440p | **25–27 fps** | 26–37 % |
+| the same | FSR 4 Quality | 28.4 fps | 19 % |
+| the same, played by hand for 30 minutes | native 1440p | median 26.6 fps, slow stretches at 10–22 fps | |
 
 | | |
 |---|---|
-| Frame rate | **25–30 fps** while driving, capped at 30; dips in the busiest areas |
-| Frame time | The thread that prepares the title's work for the card (~25–35 ms) and the card itself (~85–95% busy) are now about equally the limit |
+| Target | 40–60 fps at 1440p with ray tracing, never under 30 fps, few frames over 50 ms, about 20 GB of RAM |
+| What limits it | In Chapter 3 the processor: about 400 ms of processor time per frame over all threads, 72 ms of it making descriptor tables for each draw. In the city the card: busy about 33 ms a frame at native 1440p |
+| Translator threads | 6 are faster than 10 or 12 on this 8-core processor (26.8 against 25 fps in the city); 4 are 1.5 fps slower but leave only 1–2 % of frames over 50 ms |
+| Ray tracing | Hardware ray tracing (DXR 1.1 ray queries) in place of the title's own builder and walk: about twice the frame rate of the software path |
+| FSR | FSR 4 or 3.1 upscaling, and frame generation: about 60 pictures a second shown from about 30 made |
+| Memory | Up to 30 GB committed after a long drive in the city (goal: about 20 GB of real RAM); the card's memory at 12.7 of 13.7 GB |
 | Streaming | No freezes; textures and models keep up at normal speeds and catch up quickly at high speed |
-| Graphics memory | ~80–90% of the budget Windows gives, with headroom kept on purpose |
-| Ray tracing (`-RayTracing`) | Works, ~15 fps; being optimised |
-| FSR | FSR 4 or 3.1 upscaling, and frame generation with the HUD kept out of it |
 | Shaders | Every shader the title uses translates |
 | Audio | Music, effects, TV and phone-call speakers, reverb |
+
+**Being built (December 2026):**
+
+- *Table lists.* Translated shaders read their views through a list of slots instead
+  of the title's own descriptor order, so the per-draw table work goes away (the
+  design of [larp](#credits)). The runtime side is built and its audit matches today's
+  path entry for entry; it is not yet cheaper and no shader reads lists yet.
+- Frame generation: a HUD-free picture, async compute, smoother pacing.
+- Memory: the streaming heap's size, tighter texture blocks, a budget for the card.
+- Card time: streamed geometry copied once to the card, and a split of our own steps.
+
+**Presets to start from** (launcher, see [The launcher](#the-launcher)): `walk-six`
+(native 1440p, 6 translator threads), `walk-four` (4 threads, fewest long frames),
+`walk-six-framegen` (FSR Quality with frame generation and the detailed stats
+overlay), `walk-series-s`.
 
 **Working well:** streaming without freezes, TV and phone audio, car lamps, lit
 interiors and outdoor lighting without ray tracing (a stand-in for the title's
@@ -51,8 +90,12 @@ traced indirect light), no popping objects, the intro movie playing as it should
 
 **Known issues:**
 
-- Frame rate is not yet a steady 30 everywhere.
-- Ray tracing costs about half the frame rate.
+- With ray tracing the frame rate is 30 fps or more only in the lighter scenes; the
+  city at night runs at 25–27 fps with dips below 20.
+- Long and short frames alternate (about 52 and 17 ms), which shows as judder without
+  frame generation.
+- Committed memory grows to about 30 GB in long sessions; with 32 GB of RAM a large
+  page file is needed.
 - A surface can still turn gray for a moment while its texture is swapped. Two fixes
   made this rarer (2026-11-29); not every cause is found.
 - In some sessions trees and props vanish for single frames. One fault behind it is
@@ -83,8 +126,8 @@ traced indirect light), no popping objects, the intro movie playing as it should
 1. **Get the code.**
 
    ```powershell
-   git clone https://github.com/ReTerryDavis/ReVIctory
-   cd ReVIctory
+   git clone https://codeberg.org/saka/vicity -b rt-30fps
+   cd vicity
    copy victory.example.toml victory.toml
    ```
 
@@ -339,9 +382,19 @@ Logs go to `victory-logs\` next to the game.
 
 ## The in-game overlay
 
-**`F3`** shows the HUD: frame rate, frame time (with the p90 and the longest), GPU busy,
-the submit thread's time, graphics memory (amber past the point where new textures stop, so above 93%
-by default), late command lists and, while there are any, pipelines being compiled.
+**`F3`** steps through the statistics in the top left: off, the fps counter, the
+detailed statistics, the full panel. A run starts with the one the launcher's
+statistics choice (or `VICTORY_HUD=off|counter|detail|panel`) names.
+
+- *Counter:* the frame rate.
+- *Detailed statistics:* frame rate with the rate shown on the display, frame time, the
+  1 % and 0.1 % lows, GPU busy, RAM, the card's memory against its budget, and where
+  the memory is (textures, targets, texture blocks' free space, ray tracing structures,
+  title buffer copies, descriptor heaps), with the count of pipelines.
+- *Panel:* frame rate, frame time (with the p90 and the longest), GPU busy, the submit
+  thread's time, graphics memory (amber past the point where new textures stop, so
+  above 93% by default), late command lists and, while there are any, pipelines being
+  compiled.
 
 **`F1`** opens the menu; `F1` or `Esc` closes it. While it is open the game gets no input
 and the cursor shows. `Q` and `E` change tabs. The panel at the right describes the
@@ -512,11 +565,19 @@ them gives the game more room.
 
 ## Ray tracing
 
-`-RayTracing` turns on the title's own ray-traced lighting, reflections and global
-illumination. The console's acceleration structures are rebuilt and traversed in the
-layer ([docs/fork-ray-tracing.md](docs/fork-ray-tracing.md),
-[docs/ray-tracing-cost.md](docs/ray-tracing-cost.md)). It currently halves the frame
-rate.
+There are two ways to run the title's ray-traced lighting, reflections and global
+illumination:
+
+- **Hardware ray tracing** (the launcher's ray tracing choice "hardware", or
+  `VICTORY_HW_RT=1`): the layer builds DXR 1.1 acceleration structures on the card
+  from the title's geometry and the translated shaders trace with ray queries. This is
+  what the figures under [Status](#status) were measured with: 25–33 fps at native
+  1440p on an RX 9070 XT, depending on the scene.
+- **The title's own structures** (`-RayTracing` alone): the console's acceleration
+  structures are rebuilt and walked by the translated shaders
+  ([docs/fork-ray-tracing.md](docs/fork-ray-tracing.md),
+  [docs/ray-tracing-cost.md](docs/ray-tracing-cost.md)). It runs at about half the frame
+  rate of the hardware path and is kept for comparison.
 
 Without it, a stand-in fills in the indirect light and reflections the title would
 trace (`VICTORY_AMBIENT`, `VICTORY_REFLECT_STANDIN`):
@@ -574,7 +635,8 @@ The layer loads the title's executable, answers its system calls (Xbox OS, Xbox 
 offline, DirectStorage, audio) and translates its graphics:
 
 - **Console D3D12.X becomes PC Direct3D 12** (`crates/victory-gpu`). The title's command
-  lists are written down on its own threads and translated by twelve threads of ours.
+  lists are written down on its own threads and translated by threads of ours (twelve by
+  default; six measured fastest on an 8-core processor).
   A submit thread joins the title's submissions, copies what the CPU changed in shared
   memory to the card, and brings back what shaders wrote.
 - **RDNA 2 shaders become DXIL** (`crates/victory-shader`), ahead of time and into a
@@ -629,7 +691,28 @@ commits taken from elsewhere name the commit and its author.
 - **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same title
   behaves under another layer; no code of it is here.
-- This fork's changes were made with [Claude Code](https://claude.com/claude-code).
+- **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** and the
+  people behind its pull requests: the tree this one was forked from; fixes are still
+  taken from it (the console-instruction race, the upload scan, the pipeline library
+  per adapter, the in-place copy fix, the present release).
+
+**Projects this one learned from.** Their code is not all here, but their ideas and
+measurements shaped the work:
+
+- **larp** (the "CNF" build) and its AMD forks,
+  **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** and
+  **[iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd)** (GPL-3.0-or-later):
+  the table-list descriptor design, classing the title's buffers at their creation
+  call, the frame-rate setting, the detailed statistics panel; the forks' AMD fixes
+  were read for what applies to RDNA 4.
+- **[lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)** and its
+  contributors: memory work, the sweep that runs behind flights, FSR on the Series S
+  profile, and many measurements on AMD cards.
+- **[eikkapine/jaxe](https://github.com/eikkapine/jaxe)**: compared against on the same
+  PC, scene by scene.
+- **mandy**, another line of the same family: read for comparison.
+
+This fork's changes were made with [Claude Code](https://claude.com/claude-code).
 
 ## License
 

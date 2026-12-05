@@ -29,6 +29,19 @@ const BASE: Set = &[
 const SAFE: Set = &[("VICTORY_UNDER_WIDE", "0"), ("VICTORY_LAND_ECHO", "0")];
 const NOT_SAFE: Set = &[("VICTORY_THIN", "1"), ("VICTORY_JOIN_PARTS", "8"), ("VICTORY_UPLOAD_AHEAD", "1")];
 const RAY_TRACING: Set = &[("VICTORY_BVH_BUILDER", "1")];
+/// Hardware ray tracing as hand play has it (`D:\victory-runs\play-mission.ps1
+/// -Rt hw`, play.ps1 `-HwRtFull`): the card's ray tracing in place of the
+/// title's builder, the three memory switches measured with it, and the two
+/// forward switches every hand-played run has. The adapter pin is its own
+/// choice ([`Choices::adapter`]).
+pub(super) const HW_RT: Set = &[
+    ("VICTORY_HW_RT", "1"),
+    ("VICTORY_POOL_GIVE_BACK", "2"),
+    ("VICTORY_ALLOCATOR_POOL", "1"),
+    ("VICTORY_DSTORAGE_IO", "direct"),
+    ("VICTORY_PLACED_FORWARD", "1"),
+    ("VICTORY_CARD_STEPS_FORWARD", "1"),
+];
 const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
 const SKIP_INTRO: Set = &[("VICTORY_SKIP_BINK", "intro")];
 const DUALSENSE: Set = &[("VICTORY_DUALSENSE", "1")];
@@ -89,6 +102,9 @@ const DRED: &str = "VICTORY_D3D12_DRED";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Choices {
     pub exe: String,
+    /// The runtime build that runs the game (and prepares its shaders): a
+    /// `victory*.exe`; empty for this executable.
+    pub victory: String,
     /// An index of [`PROFILES`].
     pub fsr: usize,
     /// An index of [`OUTPUTS`]: the PC FSR upscaler's output (with a
@@ -102,7 +118,15 @@ pub(super) struct Choices {
     pub cap: String,
     pub series_s: bool,
     pub borderless: bool,
-    pub ray_tracing: bool,
+    /// An index of [`RT_MODES`]: off, the title's own (`VICTORY_BVH_BUILDER`)
+    /// or the card's ([`HW_RT`]).
+    pub rt: u8,
+    /// `VICTORY_HW_RT_BLAS_MB` with hardware ray tracing (the memory for its
+    /// geometry); empty for the runtime's own.
+    pub blas_mb: String,
+    /// `VICTORY_D3D12_ADAPTER` (part of a name, or an index); empty for the
+    /// layer's own pick.
+    pub adapter: String,
     pub fast: bool,
     pub stream: bool,
     pub soft: bool,
@@ -117,8 +141,20 @@ pub(super) struct Choices {
     /// The PS5 build's pad effects ([`PADS`]): 0 = off, 1 = DualSense
     /// (`VICTORY_DUALSENSE`), 2 = DualShock 4 light bar (`VICTORY_DUALSHOCK`).
     pub pad: u8,
-    /// Shaders translated and used pipelines warmed before each start.
-    pub prepare: bool,
+    /// An index of [`PREPARES`]: what is done before each start, with the
+    /// runtime build and the settings of the run.
+    pub prepare: u8,
+    /// Everything the pad, keyboard and mouse give the game written to a
+    /// file in [`Choices::rec_dir`] (`VICTORY_INPUT_RECORD`).
+    pub record: bool,
+    /// Where recordings go; empty for `%LOCALAPPDATA%\revictory\rec`.
+    pub rec_dir: String,
+    /// The folder of the measurement scripts' marker files (`build-ok`,
+    /// `stop`, `user-playing`); empty: none are looked at or made.
+    pub coordination_dir: String,
+    /// Refuse to start where the rendering adapter does not own the
+    /// desktop's primary output.
+    pub display_check: bool,
     /// `NAME=value` settings with `;` between them, over all others.
     pub extra: String,
 }
@@ -137,16 +173,37 @@ pub(super) const OUTPUTS: [(&str, &str); 2] =
 pub(super) const CAPS: [(&str, &str); 4] =
     [("33.333", "30 fps"), ("25.000", "40 fps"), ("16.667", "60 fps"), ("0.000", "Uncapped")];
 pub(super) const INPLACE_MODES: [&str; 3] = ["Off", "Windows (1)", "Windows + Buffers (2)"];
+/// Saved keys and labels of the ray tracing modes.
+pub(super) const RT_MODES: [(&str, &str); 3] =
+    [("off", "Off"), ("title", "The game's own (on the processor)"), ("hardware", "Hardware (the card's)")];
+/// Saved keys and labels of what is done before each start (`1` was the
+/// only one before the warm alone came).
+pub(super) const PREPARES: [(&str, &str); 3] =
+    [("0", "Nothing"), ("warm", "Warm the pipelines used"), ("1", "Translate shaders, then warm")];
 /// Saved keys and display labels for the PlayStation pad effects.
 pub(super) const PADS: [(&str, &str); 3] =
     [("off", "Off"), ("dualsense", "DualSense"), ("dualshock", "DualShock 4")];
 /// Saved keys and display labels for the CPU-scaled worker thread stepper.
-pub(super) const THREAD_PROFILES: [(&str, &str); 5] = [
+/// The last is play.ps1's: `-Fast`'s 12 list threads, the copy threads left
+/// to the runtime.
+pub(super) const THREAD_PROFILES: [(&str, &str); 6] = [
     ("auto", "Auto"),
     ("low", "Low"),
     ("medium", "Medium"),
     ("high", "High"),
     ("max", "Max"),
+    ("script", "As play.ps1"),
+];
+/// Of [`THREAD_PROFILES`]: play.ps1's.
+pub(super) const SCRIPT_THREADS: usize = 5;
+/// The keys of the launcher's own file and of the menu's it shares, which
+/// a preset may name too (with `name`, `note` and the short forms `cap` and
+/// `ray_tracing`).
+pub(super) const KEYS: [&str; 32] = [
+    "exe", "victory", "framegen_3", "series_s", "borderless", "rt", "hw_rt_blas_mb", "adapter", "fast", "stream",
+    "soft", "gpu_opt", "inplace", "threads", "log", "skip_intro", "pad", "prepare", "record", "rec_dir",
+    "coordination_dir", "display_check", "output", "extra", "fsr_profile", "fsr_version", "fsr_framegen",
+    "frame_interval_ms", "name", "note", "cap", "ray_tracing",
 ];
 
 /// Logical CPU count used to auto-scale worker threads.
@@ -175,6 +232,7 @@ impl Default for Choices {
     fn default() -> Self {
         Choices {
             exe: String::new(),
+            victory: String::new(),
             fsr: 0,
             output: 0,
             fsr4: true,
@@ -183,7 +241,9 @@ impl Default for Choices {
             cap: CAPS[0].0.into(),
             series_s: false,
             borderless: false,
-            ray_tracing: false,
+            rt: 0,
+            blas_mb: String::new(),
+            adapter: String::new(),
             fast: true,
             stream: true,
             soft: true,
@@ -193,10 +253,31 @@ impl Default for Choices {
             log: true,
             skip_intro: false,
             pad: 0,
-            prepare: false,
+            prepare: 0,
+            record: false,
+            rec_dir: String::new(),
+            coordination_dir: String::new(),
+            display_check: true,
             extra: String::new(),
         }
     }
+}
+
+/// A frame cap as a preset may write it: `30`, `40`, `60`, `0`/`off`, or
+/// milliseconds as `VICTORY_FRAME_INTERVAL_MS` takes them (with a point).
+fn cap_of(v: &str) -> Option<String> {
+    let v = v.trim().to_ascii_lowercase();
+    Some(match v.as_str() {
+        "0" | "off" | "uncapped" | "none" => "0.000".into(),
+        "30" => "33.333".into(),
+        "40" => "25.000".into(),
+        "60" => "16.667".into(),
+        _ if v.contains('.') && v.parse::<f64>().is_ok() => v,
+        _ => match v.parse::<f64>() {
+            Ok(fps) if fps > 0.0 => format!("{:.3}", 1000.0 / fps),
+            _ => return None,
+        },
+    })
 }
 
 /// `key=value` lines.
@@ -223,12 +304,24 @@ impl Choices {
         let (own, menu) = (lines(own), lines(menu));
         let mut c = Choices::default();
         let on = |key: &str, unset: bool| own.get(key).map_or(unset, |v| v == "1");
-        c.exe = own.get("exe").cloned().unwrap_or_default();
-        c.extra = own.get("extra").cloned().unwrap_or_default();
+        let text = |key: &str| own.get(key).cloned().unwrap_or_default();
+        c.exe = text("exe");
+        c.victory = text("victory");
+        c.extra = text("extra");
+        c.blas_mb = text("hw_rt_blas_mb");
+        c.adapter = text("adapter");
+        c.rec_dir = text("rec_dir");
+        c.coordination_dir = text("coordination_dir");
         c.framegen_3 = on("framegen_3", c.framegen_3);
         c.series_s = on("series_s", c.series_s);
         c.borderless = on("borderless", c.borderless);
-        c.ray_tracing = on("ray_tracing", c.ray_tracing);
+        // (`ray_tracing=1`: the title's own, as the launcher kept it before
+        // the modes.)
+        match own.get("rt").and_then(|key| RT_MODES.iter().position(|(k, _)| k == key)) {
+            Some(pos) => c.rt = pos as u8,
+            None if on("ray_tracing", false) => c.rt = 1,
+            None => {}
+        }
         c.fast = on("fast", c.fast);
         c.stream = on("stream", c.stream);
         c.soft = on("soft", c.soft);
@@ -246,7 +339,11 @@ impl Choices {
         if let Some(pos) = own.get("pad").and_then(|key| PADS.iter().position(|(k, _)| k == key)) {
             c.pad = pos as u8;
         }
-        c.prepare = on("prepare", c.prepare);
+        if let Some(pos) = own.get("prepare").and_then(|key| PREPARES.iter().position(|(k, _)| k == key)) {
+            c.prepare = pos as u8;
+        }
+        c.record = on("record", c.record);
+        c.display_check = on("display_check", c.display_check);
         if let Some(output) = own.get("output")
             && let Some(pos) = OUTPUTS.iter().position(|(k, _)| k == output)
         {
@@ -260,6 +357,10 @@ impl Choices {
         if let Some(cap) = menu.get("frame_interval_ms").filter(|v| v.parse::<f64>().is_ok()) {
             c.cap = cap.clone();
         }
+        // A preset's short form (`cap=30`), over the menu's.
+        if let Some(cap) = own.get("cap").and_then(|v| cap_of(v)) {
+            c.cap = cap;
+        }
         c
     }
 
@@ -271,10 +372,13 @@ impl Choices {
         let pad = PADS.get(usize::from(self.pad)).map_or("off", |(k, _)| *k);
         let all = [
             ("exe", self.exe.as_str()),
+            ("victory", self.victory.as_str()),
             ("framegen_3", bit(self.framegen_3)),
             ("series_s", bit(self.series_s)),
             ("borderless", bit(self.borderless)),
-            ("ray_tracing", bit(self.ray_tracing)),
+            ("rt", RT_MODES.get(usize::from(self.rt)).map_or("off", |(k, _)| *k)),
+            ("hw_rt_blas_mb", self.blas_mb.as_str()),
+            ("adapter", self.adapter.as_str()),
             ("fast", bit(self.fast)),
             ("stream", bit(self.stream)),
             ("soft", bit(self.soft)),
@@ -284,9 +388,13 @@ impl Choices {
             ("log", bit(self.log)),
             ("skip_intro", bit(self.skip_intro)),
             ("pad", pad),
-            ("prepare", bit(self.prepare)),
+            ("prepare", PREPARES.get(usize::from(self.prepare)).map_or("0", |(k, _)| *k)),
+            ("record", bit(self.record)),
+            ("rec_dir", self.rec_dir.as_str()),
+            ("coordination_dir", self.coordination_dir.as_str()),
+            ("display_check", bit(self.display_check)),
             ("output", OUTPUTS.get(self.output).map_or(OUTPUTS[0].0, |(k, _)| *k)),
-            ("extra", self.extra.as_str()),
+            ("extra", &one_line(&self.extra)),
         ];
         all.iter().map(|(k, v)| format!("{k}={}\n", v.replace(['\r', '\n'], " "))).collect()
     }
@@ -306,8 +414,10 @@ impl Choices {
         put(BASE);
         // (The safe mode of play.ps1 is all three of these off.)
         put(if self.safe() { SAFE } else { NOT_SAFE });
-        if self.ray_tracing {
-            put(RAY_TRACING);
+        match self.rt {
+            1 => put(RAY_TRACING),
+            2 => put(HW_RT),
+            _ => {}
         }
         if self.borderless {
             put(BORDERLESS);
@@ -343,10 +453,17 @@ impl Choices {
             out.remove("VICTORY_CARD_BUFFERS_MIN_MB");
         }
         let mut set = |k: &str, v: &str| out.insert(k.to_owned(), v.to_owned());
-        if self.fast {
+        // (play.ps1's threads: FAST's 12 list threads as they are.)
+        if self.fast && self.threads != SCRIPT_THREADS {
             let (thin, wide) = thread_counts(self.threads);
             set("VICTORY_THIN_THREADS", &thin.to_string());
             set("VICTORY_WIDE_THREADS", &wide.to_string());
+        }
+        if self.rt == 2 && let Some(mb) = self.blas_mb.trim().parse::<u32>().ok().filter(|&mb| mb > 0) {
+            set("VICTORY_HW_RT_BLAS_MB", &mb.to_string());
+        }
+        if !self.adapter.trim().is_empty() {
+            set("VICTORY_D3D12_ADAPTER", self.adapter.trim());
         }
         if self.inplace > 0 {
             set("VICTORY_INPLACE", &self.inplace.min(2).to_string());
@@ -390,6 +507,12 @@ pub(super) fn write_controls(path: &Path, c: &Controls) -> std::io::Result<()> {
     std::fs::write(path, c.write_into(&old))
 }
 
+/// The settings typed in, one a line or with `;` between them, as one line
+/// (`NAME=value; NAME=value`) for the launcher's file.
+pub(super) fn one_line(text: &str) -> String {
+    text.split([';', '\n']).map(str::trim).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("; ")
+}
+
 /// The settings typed in: `VICTORY_` names only, the rest is left out.
 pub(super) fn extra(text: &str) -> BTreeMap<String, String> {
     text.split([';', '\n'])
@@ -422,17 +545,14 @@ mod tests {
     #[test]
     fn the_settings_are_those_of_the_script() {
         let mut ours: std::collections::BTreeSet<(String, String)> = [
-            BASE, SAFE, NOT_SAFE, RAY_TRACING, BORDERLESS, SKIP_INTRO, DUALSENSE, DUALSHOCK, FRAMEGEN, FAST, FAST_SOFT, GPU_OPT, CBV, STREAM, SOFT, MEMORY,
-            TEARING,
+            BASE, SAFE, NOT_SAFE, RAY_TRACING, HW_RT, BORDERLESS, SKIP_INTRO, DUALSENSE, DUALSHOCK, FRAMEGEN, FAST, FAST_SOFT, GPU_OPT, CBV, STREAM,
+            SOFT, MEMORY, TEARING,
         ]
         .iter()
         .flat_map(|set| set.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())))
         .collect();
         ours.insert((DRED.into(), "light".into()));
         ours.insert((DRED.into(), "faults".into()));
-        // (Hardware ray tracing: play.ps1 -HwRt only, the launcher has no
-        // choice for it.)
-        ours.insert(("VICTORY_HW_RT".into(), "1".into()));
         assert_eq!(ours, script());
     }
 
@@ -440,6 +560,7 @@ mod tests {
     fn what_is_chosen_is_kept() {
         let c = Choices {
             exe: r"C:\a b\game.exe".into(),
+            victory: r"D:\builds\victory-plain.exe".into(),
             fsr: 2,
             output: 1,
             fsr4: false,
@@ -448,7 +569,9 @@ mod tests {
             cap: "16.667".into(),
             series_s: true,
             borderless: true,
-            ray_tracing: true,
+            rt: 2,
+            blas_mb: "1200".into(),
+            adapter: "RX 9070".into(),
             fast: false,
             stream: false,
             soft: false,
@@ -458,7 +581,11 @@ mod tests {
             log: false,
             skip_intro: true,
             pad: 2,
-            prepare: true,
+            prepare: 1,
+            record: true,
+            rec_dir: r"D:\victory-runs\rec".into(),
+            coordination_dir: r"D:\victory-runs".into(),
+            display_check: false,
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),
         };
         let menu = c.menu("cheats=1\nfsr_profile=quality\n");
@@ -567,5 +694,67 @@ mod tests {
         assert_eq!(s["VICTORY_RELAY"], "1");
         assert!(s.keys().all(|k| k.starts_with("VICTORY_")));
         assert_eq!(extra(&typed.extra).len(), 1);
+    }
+
+    #[test]
+    fn hardware_ray_tracing_is_that_of_hand_play() {
+        // What D:\victory-runs\play-mission.ps1 -Rt hw hands play.ps1 beside
+        // the picture and the frame cap (its -More), the adapter pin aside.
+        let mission: std::collections::BTreeSet<(&str, &str)> = [
+            ("VICTORY_HW_RT", "1"),
+            ("VICTORY_POOL_GIVE_BACK", "2"),
+            ("VICTORY_ALLOCATOR_POOL", "1"),
+            ("VICTORY_DSTORAGE_IO", "direct"),
+            ("VICTORY_PLACED_FORWARD", "1"),
+            ("VICTORY_CARD_STEPS_FORWARD", "1"),
+        ]
+        .into();
+        assert_eq!(HW_RT.iter().copied().collect::<std::collections::BTreeSet<_>>(), mission);
+        // play.ps1 -HwRtFull sets the same, in its block.
+        let text = include_str!("../../../../scripts/play.ps1");
+        let block = text.split("if ($HwRtFull) {").nth(1).and_then(|b| b.split('}').next()).expect("the -HwRtFull block");
+        for (k, v) in HW_RT.iter().filter(|(k, _)| *k != "VICTORY_HW_RT") {
+            assert!(block.contains(&format!("$settings.{k} = '{v}'")), "{k}={v} not in play.ps1 -HwRtFull");
+        }
+        assert!(text.contains("if ($HwRt -or $HwRtFull) { $settings.VICTORY_HW_RT = '1' }"));
+        // The hardware mode is all of it, with the budget and the pin; the
+        // title's builder is not set; off is none of it.
+        let hw = Choices { rt: 2, blas_mb: "1200".into(), adapter: " RX 9070 ".into(), ..Choices::default() }.settings(false);
+        for (k, v) in HW_RT {
+            assert_eq!(hw[*k], *v, "{k}");
+        }
+        assert_eq!((hw["VICTORY_HW_RT_BLAS_MB"].as_str(), hw["VICTORY_D3D12_ADAPTER"].as_str()), ("1200", "RX 9070"));
+        assert!(!hw.contains_key("VICTORY_BVH_BUILDER"));
+        let off = Choices::default().settings(false);
+        assert!(HW_RT.iter().all(|(k, _)| !off.contains_key(*k)) && !off.contains_key("VICTORY_D3D12_ADAPTER"));
+        // A budget is only with the hardware mode, and only a number.
+        let title = Choices { rt: 1, blas_mb: "1200".into(), ..Choices::default() }.settings(false);
+        assert_eq!(title["VICTORY_BVH_BUILDER"], "1");
+        assert!(!title.contains_key("VICTORY_HW_RT_BLAS_MB") && !title.contains_key("VICTORY_HW_RT"));
+        let junk = Choices { rt: 2, blas_mb: "lots".into(), ..Choices::default() }.settings(false);
+        assert!(!junk.contains_key("VICTORY_HW_RT_BLAS_MB"));
+    }
+
+    #[test]
+    fn short_forms_and_old_keys_are_read() {
+        let cap = |v: &str| Choices::read(&format!("cap={v}\n"), "frame_interval_ms=25.000\n").cap;
+        assert_eq!([cap("30"), cap("40"), cap("60"), cap("off"), cap("0"), cap("50"), cap("20.5")], [
+            "33.333", "25.000", "16.667", "0.000", "0.000", "20.000", "20.5"
+        ]);
+        // Nothing understood: the menu's.
+        assert_eq!(cap("fast"), "25.000");
+        // Before the modes and the warm alone: ray_tracing=1, prepare=1.
+        let old = Choices::read("ray_tracing=1\nprepare=1\n", "");
+        assert_eq!((old.rt, old.prepare), (1, 2));
+        assert_eq!(Choices::read("ray_tracing=1\nrt=hardware\nprepare=warm\n", "").rt, 2);
+        assert_eq!(Choices::read("prepare=warm\n", "").prepare, 1);
+        // play.ps1's threads: its 12 list threads, the copy threads the runtime's.
+        let script = Choices { threads: SCRIPT_THREADS, ..Choices::default() };
+        assert_eq!(Choices::read(&script.own(), "").threads, SCRIPT_THREADS);
+        let s = script.settings(false);
+        assert_eq!(s["VICTORY_THIN_THREADS"], "12");
+        assert!(!s.contains_key("VICTORY_WIDE_THREADS"));
+        // The extra settings, typed one a line, kept on one.
+        assert_eq!(one_line(" VICTORY_A=1\r\n\nVICTORY_B=2 ;VICTORY_C=3\n"), "VICTORY_A=1; VICTORY_B=2; VICTORY_C=3");
     }
 }

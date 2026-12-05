@@ -275,6 +275,24 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The launcher's window (what `victory` without arguments shows), with
+    /// a preset chosen; or a preset started at once, or printed.
+    #[cfg(windows)]
+    Launcher {
+        /// A preset: its name (a file in %LOCALAPPDATA%\revictory\presets,
+        /// with or without .txt, or the `name=` of one there) or a file's
+        /// path.
+        #[arg(long)]
+        preset: Option<String>,
+        /// Start it at once, as the Start button does (the window shows the
+        /// progress and the checks as usual).
+        #[arg(long)]
+        start: bool,
+        /// Print the runtime build, its arguments and every VICTORY_
+        /// setting the game would get, sorted, and exit.
+        #[arg(long, conflicts_with = "start")]
+        print: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -399,6 +417,8 @@ fn main() -> Result<()> {
         }
         #[cfg(windows)]
         Command::Adapters { json } => adapters::run(json),
+        #[cfg(windows)]
+        Command::Launcher { preset, start, print } => launcher::command(preset, start, print),
     }
 }
 

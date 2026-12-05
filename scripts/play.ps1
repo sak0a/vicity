@@ -12,6 +12,10 @@
 #               beside the title's builder (VICTORY_BVH_BUILDER=1 as well: both kinds of structure built, loops
 #               not lifted keep their software walk; more card memory, for comparing). The log's "hardware RT
 #               (VICTORY_HW_RT=1): on" line says which mode runs.
+# -HwRtFull     -HwRt as hand play has it (D:\victory-runs\play-mission.ps1 -Rt hw, the launcher's
+#               "Hardware" ray tracing): with the memory switches measured with it (VICTORY_POOL_GIVE_BACK=2,
+#               VICTORY_ALLOCATOR_POOL=1, VICTORY_DSTORAGE_IO=direct) and VICTORY_PLACED_FORWARD=1,
+#               VICTORY_CARD_STEPS_FORWARD=1. Pin the adapter with -More @{VICTORY_D3D12_ADAPTER='RX 9070'}.
 # -Fsr3         AMD's PC FidelityFX upscaler, FSR 3.1, in place of the title's console one (nativeaa 3840x2160
 #               (also 'native': no upscaling, FSR's anti-aliasing only), quality 2560x1440, balanced 2258x1270 or
 #               performance 1920x1080 in, 3840x2160 out, the title's own output size; with -Output 2560x1440:
@@ -167,6 +171,7 @@ param(
     [switch]$Safe,
     [switch]$RayTracing,
     [switch]$HwRt,
+    [switch]$HwRtFull,
     [ValidateSet('nativeaa', 'native', 'quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('nativeaa', 'native', 'quality', 'balanced', 'performance')][string]$Fsr3,
     [ValidateSet('3', '3.1', '4')][string]$FsrVersion = '3',
@@ -237,7 +242,11 @@ if ($Safe) {
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 # (Hardware ray tracing: in place of the title's builder, or beside it with -RayTracing.)
-if ($HwRt) { $settings.VICTORY_HW_RT = '1' }
+if ($HwRt -or $HwRtFull) { $settings.VICTORY_HW_RT = '1' }
+if ($HwRtFull) {
+    $settings.VICTORY_POOL_GIVE_BACK = '2'; $settings.VICTORY_ALLOCATOR_POOL = '1'; $settings.VICTORY_DSTORAGE_IO = 'direct'
+    $settings.VICTORY_PLACED_FORWARD = '1'; $settings.VICTORY_CARD_STEPS_FORWARD = '1'
+}
 if ($Fsr3) {
     if ($Fsr4K -and $Fsr4K -ne $Fsr3) { Write-Host "-Fsr3 ${Fsr3} and -Fsr4K ${Fsr4K}: give one profile."; exit 1 }
     $Fsr4K = $Fsr3; $FsrVersion = '3'
@@ -301,7 +310,7 @@ if ($GpuOpt) {
     $settings.VICTORY_LEGACY_MUL = 'data'; $settings.VICTORY_SUBMIT_PREP = 'full'
 }
 if ($Log) {
-    $name = 'play-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Cbv) { '-cbv' } elseif ($Fast) { '-fast' } else { '' }) + $(if ($SoftPages) { '-softpages' } else { '' }) + $(if ($HwRt) { '-hwrt' } else { '' }) + '.log'
+    $name = 'play-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + $(if ($Cbv) { '-cbv' } elseif ($Fast) { '-fast' } else { '' }) + $(if ($SoftPages) { '-softpages' } else { '' }) + $(if ($HwRt -or $HwRtFull) { '-hwrt' } else { '' }) + '.log'
     $settings.VICTORY_LOG_FILE = Join-Path $env:LOCALAPPDATA "revictory\logs\$name"
     Write-Host "Log: $($settings.VICTORY_LOG_FILE)"
 }

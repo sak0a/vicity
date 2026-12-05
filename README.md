@@ -136,25 +136,50 @@ about 30 GB of memory, so make sure no earlier copy of `victory.exe` is still ru
 
 `victory.exe` started without arguments opens a window that does what `scripts\play.ps1`
 does, with the same settings (a test keeps the two alike). What is under the pointer is
-explained at the bottom; `Enter` plays, `Esc` closes.
+explained at the bottom; `Enter` starts, `Tab` and `Space` go through a tab, `Q`/`E`
+change tabs, `Esc` closes.
 
-| Part | What is in it |
+| Tab | What is in it |
 |---|---|
-| **Game** | Where the game is. Found by itself if `victory.exe` is in its folder |
-| **Picture** | Upscaler and profile, FSR version, frame generation and which FSR makes it, frame cap, Series X or S, borderless, ray tracing, FSR output (4K or 1440p) |
-| **Performance** | The fast renderer, larger streaming limits and software page table (all recommended), the log |
-| **Safe settings**, **Defaults** | The first thing to try when something is wrong; everything as recommended |
-| **Translate**, **Warm used**, **Warm all** | Shaders and pipelines ahead of time, in a window of their own. **Translate and warm before playing** does the first two before every start |
-| **More** | Any other setting, `VICTORY_NAME=value` with `;` between several. These win over the rest |
+| **Play** | The preset (or your own settings) with its note, what will run (click a line to change it), the checks before a start (display, build marker, measurement runs, shader cache, game), the last run (how long, median fps from its log, the log) and why a start was refused |
+| **Picture** | Upscaler and profile, FSR version and output (4K or 1440p), frame generation and which FSR makes it, frame cap (30/40/60/uncapped), ray tracing (off, the game's own, hardware), borderless, Series X or S |
 | **Controls** | Keyboard and mouse ([Controls](#controls)): click a row, then press a key or mouse button for it (right-click a row to add an extra key, middle-click to put its default back; `Esc` cancels, `Delete` keeps only the first key), mouse sensitivity, invert Y, mouse look, **Reset controls**. Saved at once |
 | **PS5 PAD** | A DualSense or DualShock 4 ([PlayStation controllers](#playstation-controllers)): what each button does, the keyboard's keys for the same, and **Pad effects** (the PS5 build's adaptive triggers, light bar and haptics) |
-| **Logs** | Opens `%LOCALAPPDATA%\revictory\logs`. What the game's process printed is in `launcher-output.txt` there |
+| **Game & Tools** | Where the game is (found by itself if `victory.exe` is in its folder), what is done before each start (nothing, warm the pipelines used, or translate and warm), skip intro, record inputs; **Translate**, **Warm used**, **Warm all**; the logs, recordings and presets folders |
+| **Advanced** | The fast renderer, streaming limits, software page table, extra GPU optimizations, in-place memory, worker threads (**As play.ps1** keeps its 12), the log, **Safe settings**, **Restore defaults**; the runtime build (`victory*.exe` next to the launcher or the game, or a path), the hardware ray tracing geometry budget, the rendering adapter, the display check, the coordination and recordings folders, extra settings (`VICTORY_NAME=value`, one a line; these win over the rest), **Save as preset** |
 
 The window hides while the game runs and comes back with its exit code. The FSR profile
 and version, frame generation and the cap are shared with the menu in the game (`F1`);
 the rest is kept in `%LOCALAPPDATA%\revictory\launcher.txt`. All other commands
 (`victory run`, `shaders`, `warm`, ...) work as before. Settings left over in the
 environment are not passed on, as with the script.
+
+**Hardware ray tracing** is what `play-mission.ps1 -Rt hw` (and `play.ps1 -HwRtFull`)
+sets: `VICTORY_HW_RT=1` with `VICTORY_POOL_GIVE_BACK=2`, `VICTORY_ALLOCATOR_POOL=1`,
+`VICTORY_DSTORAGE_IO=direct`, `VICTORY_PLACED_FORWARD=1`, `VICTORY_CARD_STEPS_FORWARD=1`.
+The **display check** refuses a start where the adapter that renders does not own the
+desktop's main screen (a run like that froze a PC); **Start anyway** passes over it after
+one more question. With a **coordination folder** (the measurement scripts', e.g.
+`D:\victory-runs`) a start is refused while `build-ok` is there, makes `stop` and waits
+(with Cancel) while a game or measurement process runs, and holds `user-playing` until
+the game has ended.
+
+**Presets** are `key=value` files in `%LOCALAPPDATA%\revictory\presets` (`*.txt`): any key
+of `launcher.txt` and the menu's (`fsr_profile`, `fsr_version`, `fsr_framegen`,
+`frame_interval_ms`, or `cap=30|40|60|off`), with `name=` and `note=`. A key a preset does
+not name takes the default, not what the launcher has; where the game is stays yours
+unless it names `exe`. Keys the launcher does not know are reported and left out.
+Changing something after choosing a preset applies to that start only and is shown as a
+change; the preset's file and your own settings stay as they are.
+
+```
+victory launcher --preset walk-hw            # the window, with the preset chosen
+victory launcher --preset walk-hw --start    # ... and started at once (checks as usual)
+victory launcher --preset walk-hw --print    # the runtime, its arguments and every VICTORY_ setting, sorted
+```
+
+`--preset` takes a file's path, a file in the presets folder (with or without `.txt`) or
+a preset's `name=`.
 
 ## Controls
 
@@ -285,7 +310,7 @@ DualShock 4). That tab also draws the pad with what each button does on foot and
 keyboard's keys for the same (a click on a row changes them on the Controls tab). The
 touchpad's click opens the map like Create; the PS and mute buttons do nothing. The
 launcher passes only its own settings to the game, so the other settings below go in its
-launch overrides, not in the shell.
+extra settings (Advanced tab), not in the shell.
 
 | Setting | What it does |
 |---|---|

@@ -31,6 +31,8 @@ const NOT_SAFE: Set = &[("VICTORY_THIN", "1"), ("VICTORY_JOIN_PARTS", "8"), ("VI
 const RAY_TRACING: Set = &[("VICTORY_BVH_BUILDER", "1")];
 const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
 const SKIP_INTRO: Set = &[("VICTORY_SKIP_BINK", "intro")];
+const DUALSENSE: Set = &[("VICTORY_DUALSENSE", "1")];
+const DUALSHOCK: Set = &[("VICTORY_DUALSHOCK", "1")];
 const FRAMEGEN: Set = &[("VICTORY_FSR_FRAMEGEN", "1")];
 const FAST: Set = &[
     ("VICTORY_PORT_GUARD", "1"),
@@ -112,6 +114,9 @@ pub(super) struct Choices {
     pub log: bool,
     /// Skip only the game's 4K startup intro movie (leaves in-game cutscenes intact).
     pub skip_intro: bool,
+    /// The PS5 build's pad effects ([`PADS`]): 0 = off, 1 = DualSense
+    /// (`VICTORY_DUALSENSE`), 2 = DualShock 4 light bar (`VICTORY_DUALSHOCK`).
+    pub pad: u8,
     /// Shaders translated and used pipelines warmed before each start.
     pub prepare: bool,
     /// `NAME=value` settings with `;` between them, over all others.
@@ -132,6 +137,9 @@ pub(super) const OUTPUTS: [(&str, &str); 2] =
 pub(super) const CAPS: [(&str, &str); 4] =
     [("33.333", "30 fps"), ("25.000", "40 fps"), ("16.667", "60 fps"), ("0.000", "Uncapped")];
 pub(super) const INPLACE_MODES: [&str; 3] = ["Off", "Windows (1)", "Windows + Buffers (2)"];
+/// Saved keys and display labels for the PlayStation pad effects.
+pub(super) const PADS: [(&str, &str); 3] =
+    [("off", "Off"), ("dualsense", "DualSense"), ("dualshock", "DualShock 4")];
 /// Saved keys and display labels for the CPU-scaled worker thread stepper.
 pub(super) const THREAD_PROFILES: [(&str, &str); 5] = [
     ("auto", "Auto"),
@@ -184,6 +192,7 @@ impl Default for Choices {
             threads: 0,
             log: true,
             skip_intro: false,
+            pad: 0,
             prepare: false,
             extra: String::new(),
         }
@@ -234,6 +243,9 @@ impl Choices {
         }
         c.log = on("log", c.log);
         c.skip_intro = on("skip_intro", c.skip_intro);
+        if let Some(pos) = own.get("pad").and_then(|key| PADS.iter().position(|(k, _)| k == key)) {
+            c.pad = pos as u8;
+        }
         c.prepare = on("prepare", c.prepare);
         if let Some(output) = own.get("output")
             && let Some(pos) = OUTPUTS.iter().position(|(k, _)| k == output)
@@ -256,6 +268,7 @@ impl Choices {
         let bit = |b: bool| if b { "1" } else { "0" };
         let inplace = self.inplace.min(2).to_string();
         let threads = THREAD_PROFILES.get(self.threads).map_or("auto", |(k, _)| *k);
+        let pad = PADS.get(usize::from(self.pad)).map_or("off", |(k, _)| *k);
         let all = [
             ("exe", self.exe.as_str()),
             ("framegen_3", bit(self.framegen_3)),
@@ -270,6 +283,7 @@ impl Choices {
             ("threads", threads),
             ("log", bit(self.log)),
             ("skip_intro", bit(self.skip_intro)),
+            ("pad", pad),
             ("prepare", bit(self.prepare)),
             ("output", OUTPUTS.get(self.output).map_or(OUTPUTS[0].0, |(k, _)| *k)),
             ("extra", self.extra.as_str()),
@@ -300,6 +314,11 @@ impl Choices {
         }
         if self.skip_intro {
             put(SKIP_INTRO);
+        }
+        match self.pad {
+            1 => put(DUALSENSE),
+            2 => put(DUALSHOCK),
+            _ => {}
         }
         if self.fast {
             put(FAST);
@@ -403,7 +422,7 @@ mod tests {
     #[test]
     fn the_settings_are_those_of_the_script() {
         let mut ours: std::collections::BTreeSet<(String, String)> = [
-            BASE, SAFE, NOT_SAFE, RAY_TRACING, BORDERLESS, SKIP_INTRO, FRAMEGEN, FAST, FAST_SOFT, GPU_OPT, CBV, STREAM, SOFT, MEMORY,
+            BASE, SAFE, NOT_SAFE, RAY_TRACING, BORDERLESS, SKIP_INTRO, DUALSENSE, DUALSHOCK, FRAMEGEN, FAST, FAST_SOFT, GPU_OPT, CBV, STREAM, SOFT, MEMORY,
             TEARING,
         ]
         .iter()
@@ -438,6 +457,7 @@ mod tests {
             threads: 4,
             log: false,
             skip_intro: true,
+            pad: 2,
             prepare: true,
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),
         };
@@ -518,6 +538,14 @@ mod tests {
         assert!(!s.contains_key("VICTORY_SKIP_BINK"));
         let skipped = Choices { skip_intro: true, ..Choices::default() }.settings(false);
         assert_eq!(skipped["VICTORY_SKIP_BINK"], "intro");
+        // The pad effects: one switch each, neither when off.
+        assert!(!s.contains_key("VICTORY_DUALSENSE") && !s.contains_key("VICTORY_DUALSHOCK"));
+        let ds = Choices { pad: 1, ..Choices::default() }.settings(false);
+        assert_eq!(ds["VICTORY_DUALSENSE"], "1");
+        assert!(!ds.contains_key("VICTORY_DUALSHOCK"));
+        let ds4 = Choices { pad: 2, ..Choices::default() }.settings(false);
+        assert_eq!(ds4["VICTORY_DUALSHOCK"], "1");
+        assert!(!ds4.contains_key("VICTORY_DUALSENSE"));
         // Series S mode forces FSR 4K and frame generation off (FSR 4K is Series X only).
         let ss = Choices { series_s: true, fsr: 1, framegen: true, ..Choices::default() }.settings(false);
         assert_eq!((ss["VICTORY_FSR_4K"].as_str(), ss["VICTORY_FSR_FRAMEGEN"].as_str()), ("0", "0"));

@@ -14,6 +14,7 @@ then for higher frame rates and a correct picture.
 - [Quick start](#quick-start)
 - [The launcher](#the-launcher)
 - [Script options](#script-options)
+- [PlayStation controllers](#playstation-controllers)
 - [The portable scripts](#the-portable-scripts)
 - [The in-game overlay](#the-in-game-overlay)
 - [AMD FSR upscaling and frame generation](#amd-fsr-upscaling-and-frame-generation)
@@ -146,6 +147,7 @@ explained at the bottom; `Enter` plays, `Esc` closes.
 | **Translate**, **Warm used**, **Warm all** | Shaders and pipelines ahead of time, in a window of their own. **Translate and warm before playing** does the first two before every start |
 | **More** | Any other setting, `VICTORY_NAME=value` with `;` between several. These win over the rest |
 | **Controls** | Keyboard and mouse ([Controls](#controls)): click a row, then press a key or mouse button for it (right-click a row to add an extra key, middle-click to put its default back; `Esc` cancels, `Delete` keeps only the first key), mouse sensitivity, invert Y, mouse look, **Reset controls**. Saved at once |
+| **PS5 PAD** | A DualSense or DualShock 4 ([PlayStation controllers](#playstation-controllers)): what each button does, the keyboard's keys for the same, and **Pad effects** (the PS5 build's adaptive triggers, light bar and haptics) |
 | **Logs** | Opens `%LOCALAPPDATA%\revictory\logs`. What the game's process printed is in `launcher-output.txt` there |
 
 The window hides while the game runs and comes back with its exit code. The FSR profile
@@ -226,6 +228,8 @@ the game was set to last.
 | `-FrameGen` | With `-Fsr3`/`-Fsr4K`: AMD's FSR frame generation |
 | `-Borderless` | Window without a frame over a whole monitor of the rendering adapter, at its size; the picture at its own size in the middle (black sides on a larger screen, pixel for pixel on one of its size) |
 | `-Tearing` | Frames shown when presented, not at the next refresh (for a variable-refresh screen; `VICTORY_TEARING=1`) |
+| `-DualSense` | DualSense: the PS5 build's light bar, adaptive triggers and haptics ([PlayStation controllers](#playstation-controllers)) |
+| `-DualShock` | DualShock 4: the PS5 build's light bar colours |
 | `-Build release` | Runs `target\release\victory.exe` instead of `target\diag` |
 | `-Victory <path>` | Runs another `victory.exe` with the same settings (to compare builds) |
 | `-Shaders`, `-Warm`, `-WarmAll` | Prepare shaders and pipelines instead of playing ([Quick start](#quick-start)) |
@@ -255,6 +259,45 @@ Useful settings for `-More`:
 | `VICTORY_INPUT_AUTOADVANCE = 'A,3'` | Taps the button every 3 s until gameplay is drawn, to get through the start screens (`VICTORY_INPUT_PLAY_DRAWS` sets what counts as gameplay) |
 
 Every `VICTORY_…` setting is described in a comment where the code reads it.
+
+## PlayStation controllers
+
+A DualSense, DualSense Edge or DualShock 4 (USB or Bluetooth) works without Steam
+Input or DS4Windows: pads XInput does not list are read over HID and fill the slots
+XInput leaves empty, with rumble. Other HID gamepads are read too (`VICTORY_PAD_BUTTONS`
+names a different button order: twelve HID button numbers for A, B, X, Y, LB, RB, LT, RT,
+View, Menu, LS, RS).
+
+`-DualSense` (`VICTORY_DUALSENSE = '1'`) adds what the title's PS5 build does with the pad:
+
+- **Adaptive triggers**: weapon resistance, feedback, vibration and the R2 throttle notch
+  in vehicles, as the PS5 build sends them;
+- **Light bar**: its colours (police lights and the like);
+- **Haptics**: the title's `PadHaptics` sounds on the controller's actuators, through
+  its USB audio endpoint ("Speakers (DualSense Wireless Controller)"). Haptics need USB;
+  the triggers and light bar work on Bluetooth too;
+- **Rumble curve**: single-strength rumble split between the motors as on the PS5.
+
+`-DualShock` (`VICTORY_DUALSHOCK = '1'`) shows the light bar colours on a DualShock 4.
+
+In the launcher both are **Pad effects** on the **PS5 PAD** tab (Off, DualSense,
+DualShock 4). That tab also draws the pad with what each button does on foot and the
+keyboard's keys for the same (a click on a row changes them on the Controls tab). The
+touchpad's click opens the map like Create; the PS and mute buttons do nothing. The
+launcher passes only its own settings to the game, so the other settings below go in its
+launch overrides, not in the shell.
+
+| Setting | What it does |
+|---|---|
+| `VICTORY_HAPTICS_GAIN_DB = '8'` | Haptics level in dB (default 8) |
+| `VICTORY_RUMBLE_GAIN = '2'` | Motor level multiplier for HID-read Sony pads (0.5 to 8, default 2) |
+| `VICTORY_DUALSENSE_RUMBLE = '0'` | Leaves the HID pad's motors alone |
+| `VICTORY_PAD_EFFECTS_LOG = '1'` / `VICTORY_HAPTICS_LOG = '1'` | Logs the title's pad effects / the haptics stream |
+
+The hooks check the title's code before patching it and log a warning and stay off on
+a build they do not recognise. Ported from
+[VIctory xmem](https://github.com/lobomfz/VIctory-xmem), where it runs under Wine on Linux;
+here the controller is reached through Windows' HID API.
 
 ## The portable scripts
 

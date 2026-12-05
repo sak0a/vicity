@@ -53,6 +53,9 @@
 #               2560x1440 screen: pixel for pixel). Where that adapter has no monitor the window keeps its frame
 #               (said in the log). Without it the window keeps the picture's 16:9 inside the work area
 #               (3754x2112 there), scaled.
+# -DualSense    the PS5 build's light bar, adaptive triggers and haptics on a DualSense (VICTORY_DUALSENSE=1);
+# -DualShock    the light bar only on a DualShock 4 (VICTORY_DUALSHOCK=1). Either pad is read over HID
+#               (with rumble) whether or not these are given, so Steam Input is not needed.
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 #               Light DRED is requested by default for diag and requires --features diagnostics.
 # -Fast         the renderer patches and switches measured to save time but still off by default:
@@ -172,6 +175,8 @@ param(
     [switch]$Borderless,
     [switch]$Tearing,
     [switch]$SkipIntro,
+    [switch]$DualSense,
+    [switch]$DualShock,
     [ValidateSet('series-x', 'series-s')][string]$Console,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [switch]$Fast,
@@ -250,6 +255,8 @@ if ($FrameGen) {
 if ($Borderless) { $settings.VICTORY_BORDERLESS = '1' }
 if ($Tearing) { $settings.VICTORY_TEARING = '1' }
 if ($SkipIntro) { $settings.VICTORY_SKIP_BINK = 'intro' }
+if ($DualSense) { $settings.VICTORY_DUALSENSE = '1' }
+if ($DualShock) { $settings.VICTORY_DUALSHOCK = '1' }
 if ($Fast -or $Cbv) {
     $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
     $settings.VICTORY_PORT_DESCRIPTORS = '1'; $settings.VICTORY_PORT_CONSTANTS = '1'

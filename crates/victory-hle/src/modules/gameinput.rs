@@ -21,6 +21,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod hid;
 /// Recording, replay, timed scripts and auto-advance (`VICTORY_INPUT_*`).
 mod script;
 /// Which keys and mouse buttons press what on the stand-in pad
@@ -1459,6 +1460,10 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        /// Pads XInput does not list (a DualSense, a DualShock 4, other HID
+        /// pads), and which of them sits in each slot XInput leaves empty.
+        hid: super::hid::Pads,
+        hid_slots: [Option<u64>; PADS],
         /// Mouse look's hold on the cursor.
         grab: MouseGrab,
         /// The cursor is hidden (as [`CURSOR_LOCKED`]): `grab` as last
@@ -1536,8 +1541,10 @@ mod host {
         }
     }
 
-    impl Source for Host {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
+    impl Host {
+        /// An XInput pad in this slot, or `None` while XInput leaves the
+        /// slot empty.
+        fn xinput(&mut self, slot: usize) -> Option<PadState> {
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
@@ -1548,8 +1555,37 @@ mod host {
                 return None;
             }
             self.empty_until[slot] = None;
+            Some(convert(&state.Gamepad))
+        }
+
+        /// The HID pad in this slot: the one it had while that one is still
+        /// connected, else the oldest one in no slot yet.
+        fn hid(&mut self, slot: usize) -> Option<PadState> {
+            let connected = self.hid.connected();
+            let kept = self.hid_slots[slot].filter(|id| connected.iter().any(|(c, _)| c == id));
+            let id = kept.or_else(|| {
+                connected
+                    .iter()
+                    .map(|&(id, _)| id)
+                    .find(|id| !self.hid_slots.contains(&Some(*id)))
+            });
+            self.hid_slots[slot] = id;
+            connected.into_iter().find(|&(c, _)| Some(c) == id).map(|(_, pad)| pad)
+        }
+    }
+
+    impl Source for Host {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
             #[allow(unused_mut)]
-            let mut pad = convert(&state.Gamepad);
+            let mut pad = match self.xinput(slot) {
+                Some(pad) => {
+                    // An XInput pad takes the slot; a HID pad there moves
+                    // to a free one.
+                    self.hid_slots[slot] = None;
+                    pad
+                }
+                None => self.hid(slot)?,
+            };
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's inputs, by the controls: with a real pad connected the
             // stand-in is not there, and a title that listens to the pad
@@ -1599,6 +1635,9 @@ mod host {
             };
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
+            if let Some(id) = self.hid_slots[slot] {
+                self.hid.rumble(id, low, high);
+            }
         }
 
         /// Mouse look ([`MouseGrab`]) and the mouse buttons, from the host.

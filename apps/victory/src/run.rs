@@ -16,6 +16,13 @@ fn skip_cpu_check(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+/// `VICTORY_FSR_HOST=1`: the PC FSR upscaler serves the title's own
+/// upscaling without the 4K profile (any console profile).
+#[cfg(any(windows, test))]
+fn fsr_host_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
 #[cfg(any(windows, test))]
 fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()> {
     if has_avx2 || skip_cpu_check(skip_env) {
@@ -142,7 +149,23 @@ pub fn run(
         }
     }
     if fsr.is_none() {
-        victory_hle::modules::fidelityfx::without_upscaler();
+        // `VICTORY_FSR_HOST=1` (off by default; xmem de3193a, #384): AMD's
+        // PC FidelityFX serves the title's own upscaling at its own sizes,
+        // on any console profile and with no patched image; on Series S
+        // that is the title's 720p -> 1080p FSR, whose console programs are
+        // translated otherwise. Frame generation (VICTORY_FSR_FRAMEGEN)
+        // comes with it, as with the 4K profile.
+        if fsr_host_asked(std::env::var("VICTORY_FSR_HOST").ok().as_deref()) {
+            let dir = cfg.fidelityfx_dir.as_deref().context(
+                "VICTORY_FSR_HOST requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+            )?;
+            victory_hle::modules::fidelityfx::use_host_dir(dir)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("loading the PC FSR upscaler from {} (VICTORY_FSR_HOST)", dir.display()))?;
+            println!("fsr host       the title's own upscaling by the PC FSR upscaler (VICTORY_FSR_HOST=1)");
+        } else {
+            victory_hle::modules::fidelityfx::without_upscaler();
+        }
     }
     let image = victory_loader::load(&prepared, fsr_cache.as_deref().unwrap_or(&images))?;
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -252,6 +275,21 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    // Buffer classes from the title's creation call (VICTORY_CARD_CLASS=census,
+    // audit or 1; off without it): its buffer calls and table fills detoured
+    // to ours, all or none, each one's first bytes compared first.
+    #[cfg(windows)]
+    if execute && victory_hle::cardclass::asked() {
+        let size = image.info().size_of_image as usize;
+        let ours = victory_hle::cardclass::ours();
+        // SAFETY: the image stays mapped and nothing of it has run yet; ours
+        // are functions of that signature that live as long as the process.
+        let done = unsafe { victory_loader::title_buffers::apply_said(image.base(), size, &ours) };
+        match done.and_then(|trampolines| victory_hle::cardclass::hooked(&trampolines)) {
+            Ok(()) => println!("card classes: the title's buffer calls and table fills reach ours (VICTORY_CARD_CLASS)"),
+            Err(why) => println!("card classes: off, {why}"),
+        }
+    }
     // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
     // descriptor records tell the layer their slots.
     #[cfg(windows)]
@@ -349,6 +387,24 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::stream_limits::apply_asked(image.base(), size) };
     }
+    // Two title hang fixes, each off without its switch: the range
+    // allocator's slot rebuild under its lock and -1 no free node
+    // (VICTORY_RANGE_ALLOC_FIX=1), and the view finish job leaving out an
+    // object its instance map lacks instead of turning for ever, the
+    // Chapter 1 binoculars hang (VICTORY_VIEW_FINISH_FIX=1).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe {
+            if let Some(done) = victory_loader::range_alloc::apply_asked(image.base(), size) {
+                println!("range allocator fix: {done:?} (VICTORY_RANGE_ALLOC_FIX)");
+            }
+            if let Some(done) = victory_loader::view_finish::apply_asked(image.base(), size) {
+                println!("view finish fix: {done:?} (VICTORY_VIEW_FINISH_FIX)");
+            }
+        }
+    }
     // The title's quality levels settings.xml cannot hold (VICTORY_TITLE_QUALITY;
     // off without it): enum members of its settings put in place when they are
     // read or applied.
@@ -368,6 +424,18 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet; the
         // hook is a function of ours of that signature.
         unsafe { victory_loader::settings_hook::apply_asked(image.base(), size, hook as usize) };
+    }
+    // AMD Anti-Lag 2 and the tick meter (VICTORY_ANTILAG2=1,
+    // VICTORY_TICK_METER=1; off and nothing hooked without one of them): the
+    // title's game tick calls ours first, its first bytes compared first.
+    #[cfg(windows)]
+    if execute && victory_hle::antilag::hook_wanted() {
+        let size = image.info().size_of_image as usize;
+        let hook: extern "system" fn() = victory_hle::antilag::tick_begins;
+        // SAFETY: the image stays mapped and nothing of it has run yet; the
+        // hook is a function of ours of that signature that does not unwind.
+        let placed = unsafe { victory_loader::tick_hook::apply_asked(image.base(), size, true, hook as usize) };
+        victory_hle::antilag::tick_hook_placed(placed.is_some_and(|p| p.is_ok()));
     }
     // The Cheats tab needs a call-in on the threads with the game's task
     // queues (VICTORY_TITLE_QUEUE_HOOK, on unless 0): its task-queue
@@ -421,6 +489,20 @@ pub fn run(
         // The PadHaptics submix on the DualSense's actuators (VICTORY_DUALSENSE).
         // SAFETY: as above.
         unsafe { victory_loader::haptics::apply_asked(image.base(), size) };
+    }
+    // A fixed benchmark route (VICTORY_BENCH_ROUTE=downtown|drive|night|file:<path>,
+    // or VICTORY_BENCH_ROUTE_RECORD=<file> to record one; off and nothing
+    // hooked without them): PLAYER_PED_ID's handler detoured for a
+    // per-frame step in one game script thread, started by itself once the
+    // play clock has started and the player is in the world
+    // (VICTORY_BENCH_ROUTE_AFTER_S later).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe {
+            victory_loader::bench_route::apply_asked(image.base(), size, victory_hle::modules::gameinput::play_clock_started)
+        };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
@@ -843,6 +925,16 @@ mod cpu_check_tests {
     #[test]
     fn skip_env_var_bypasses_missing_avx2() {
         assert!(check_cpu_features_with(false, Some("1")).is_ok());
+    }
+
+    #[test]
+    fn fsr_host_only_with_one() {
+        use super::fsr_host_asked;
+        assert!(fsr_host_asked(Some("1")));
+        assert!(fsr_host_asked(Some(" 1 ")));
+        for no in [None, Some(""), Some("0"), Some("true"), Some("2")] {
+            assert!(!fsr_host_asked(no), "{no:?}");
+        }
     }
 }
 

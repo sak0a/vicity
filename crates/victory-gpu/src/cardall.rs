@@ -129,9 +129,28 @@ const SITES: usize = 64;
 /// The kept list's file in the title's folder of ours.
 const FILE_NAME: &str = "card-reads.txt";
 
-/// `VICTORY_CARD_OWNS_ALL=1`.
+/// `VICTORY_CARD_OWNS_ALL=1`, or `VICTORY_CARD_CLASS=1` ([`class_rule`]).
 fn configured() -> bool {
-    std::env::var_os("VICTORY_CARD_OWNS_ALL").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_CARD_OWNS_ALL").is_some_and(|v| v == "1") || class_rule()
+}
+
+/// `VICTORY_CARD_CLASS=1` (`crate::cardclass`, round 29b): the rule is in
+/// force with the title's buffer classes as what it may own. A declared range
+/// is owned only where it lies in the whole pages of a buffer the title's
+/// creation call made card-owned; the rest of it is kept ([`KeptBy::Class`])
+/// until a buffer is made there ([`class_made`]). No kept list's file is read
+/// or written ([`file`]): a buffer read on the CPU is fetched whole and made
+/// readback, and its creation site with it (`crate::cardclass`). Memory the
+/// title's CPU keeps writing leaves the rule sooner ([`leave_rule`]).
+pub(crate) fn class_rule() -> bool {
+    crate::cardclass::drives()
+}
+
+/// [`class_rule`] with no read protection (`VICTORY_CARD_CLASS=bare`, unsafe,
+/// for measurement only): owned memory has no guard, and the steps of ours
+/// that read it get no fetch first.
+pub(crate) fn unprotected() -> bool {
+    class_rule() && !crate::cardclass::protects()
 }
 
 /// The switch's number among those `VICTORY_AB` changes, if it is one.
@@ -156,6 +175,14 @@ fn enabled() -> bool {
             return false;
         }
         let on = crate::safecopy::on();
+        if class_rule() {
+            tracing::info!(
+                "the general rule of VICTORY_CARD_OWNS_ALL runs for VICTORY_CARD_CLASS=1: it owns the title's card-owned buffers \
+                 only (their whole pages), keeps no list in a file, and nothing leaves it for being written by the CPU; a buffer read \
+                 by the title is fetched whole first and becomes readback{}",
+                if on { "" } else { " (off: VICTORY_SAFE_COPY=0)" }
+            );
+        }
         tracing::info!(
             "shader writes left on the card by a general rule (VICTORY_CARD_OWNS_ALL){}: {}",
             if ab_bit().is_some() { ", on and off by the phases of VICTORY_AB" } else { "" },
@@ -244,6 +271,16 @@ fn leave_rule() -> Leave {
     static RULE: OnceLock<Leave> = OnceLock::new();
     *RULE.get_or_init(|| {
         let n = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u32>().ok()).map(|n| n.min(64));
+        // [`class_rule`] (round 29b, after the review of round 29): memory of
+        // a card-owned buffer the title's CPU keeps writing leaves the rule
+        // as any unit does, sooner (8 of 64 frames unless the switch says),
+        // instead of being refreshed by its dwords behind guards set again
+        // every frame. Without guards (`bare`) no write faults: a unit
+        // refreshed with a changed dword in 8 of 64 frames leaves.
+        if class_rule() {
+            let writes = n("VICTORY_CARD_OWNS_ALL_LEAVE_WRITES").unwrap_or(8);
+            return if unprotected() { Leave::Touched(n("VICTORY_CARD_OWNS_ALL_LEAVE_N").unwrap_or(8)) } else { Leave::Written(writes) };
+        }
         match n("VICTORY_CARD_OWNS_ALL_LEAVE_N") {
             Some(n) => Leave::Touched(n),
             None => Leave::Written(n("VICTORY_CARD_OWNS_ALL_LEAVE_WRITES").unwrap_or(32)),
@@ -415,10 +452,11 @@ pub(crate) fn title_data(dir: &Path) {
     let _ = TITLE_DATA.set(dir.to_path_buf());
 }
 
-/// The kept list's file, if there is one.
+/// The kept list's file, if there is one (none for [`class_rule`]).
 fn file() -> Option<&'static Path> {
     static FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
     FILE.get_or_init(|| match std::env::var_os("VICTORY_CARD_READS_FILE") {
+        _ if class_rule() => None,
         Some(v) if v == "0" => None,
         Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
         _ => TITLE_DATA.get().map(|d| d.join(FILE_NAME)),
@@ -574,6 +612,9 @@ enum KeptBy {
     /// Left the rule in this run for being refreshed or written often
     /// ([`leave_rule`]): for this run only, not on the file.
     Left,
+    /// No card-owned buffer's whole page ([`class_rule`]): until a buffer
+    /// is made there ([`class_made`]); not on the file.
+    Class,
 }
 
 fn owned_id(kind: &Kind) -> Option<u64> {
@@ -1076,6 +1117,10 @@ impl State {
     /// is owned from now on goes into `mine`.
     #[allow(clippy::too_many_arguments)]
     fn decide(&mut self, copy: &Arc<Shadow>, id: u64, lo: u64, hi: u64, from: u64, to: u64, frame: u64, mine: &mut Vec<(u64, u64)>) {
+        if class_rule() {
+            self.decide_by_class(copy, id, lo, hi, from, to, frame, mine);
+            return;
+        }
         // The units the stretch meets that nothing is decided of yet.
         let mut units: Vec<(u64, u64)> = Vec::new();
         let mut block = from & !(BLOCK - 1);
@@ -1162,6 +1207,138 @@ impl State {
             i = j;
         }
     }
+
+    /// [`State::decide`] for [`class_rule`]: of the undecided stretch
+    /// `[from, to)`, the whole pages of card-owned buffers
+    /// (`crate::cardclass::card_owned_pages`) are owned, each its own range
+    /// of the guard's, where every page can be guarded and no other copy
+    /// lies over it (else refused for a while, as units are); the rest is
+    /// kept ([`KeptBy::Class`]) until a buffer is made there.
+    #[allow(clippy::too_many_arguments)]
+    fn decide_by_class(&mut self, copy: &Arc<Shadow>, id: u64, lo: u64, hi: u64, from: u64, to: u64, frame: u64, mine: &mut Vec<(u64, u64)>) {
+        if from >= to {
+            return;
+        }
+        self.moved = true;
+        let parts = crate::cardclass::card_owned_pages(from, to);
+        let mut here = from;
+        for &(a, b) in &parts {
+            if a > here {
+                self.runs.set(here, a, Some(Kind::Kept(KeptBy::Class)));
+            }
+            here = b;
+        }
+        if here < to {
+            self.runs.set(here, to, Some(Kind::Kept(KeptBy::Class)));
+        }
+        if parts.is_empty() {
+            return;
+        }
+        let refuse = |runs: &mut Runs, parts: &[(u64, u64)], count: usize| {
+            for &(a, b) in parts {
+                runs.set(a, b, Some(Kind::Refused { until: frame + RECHECK_FRAMES }));
+            }
+            COUNTS[count].fetch_add(parts.len() as u64, Relaxed);
+        };
+        if !own_views() && self.is_view(id, parts[0].0) {
+            refuse(&mut self.runs, &parts[..], REFUSED_VIEW);
+            return;
+        }
+        // `VICTORY_CARD_CLASS=bare` (unsafe, for measurement only): owned
+        // with no guard.
+        if unprotected() {
+            for &(a, b) in &parts {
+                if crate::shadow::others_over(copy, a, b) {
+                    refuse(&mut self.runs, &[(a, b)], REFUSED_OTHERS);
+                } else {
+                    self.runs.set(a, b, Some(Kind::Owned { copy: Arc::downgrade(copy), id }));
+                    ever_add(a, b, id);
+                    ANY.store(true, Relaxed);
+                    COUNTS[OWNED_NEW].fetch_add(1, Relaxed);
+                    mine.push((a, b));
+                }
+            }
+            return;
+        }
+        if !crate::landreads::claim(lo as usize, hi as usize) {
+            refuse(&mut self.runs, &parts[..], REFUSED_GUARD);
+            return;
+        }
+        for &(a, b) in &parts {
+            if crate::shadow::others_over(copy, a, b) {
+                refuse(&mut self.runs, &[(a, b)], REFUSED_OTHERS);
+            } else if crate::landreads::guard_range_all(a as usize, b as usize) {
+                self.runs.set(a, b, Some(Kind::Owned { copy: Arc::downgrade(copy), id }));
+                ever_add(a, b, id);
+                ANY.store(true, Relaxed);
+                COUNTS[OWNED_NEW].fetch_add(1, Relaxed);
+                mine.push((a, b));
+            } else {
+                refuse(&mut self.runs, &[(a, b)], REFUSED_GUARD);
+            }
+        }
+    }
+}
+
+/// [`class_rule`]: the title made a buffer over `[from, to)`
+/// (`crate::cardclass`, after its records changed). Card-owned: what of its
+/// whole pages was kept, for the class or for a read of an earlier buffer
+/// there, is undecided again (the next declaration decides it). Else: what of
+/// its pages is owned goes back (fetched whole with the next submission, as
+/// when another copy comes over it) and is kept; the counts of
+/// `crate::cardclass` say how many. (After larp's `wcheap.rs`, whose records
+/// also follow the creations.)
+pub(crate) fn class_made(from: u64, to: u64, card: bool) -> u64 {
+    if !class_rule() || !enabled() || from >= to {
+        return 0;
+    }
+    let (a, b) = if card { (from.next_multiple_of(PAGE), to & !(PAGE - 1)) } else { (from & !(PAGE - 1), to.next_multiple_of(PAGE)) };
+    if a >= b {
+        return 0;
+    }
+    // (Nothing decided there, most of the time: no lock.)
+    {
+        let now = DECIDED_NOW.read().unwrap_or_else(|e| e.into_inner());
+        let i = now.partition_point(|r| r.1 <= a);
+        if now.get(i).is_none_or(|r| r.0 >= b) {
+            return 0;
+        }
+    }
+    let frame = crate::frame::current();
+    let mut unguard: Vec<(u64, u64)> = Vec::new();
+    let mut changed = 0;
+    {
+        let mut state = lock();
+        let Some(st) = state.as_mut() else {
+            return 0;
+        };
+        for (x, y, kind) in st.runs.meeting(a, b) {
+            let (x, y) = (x.max(a), y.min(b));
+            match (card, &kind) {
+                (true, Kind::Kept(KeptBy::Class | KeptBy::Read)) => st.runs.set(x, y, None),
+                (false, Kind::Owned { copy, .. }) => {
+                    st.give_back(copy, x, y, false, frame, plain_back());
+                    st.runs.set(x, y, Some(Kind::Kept(KeptBy::Class)));
+                    unguard.push((x, y));
+                }
+                _ => continue,
+            }
+            st.moved = true;
+            changed += 1;
+        }
+        published(st);
+    }
+    for (x, y) in unguard {
+        crate::landreads::unguard_part(x as usize, y as usize);
+    }
+    changed
+}
+
+/// [`class_rule`]: the owned stretches now, bytes and how many (no lock of
+/// the state's).
+pub(crate) fn owned_now() -> (u64, usize) {
+    let now = OWNED_NOW.read().unwrap_or_else(|e| e.into_inner());
+    (now.iter().map(|r| r.1 - r.0).sum(), now.len())
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -1210,7 +1387,11 @@ enum Decided {
 fn ever_add(from: u64, to: u64, id: u64) {
     let mut ever = EVER.write().unwrap_or_else(|e| e.into_inner());
     EVER_ANY.store(true, Relaxed);
-    if let Some(e) = ever.iter_mut().find(|e| e.2 == id && e.0 <= to && from <= e.1) {
+    // ([`class_rule`] owns buffers' whole pages, apart by a page or more:
+    // stretches of a copy that near are one, the memory between taken by the
+    // dwords too, so that the refreshes look through fewer.)
+    let near = if class_rule() { BLOCK } else { 0 };
+    if let Some(e) = ever.iter_mut().find(|e| e.2 == id && e.0 <= to + near && from <= e.1 + near) {
         e.0 = e.0.min(from);
         e.1 = e.1.max(to);
         return;
@@ -1649,6 +1830,9 @@ const REFRESHED_WANT: u8 = 254;
 pub(crate) fn left(bytes: u64) {
     COUNTS[DECLS].fetch_add(1, Relaxed);
     COUNTS[BYTES].fetch_add(bytes, Relaxed);
+    if class_rule() {
+        crate::cardclass::left(bytes);
+    }
 }
 
 /// Of a declared write `[at, at + len)` to `copy` (a copy in the card's
@@ -1733,6 +1917,9 @@ pub(crate) struct Unit {
     what: String,
     /// Why it goes back (one of the `GIVEN_` counts).
     why: usize,
+    /// Who read it, and where (a `Who` as a number; the instruction, or 0).
+    who: u8,
+    site: usize,
 }
 
 /// The fault handler (`crate::landreads::fault`), on the faulting thread:
@@ -1746,7 +1933,8 @@ pub(crate) fn read_fault(page: usize, who: Who, tid: u32, site: usize) {
         return;
     }
     let page = page as u64;
-    let deadline = std::time::Instant::now() + wait();
+    let began = std::time::Instant::now();
+    let deadline = began + wait();
     let mut state = lock();
     {
         let Some(st) = state.as_mut() else {
@@ -1761,6 +1949,9 @@ pub(crate) fn read_fault(page: usize, who: Who, tid: u32, site: usize) {
         if !st.wants.iter().any(|w| w.0 / BLOCK == page / BLOCK) {
             if st.wants.len() >= st.wants.capacity() {
                 COUNTS[LATE].fetch_add(1, Relaxed);
+                if class_rule() {
+                    crate::cardclass::read_stall(began.elapsed(), false);
+                }
                 return;
             }
             st.wants.push((page, site, who as u8));
@@ -1771,11 +1962,17 @@ pub(crate) fn read_fault(page: usize, who: Who, tid: u32, site: usize) {
         let now = std::time::Instant::now();
         if now >= deadline {
             COUNTS[LATE].fetch_add(1, Relaxed);
+            if class_rule() {
+                crate::cardclass::read_stall(began.elapsed(), false);
+            }
             return;
         }
         state = DONE.wait_timeout(state, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
         if !state.as_ref().is_some_and(|st| st.runs.owned_at(page).is_some()) {
             COUNTS[IN_TIME].fetch_add(1, Relaxed);
+            if class_rule() {
+                crate::cardclass::read_stall(began.elapsed(), true);
+            }
             return;
         }
     }
@@ -1901,7 +2098,17 @@ fn fetcher() {
                     continue;
                 };
                 let block = page & !(BLOCK - 1);
-                let (a, b) = (block.max(from), (block + BLOCK).min(run.to));
+                let (mut a, mut b) = (block.max(from), (block + BLOCK).min(run.to));
+                // [`class_rule`]: the whole buffer read (what of it is owned
+                // in this stretch), not its 64 KiB unit.
+                if class_rule()
+                    && let Some((start, end)) = crate::cardclass::buffer_at(page)
+                {
+                    let (x, y) = (start.next_multiple_of(PAGE).max(from), (end & !(PAGE - 1)).min(run.to));
+                    if x <= page && page < y {
+                        (a, b) = (x, y);
+                    }
+                }
                 if units.iter().any(|u| u.from == a as usize) {
                     continue;
                 }
@@ -1924,7 +2131,7 @@ fn fetcher() {
                     ),
                     _ => (read_by(who, site), GIVEN_READ),
                 };
-                units.push(Unit { copy, from: a as usize, to: b as usize, what, why });
+                units.push(Unit { copy, from: a as usize, to: b as usize, what, why, who, site });
             }
         }
         drop(state);
@@ -1995,6 +2202,11 @@ fn given(units: &[Unit], fetched: Option<(u64, u64, u64)>) {
         }
     }
     DONE.notify_all();
+    if class_rule() {
+        for u in units.iter().filter(|u| matches!(u.why, GIVEN_READ | GIVEN_STEP)) {
+            crate::cardclass::read_given(u.from as u64, u.to as u64, u.who, u.site, fetched.map(|f| f.1));
+        }
+    }
     match fetched {
         Some((bytes, put, us)) => {
             COUNTS[FETCHES].fetch_add(1, Relaxed);
@@ -2042,7 +2254,17 @@ pub(crate) fn steps_meet(reads: &[(&'static str, usize, usize)]) -> Vec<Unit> {
             let (a, b) = (at.max(from), end.min(to));
             let mut block = a & !(BLOCK - 1);
             while block < b {
-                let (ua, ub) = (block.max(from), (block + BLOCK).min(to));
+                let (mut ua, mut ub) = (block.max(from), (block + BLOCK).min(to));
+                // [`class_rule`]: the whole buffer read (what of it is owned
+                // in this stretch), as for a read of the title's.
+                if class_rule()
+                    && let Some((start, end)) = crate::cardclass::buffer_at(ua)
+                {
+                    let (x, y) = (start.next_multiple_of(PAGE).max(from), (end & !(PAGE - 1)).min(to));
+                    if x <= ua && ua < y {
+                        (ua, ub) = (x, y);
+                    }
+                }
                 if seen.insert(ua) {
                     units.push(Unit {
                         copy: copy.clone(),
@@ -2050,6 +2272,8 @@ pub(crate) fn steps_meet(reads: &[(&'static str, usize, usize)]) -> Vec<Unit> {
                         to: ub as usize,
                         what: format!("read by a step of ours on the CPU ({what})"),
                         why: GIVEN_STEP,
+                        who: Who::Ours as u8,
+                        site: 0,
                     });
                 }
                 block += BLOCK;
@@ -2168,6 +2392,16 @@ pub(crate) fn frame(events: &[Event]) {
                 (Who::Ours, false) => {
                     if st.sites.len() < st.sites.capacity() {
                         st.sites.push((e.page as u64, e.tid, e.rip, Who::Ours as u8));
+                    }
+                    // [`class_rule`]: a read by code of ours (not a step:
+                    // those are fetched for first) got the older bytes and
+                    // would fault again at every read after the guard is set
+                    // again; its buffer is given back now, fetched whole by
+                    // the thread that fetches, without a wait.
+                    if class_rule() && !st.wants.iter().any(|w| w.0 / BLOCK == e.page as u64 / BLOCK) && st.wants.len() < st.wants.capacity()
+                    {
+                        st.wants.push((e.page as u64, e.rip, Who::Ours as u8));
+                        wanted = true;
                     }
                     COUNTS[OURS_READS].fetch_add(1, Relaxed)
                 }
@@ -2379,7 +2613,7 @@ pub(crate) fn log(frames: f64) {
         let owned_bytes: u64 = owned.iter().map(|o| o.1 - o.0).sum();
         let kept: Vec<u64> = st.runs.0.iter().filter(|(_, r)| matches!(r.kind, Kind::Kept(_))).map(|(&a, r)| r.to - a).collect();
         // Kept now by why: bytes, and the 64 KiB units they meet.
-        let mut kept_by = [(0u64, 0u64); 3];
+        let mut kept_by = [(0u64, 0u64); 4];
         for (&a, r) in &st.runs.0 {
             let Kind::Kept(by) = r.kind else {
                 continue;

@@ -28,6 +28,11 @@
 //! (A span of another thread across a present gives the timeline only what
 //! came after it; theirs are short.)
 //!
+//! Round 24 (`crate::frame_end`): two columns at the end of the `F` rows, the
+//! frame-end signals the lane saw in the frame and those of them set before
+//! their landing point, and a `B` channel of events, a frame-end fence value
+//! set (told to the title) by whichever thread set it.
+//!
 //! Off, a span costs one relaxed load more than before.
 
 use std::cell::RefCell;
@@ -458,7 +463,7 @@ fn finish(serial: u32) {
 /// The wall timeline's channels: how many threads of a kind were in an
 /// outermost span of theirs (ns in each bin of 1 ms, summed over threads),
 /// then events (how many in the bin).
-const CHANNELS: usize = 12;
+const CHANNELS: usize = 13;
 const C_LANE_WORKED: u8 = 0;
 const C_LANE_LISTS: u8 = 1;
 const C_LANE_STOOD: u8 = 2;
@@ -473,6 +478,8 @@ const C_EVENTS: usize = 9;
 const C_SUBMITS: u8 = 9;
 const C_PRESENTS: u8 = 10;
 const C_BEGUN: u8 = 11;
+/// A frame-end fence value set, told to the title (`crate::frame_end`).
+const C_FRAME_END: u8 = 12;
 const NO_CHANNEL: u8 = u8::MAX;
 const CHANNEL_NAMES: [&str; CHANNELS] = [
     "the lane in a job",
@@ -487,6 +494,7 @@ const CHANNEL_NAMES: [&str; CHANNELS] = [
     "the title's submit calls",
     "the title's presents",
     "the title's frames begun",
+    "frame-end fence values set",
 ];
 
 /// The channel an outermost span named `name` on a thread of kind `class`
@@ -626,11 +634,35 @@ pub(crate) fn title_frame_begun() {
     }
 }
 
+/// Since the lane's last present: frame-end signals the lane saw, and those
+/// of them set before their landing point (`crate::frame_end`).
+static FRAME_ENDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The lane saw a frame-end signal (`crate::frame_end`).
+#[inline(always)]
+pub(crate) fn frame_end_seen() {
+    if on() {
+        FRAME_ENDS[0].fetch_add(1, Relaxed);
+    }
+}
+
+/// A frame-end fence value was set (told to the title), whichever thread
+/// set it; `early`: before its landing point.
+#[inline(always)]
+pub(crate) fn frame_end_set(early: bool) {
+    if on() {
+        if early {
+            FRAME_ENDS[1].fetch_add(1, Relaxed);
+        }
+        bin_event(C_FRAME_END);
+    }
+}
+
 /// What a frame's record holds besides the spans: [`COUNTS`] and the other
 /// counters that only grow (as they moved in the frame), then values taken
 /// at the present. `(name, unit)`; the unit turns the raw number into what
 /// the lines say.
-const CONTENT: [(&str, Unit); 38] = [
+const CONTENT: [(&str, Unit); 40] = [
     ("turns of the lane", Unit::Count),
     ("the title's parts in them", Unit::Count),
     ("lists in them", Unit::Count),
@@ -672,6 +704,9 @@ const CONTENT: [(&str, Unit); 38] = [
     ("the title's first submit, ms into the frame", Unit::Ns),
     ("the lane on a processor ms", Unit::Cycles),
     ("the lane's present-to-present ms", Unit::Ns),
+    // Since the present before (`crate::frame_end`; added at the end, round 24).
+    ("frame-end signals on the lane", Unit::Count),
+    ("frame-end values set early", Unit::Count),
 ];
 /// Of [`CONTENT`], those that only grow.
 const GROWN: usize = 33;
@@ -683,9 +718,11 @@ const LAG: usize = 34;
 const FIRST: usize = 35;
 const LANE_CPU: usize = 36;
 const INTERVAL: usize = 37;
+const FRAME_END_SIGNALS: usize = 38;
+const FRAME_END_EARLY: usize = 39;
 /// The whole threads' processor cycles by kind, summed over presents.
 static CLASS_CYCLES: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
-const _: () = assert!(CPU_AT + CLASSES + 2 == GROWN && INTERVAL + 1 == CONTENT.len());
+const _: () = assert!(CPU_AT + CLASSES + 2 == GROWN && FRAME_END_EARLY + 1 == CONTENT.len());
 /// A value not known in a frame.
 const UNKNOWN: u64 = u64::MAX;
 
@@ -839,6 +876,8 @@ pub(crate) fn frame() {
     }
     content[LANE_CPU] = if mode() >= 2 { cycles.saturating_sub(f.lane_cycles) } else { UNKNOWN };
     content[INTERVAL] = now.saturating_sub(f.at);
+    content[FRAME_END_SIGNALS] = FRAME_ENDS[0].swap(0, Relaxed);
+    content[FRAME_END_EARLY] = FRAME_ENDS[1].swap(0, Relaxed);
     (f.at, f.grown, f.lane_cycles) = (now, grown, cycles);
     f.window.push(Frame { spans, content, bins });
     if now.saturating_sub(f.from) >= 5_000_000_000 {

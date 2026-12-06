@@ -115,6 +115,27 @@ pub(crate) enum Ours {
     Barriers,
     /// The clamps of indirect arguments (`crate::indirect`).
     Clamps,
+    /// Copies from a texture the title wrote to the texture that reads the
+    /// same memory in another format (`crate::texture::alias`; its stamp
+    /// goes in with that file's owner).
+    AliasCopies,
+    /// Hardware ray tracing: the preparation of a batch of BLAS inputs on
+    /// the card (vertex sanitising, index clamps, box copies) and the
+    /// barriers that wait for it (`crate::hwrt`).
+    Sanitise,
+    /// Hardware ray tracing: a wave of BLAS builds (refits among them, and
+    /// their postbuild answers).
+    BlasBuilds,
+    /// Hardware ray tracing: a wave of BLAS refits only.
+    BlasRefits,
+    /// Hardware ray tracing: a TLAS's instance remap, and the copy back of
+    /// its marks.
+    TlasRemap,
+    /// Hardware ray tracing: a TLAS build, with its postbuild answers.
+    TlasBuilds,
+    /// The present's copy of the picture into the window's buffer (not the
+    /// composition with the interface plane, which has its own way out).
+    Present,
     /// Anything else of ours: the stand-in for the indirect light, the light
     /// probe, frame generation's picture, the indirect budget's words.
     Other,
@@ -136,6 +157,13 @@ impl Ours {
             Ours::TextureBacks => "texture read-backs",
             Ours::Barriers => "barriers of preludes",
             Ours::Clamps => "indirect argument clamps",
+            Ours::AliasCopies => "alias copies",
+            Ours::Sanitise => "BLAS input sanitising",
+            Ours::BlasBuilds => "BLAS build waves",
+            Ours::BlasRefits => "BLAS refit waves",
+            Ours::TlasRemap => "TLAS instance remaps",
+            Ours::TlasBuilds => "TLAS builds",
+            Ours::Present => "present copies",
             Ours::Other => "other of ours",
         }
     }
@@ -923,6 +951,18 @@ fn line(s: &Sums, frames: f64, ticks_per_ms: f64, working: Option<f64>) -> Strin
         per(s.unwritten),
         per(s.dropped)
     );
+    // Every kind of ours, however small (the keys listed are the costliest
+    // only), so that our share splits by step; costliest first.
+    let ours: Vec<String> = keys
+        .iter()
+        .filter_map(|(key, k)| match key {
+            Key::Ours(kind) => Some(format!("{} {:.2} ms in {:.1}", kind.text(), ms(k.ticks), per(k.passes))),
+            _ => None,
+        })
+        .collect();
+    if !ours.is_empty() {
+        text += &format!("; ours by kind (ms, segments): {}", ours.join(", "));
+    }
     text
 }
 
@@ -1161,6 +1201,33 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    /// Every step of ours is named at the end, however small, costliest first.
+    #[test]
+    fn the_line_names_every_kind_of_ours() {
+        let mut s = Sums::default();
+        let listed = super::listed();
+        for i in 0..listed + 1 {
+            s.keys.insert(
+                Key::Dispatch(format!("CS_{i}").into()),
+                KeySum { ticks: 10_000 - i as u64, passes: 1, dispatches: 1, ..KeySum::default() },
+            );
+        }
+        s.keys.insert(Key::Ours(Ours::TlasBuilds), KeySum { ticks: 50, passes: 5, ..KeySum::default() });
+        s.keys.insert(Key::Ours(Ours::Sanitise), KeySum { ticks: 120, passes: 6, ..KeySum::default() });
+        s.keys.insert(Key::Ours(Ours::Present), KeySum { ticks: 10, passes: 1, ..KeySum::default() });
+        // 100 ticks a millisecond, one frame.
+        let text = line(&s, 1.0, 100.0, None);
+        assert!(
+            text.ends_with(
+                "; ours by kind (ms, segments): BLAS input sanitising 1.20 ms in 6.0, TLAS builds 0.50 ms in 5.0, present copies 0.10 ms in 1.0"
+            ),
+            "{text}"
+        );
+        // None of ours: nothing said.
+        s.keys.retain(|k, _| !matches!(k, Key::Ours(_)));
+        assert!(!line(&s, 1.0, 100.0, None).contains("ours by kind"));
     }
 
     /// Past the keys listed, the rest is summed by kind.

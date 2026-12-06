@@ -188,6 +188,9 @@ pub(crate) struct Stats {
     pub(crate) fps: f64,
     pub(crate) frame_ms: f64,
     pub(crate) p90_ms: f64,
+    /// The 1 % low: the frame rate of the 99th-percentile frame time
+    /// (1000 / p99 ms) of the game's frames in the last [`GRAPH_SECONDS`] of
+    /// `history` (the game's own frames with frame generation too).
     pub(crate) low1_fps: f64,
     pub(crate) max_ms: f64,
     /// The card's busy share (percent) and the milliseconds that is a frame.
@@ -217,7 +220,11 @@ pub(crate) struct Stats {
     pub(crate) vram_other: Option<u64>,
     /// Other processes on the same adapter: `(estimated_total_bytes, top_processes)`.
     pub(crate) vram_others: Option<(u64, Vec<(String, u64)>)>,
+    /// The process's private commit (bytes). On this driver it holds the
+    /// card's own memory too (`crate::commit`), so it is not RAM.
     pub(crate) commit: u64,
+    /// The process's working set (bytes; 0: not known): its RAM.
+    pub(crate) working_set: u64,
     pub(crate) ram_used: u64,
     pub(crate) ram_total: u64,
     pub(crate) commit_used: u64,
@@ -243,6 +250,74 @@ pub(crate) struct Stats {
     /// With FSR frame generation's swap chain: its rates (`fps` above is the
     /// game's frames).
     pub(crate) generation: Option<Generation>,
+    /// Title memory copied a frame by the preparing, MB (10^6 bytes; the
+    /// frame-rate line's "copies .. MB").
+    pub(crate) copies_mb: f64,
+    /// The budget of the PC's memory shared with the card (bytes).
+    pub(crate) vram_shared_budget: Option<u64>,
+    /// The detailed stats' (taken only while they show): the slow frames of
+    /// the last [`super::lows::WINDOW`] seconds, and the card's memory by
+    /// what holds it, the most first.
+    pub(crate) lows: Option<super::lows::Lows>,
+    pub(crate) held: Vec<(Held, u64)>,
+}
+
+/// What holds the card's memory, as the detailed stats break it down: what
+/// the layer counts itself (`host/panel.rs` takes the numbers), and the
+/// rest of what the system says the process uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// Host textures the title does not fill: render targets, depth and its
+    /// colour twins, textures shaders write (`crate::resource`).
+    Targets,
+    /// Host copies of the textures the title fills, in their blocks or
+    /// alone, and the tiles of levels given on demand.
+    Textures,
+    /// The texture blocks' bytes no texture holds (`crate::pool`).
+    TextureRoom,
+    /// The card copies of title buffers and of windows of title memory
+    /// (`crate::shadow`).
+    Copies,
+    /// The arenas on the card for title memory read by address: the
+    /// console's ray tracing structures (`crate::memory`).
+    TitleRt,
+    /// Hardware ray tracing's structures (`crate::hwrt`, its blocks and
+    /// buffers of their own).
+    HardwareRt,
+    /// The descriptor heaps shaders see, at their slots' size (the least
+    /// the driver takes; `crate::ledger`).
+    Descriptors,
+    /// In use by the process, counted by none of the above.
+    Unnamed,
+}
+
+impl Held {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Held::Targets => "targets & depth",
+            Held::Textures => "textures",
+            Held::TextureRoom => "texture blocks' free space",
+            Held::Copies => "title buffer copies",
+            Held::TitleRt => "title RT arenas",
+            Held::HardwareRt => "DXR structures",
+            Held::Descriptors => "descriptor heaps",
+            Held::Unnamed => "counted by none",
+        }
+    }
+
+    /// Its square's colour (the panel's stacked bar's for the four it has).
+    fn color(self) -> Color32 {
+        match self {
+            Held::Targets => ROSE_BRIGHT,
+            Held::Textures => TEAL,
+            Held::TextureRoom => Color32::from_rgb(86, 138, 146),
+            Held::Copies => BLUE_ACCENT,
+            Held::TitleRt => VIOLET_ACCENT,
+            Held::HardwareRt => ORANGE,
+            Held::Descriptors => AMBER,
+            Held::Unnamed => Color32::from_rgb(120, 112, 134),
+        }
+    }
 }
 
 /// The frame rate the HUD shows big, and what it says under "FPS": the
@@ -962,12 +1037,177 @@ pub(crate) fn hud(ctx: &egui::Context, stats: &Stats) {
                         let warn = crate::vram::warn_percent() as f64;
                         row(ui, "VRAM", format!("{:.1} / {:.1} GB · {pct:.0}%", gib(used), gib(budget)), share_color(pct, warn, 100.0));
                     }
+                    if stats.working_set > 0 || stats.commit > 0 {
+                        row(ui, "RAM", ram_value(stats.working_set, stats.commit), TEXT);
+                    }
                     if let Some(t) = stats.translators {
                         row(ui, "Late lists", format!("{:.1} · {:.0} ms", t.late_lists, t.latest_ms), if t.late_lists >= 1.0 { AMBER } else { TEXT });
                     }
                     if stats.pipelines_making > 0 {
                         row(ui, "Pipelines", format!("{} compiling", stats.pipelines_making), AMBER);
                     }
+                });
+        });
+}
+
+/// The small fps counter in the upper left corner (F3's first step): the
+/// frame rate shown big ([`shown_rate`]), and under it the 1 % low and the
+/// frame time.
+pub(crate) fn counter(ctx: &egui::Context, stats: &Stats) {
+    egui::Area::new(egui::Id::new("victory fps counter"))
+        .anchor(Align2::LEFT_TOP, vec2(8.0, 8.0))
+        .interactable(false)
+        .order(egui::Order::Background)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(HUD_BG)
+                .stroke(Stroke::new(1.0f32, BORDER_CRISP))
+                .corner_radius(4.0)
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    // (No line wraps: the box is as wide as its widest line,
+                    // not the first's.)
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                    let (fps, real) = shown_rate(stats);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{fps:.0}")).size(20.0).strong().color(fps_color(fps)));
+                        ui.label(RichText::new("FPS").size(10.0).strong().color(ROSE));
+                        if let Some(real) = real {
+                            ui.label(RichText::new(real).size(10.0).color(DIM));
+                        }
+                    });
+                    ui.label(
+                        RichText::new(format!("1% low {:.0} · {:.1} ms", stats.low1_fps, stats.frame_ms)).size(10.5).color(DIM),
+                    );
+                });
+        });
+}
+
+/// The detailed stats' width (points).
+const DETAIL_WIDTH: f32 = 200.0;
+
+/// A size as the detailed stats give it: GB with a decimal from 1 GB on,
+/// else MB (both of 2^30 and 2^20 bytes, as the panel's).
+fn size(bytes: u64) -> String {
+    if bytes >= 1 << 30 { format!("{:.1} GB", gib(bytes)) } else { format!("{} MB", bytes >> 20) }
+}
+
+/// The RAM row's value: the working set (the process's RAM) first, the
+/// private commit beside it, labelled. The commit was the row's only figure
+/// and read 30-35 GB in the city, of which some 12-13 GB is the card's own
+/// memory, which this driver charges to the process's commit.
+pub(crate) fn ram_value(working_set: u64, commit: u64) -> String {
+    if working_set == 0 {
+        return format!("commit {}", size(commit));
+    }
+    format!("{} · commit {:.1}", size(working_set), gib(commit))
+}
+
+/// `text` right-aligned in a cell `width` points wide.
+fn cell(ui: &mut egui::Ui, width: f32, text: RichText) {
+    ui.allocate_ui_with_layout(vec2(width, 14.0), Layout::right_to_left(Align::Center), |ui| {
+        ui.label(text);
+    });
+}
+
+/// The detailed stats in the upper left corner (F3's second step), laid out
+/// after larp's panel: the game's frame rate (the shown one in brackets
+/// while frames are generated) and its frame time, the frame times of the
+/// last [`GRAPH_SECONDS`]; the slow frames of the last
+/// [`super::lows::WINDOW`] seconds; the card's busy share and the title
+/// memory copied a frame; our process's memory, the card's (by what holds
+/// it) and the PC's shared with the card; the host pipelines made.
+pub(crate) fn detail(ctx: &egui::Context, stats: &Stats) {
+    egui::Area::new(egui::Id::new("victory detailed stats"))
+        .anchor(Align2::LEFT_TOP, vec2(8.0, 8.0))
+        .interactable(false)
+        .order(egui::Order::Background)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(HUD_BG)
+                .stroke(Stroke::new(1.0f32, BORDER_CRISP))
+                .corner_radius(4.0)
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_width(DETAIL_WIDTH);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    ui.spacing_mut().item_spacing = vec2(4.0, 1.0);
+                    let text = |s: String, color: Color32| RichText::new(s).size(11.0).color(color);
+                    // A name on the left, a value on the right.
+                    let row = |ui: &mut egui::Ui, key: &str, value: String, color: Color32| {
+                        ui.horizontal(|ui| {
+                            ui.label(text(key.to_owned(), DIM));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(text(value, color));
+                            });
+                        });
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{:.0}", stats.fps)).size(20.0).strong().color(fps_color(stats.fps)));
+                        if let Some(g) = stats.generation.filter(|g| g.share > 0.0) {
+                            let tilde = if g.measured { "" } else { "~" };
+                            ui.label(RichText::new(format!("({tilde}{:.0})", g.presented_fps)).size(13.0).color(TEAL));
+                        }
+                        ui.label(RichText::new("fps").size(10.5).strong().color(ROSE));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let ms = stats.frame_ms;
+                            ui.label(RichText::new(format!("{ms:.1} ms")).size(13.0).color(frame_color(ms as f32)));
+                        });
+                    });
+                    graph(ui, stats, 26.0, false);
+                    ui.add_space(2.0);
+                    if let Some(lows) = stats.lows {
+                        for (key, ms) in [("1% low", lows.low1_ms), ("0.1% low", lows.low01_ms), ("longest", lows.longest_ms)] {
+                            ui.horizontal(|ui| {
+                                ui.label(text(key.to_owned(), DIM));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    cell(ui, 50.0, text(format!("{ms:.0} ms"), frame_color(ms)));
+                                    let fps = f64::from(super::lows::fps(ms));
+                                    cell(ui, 48.0, text(format!("{fps:.0} fps"), fps_color(fps)));
+                                });
+                            });
+                        }
+                    }
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(text("GPU".to_owned(), DIM));
+                        ui.label(text(format!("{:.0}%", stats.card_busy), share_color(stats.card_busy, 90.0, 99.0)));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(text(format!("{:.1} MB/frame copied", stats.copies_mb), TEXT));
+                        });
+                    });
+                    row(ui, "RAM", ram_value(stats.working_set, stats.commit), TEXT);
+                    if let Some((used, budget)) = stats.vram_local {
+                        let pct = used as f64 * 100.0 / budget.max(1) as f64;
+                        let warn = crate::vram::warn_percent() as f64;
+                        row(ui, "VRAM", format!("{:.1} / {:.1} GB", gib(used), gib(budget)), share_color(pct, warn, 100.0));
+                    }
+                    for &(held, bytes) in &stats.held {
+                        ui.horizontal(|ui| {
+                            ui.add_space(4.0);
+                            let (square, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+                            ui.painter().rect_filled(square, 1.0, held.color());
+                            let tone = if held == Held::Unnamed { DIM } else { SUBTEXT };
+                            ui.label(RichText::new(held.name()).size(10.5).color(tone));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(size(bytes)).size(10.5).color(SUBTEXT));
+                            });
+                        });
+                    }
+                    if let Some(used) = stats.vram_shared {
+                        let value = match stats.vram_shared_budget {
+                            Some(budget) => format!("{:.1} / {:.1} GB", gib(used), gib(budget)),
+                            None => format!("{:.1} GB", gib(used)),
+                        };
+                        row(ui, "shared", value, TEXT);
+                    }
+                    let [made, loaded, _] = stats.pipelines;
+                    let pipelines = match stats.pipelines_making {
+                        0 => (made + loaded).to_string(),
+                        n => format!("{} · {n} compiling", made + loaded),
+                    };
+                    row(ui, "pipelines", pipelines, if stats.pipelines_making > 0 { AMBER } else { TEXT });
                 });
         });
 }
@@ -1158,7 +1398,10 @@ fn stats_tab(ui: &mut egui::Ui, s: &Stats) {
                 let ram_share = s.ram_used as f64 / s.ram_total.max(1) as f64;
                 kv(ui, "System RAM", format!("{:.1} / {:.1} GiB", gib(s.ram_used), gib(s.ram_total)), TEXT);
                 bar(ui, ram_share, if ram_share >= 0.9 { AMBER } else { BLUE_ACCENT });
-                kv(ui, "Process commit", format!("{:.1} GiB", gib(s.commit)), DIM);
+                if s.working_set > 0 {
+                    kv(ui, "Process RAM (working set)", format!("{:.1} GiB", gib(s.working_set)), TEXT);
+                }
+                kv(ui, "Process commit (with the card's)", format!("{:.1} GiB", gib(s.commit)), DIM);
                 kv(ui, "System commit", format!("{:.1} / {:.1} GiB", gib(s.commit_used), gib(s.commit_total)), DIM);
             });
 
@@ -2281,8 +2524,13 @@ fn bottom_bar(ui: &mut egui::Ui, state: &mut MenuState, width: f32, open: &mut b
                         *open = false;
                     }
 
-                    let hud_on = super::hud_shown();
-                    if legend_action(ui, if hud_on { "HUD ON" } else { "HUD OFF" }, Some("F3"), false, true).clicked() {
+                    let hud = match super::hud() {
+                        super::Hud::Off => "HUD OFF",
+                        super::Hud::Counter => "HUD FPS",
+                        super::Hud::Detail => "HUD DETAIL",
+                        super::Hud::Panel => "HUD FULL",
+                    };
+                    if legend_action(ui, hud, Some("F3"), false, true).clicked() {
                         super::toggle_hud();
                     }
 
@@ -2575,6 +2823,7 @@ pub(crate) mod tests {
             vram_other: Some(2_700 << 20),
             vram_others: None,
             commit: 33 << 30,
+            working_set: 21 << 30,
             ram_used: 41 << 30,
             ram_total: 64 << 30,
             commit_used: 52 << 30,
@@ -2605,6 +2854,15 @@ pub(crate) mod tests {
         let lines = video_memory_lines(Some((17 << 30, 16 << 30)), Some(24 << 30), Some(1 << 29));
         assert_eq!(lines, ["17.0 of 16.0 GiB budget", "capacity 24.0 GiB · shared 0.5 GiB"]);
         assert_eq!(video_memory_lines(None, None, Some(0))[0], "N/A of N/A GiB budget");
+    }
+
+    /// The RAM row shows the working set first and the commit beside it,
+    /// labelled; with no working set known, the commit, labelled.
+    #[test]
+    fn the_ram_row_shows_the_working_set_and_the_commit_beside_it() {
+        assert_eq!(ram_value(21_400 << 20, 34_800 << 20), "20.9 GB · commit 34.0");
+        assert_eq!(ram_value(900 << 20, 2 << 30), "900 MB · commit 2.0");
+        assert_eq!(ram_value(0, 30 << 30), "commit 30.0 GB");
     }
 
     #[test]
@@ -2677,6 +2935,86 @@ pub(crate) mod tests {
         stats.generation = Some(Generation { presented_fps: 118.0, real_fps: 60.0, measured: true, share: 1.0, hudless: 1.0 });
         let out = ctx.run(egui::RawInput::default(), |ctx| hud(ctx, &stats));
         assert!(!out.shapes.is_empty());
+    }
+
+    /// The fps counter is built without a panic, with and without frame
+    /// generation (measured and estimated), small and in the upper left
+    /// corner, on two lines: neither wraps to the other's width, also when
+    /// its first frame had shorter numbers (an area keeps the size of its
+    /// frame before, and text wrapped to it stays wrapped).
+    #[test]
+    fn the_fps_counter_builds() {
+        for generation in [
+            None,
+            Some(Generation { presented_fps: 118.0, real_fps: 60.0, measured: true, share: 1.0, hudless: 1.0 }),
+            Some(Generation { presented_fps: 90.0, real_fps: 60.0, measured: false, share: 0.5, hudless: 0.0 }),
+        ] {
+            let ctx = egui::Context::default();
+            apply_style(&ctx);
+            let stats = Stats { generation, ..sample_stats() };
+            let first = Stats::default();
+            for s in [&first, &stats, &stats, &stats] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| counter(ctx, s));
+                assert!(!out.shapes.is_empty());
+            }
+            let rect = ctx.memory(|m| m.area_rect(egui::Id::new("victory fps counter"))).expect("the counter's area");
+            assert!(rect.min.x <= 10.0 && rect.min.y <= 10.0, "{rect:?}");
+            assert!(rect.width() < 214.0, "{rect:?}");
+            // Two lines (sizes 20 and 10.5, 4 point margins), and at least as
+            // wide as the second line's text.
+            assert!(rect.height() < 48.0, "{rect:?}");
+            let second = ctx.fonts_mut(|f| {
+                let text = format!("1% low {:.0} · {:.1} ms", stats.low1_fps, stats.frame_ms);
+                f.layout_no_wrap(text, egui::FontId::proportional(10.5), DIM).size().x
+            });
+            assert!(rect.width() > 90.0 && rect.width() >= second, "{rect:?}, the second line {second}");
+        }
+    }
+
+    /// The detailed stats build in the upper left corner, with and without
+    /// their numbers yet, at their width, and grow a row per part of memory.
+    #[test]
+    fn the_detailed_stats_build() {
+        use super::super::lows::Lows;
+        let lows = Lows { low1_ms: 133.0, low01_ms: 521.0, longest_ms: 543.0, frames: 900 };
+        let held = vec![(Held::Textures, 3 << 30), (Held::Unnamed, 1 << 30), (Held::Copies, 700 << 20)];
+        let mut heights = Vec::new();
+        for (generation, held) in [
+            (None, Vec::new()),
+            (Some(Generation { presented_fps: 56.0, real_fps: 28.0, measured: true, share: 1.0, hudless: 1.0 }), held),
+        ] {
+            let ctx = egui::Context::default();
+            apply_style(&ctx);
+            let stats = Stats {
+                generation,
+                lows: Some(lows),
+                held,
+                vram_shared: Some(1 << 30),
+                vram_shared_budget: Some(18 << 30),
+                copies_mb: 12.5,
+                ..sample_stats()
+            };
+            let first = Stats::default();
+            for s in [&first, &stats, &stats, &stats] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| detail(ctx, s));
+                assert!(!out.shapes.is_empty());
+            }
+            let rect = ctx.memory(|m| m.area_rect(egui::Id::new("victory detailed stats"))).expect("the area");
+            assert!(rect.min.x <= 10.0 && rect.min.y <= 10.0, "{rect:?}");
+            assert!(rect.width() >= DETAIL_WIDTH && rect.width() < DETAIL_WIDTH + 40.0, "{rect:?}");
+            heights.push(rect.height());
+        }
+        assert!(heights[1] > heights[0] + 30.0, "{heights:?}");
+        assert_eq!(size(3 << 30), "3.0 GB");
+        assert_eq!(size(700 << 20), "700 MB");
     }
 
     /// Generating, the big number is the presented frames and the game's

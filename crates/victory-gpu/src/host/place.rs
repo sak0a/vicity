@@ -368,19 +368,175 @@ pub(super) enum FullWait {
 /// how many there are).
 static FULL_WAITS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
-/// [`FULL_WAITS`], taken.
+/// [`FULL_WAITS`], taken. With [`scoped`] on, the scoped barriers' line is
+/// written here as well (this is asked once for each frame-rate line).
 pub(super) fn full_waits() -> [u64; 5] {
-    std::array::from_fn(|i| FULL_WAITS[i].swap(0, Ordering::Relaxed))
+    let full = std::array::from_fn(|i| FULL_WAITS[i].swap(0, Ordering::Relaxed));
+    if scoped() {
+        scoped_line(&full);
+    }
+    full
 }
 
-/// Everything recorded so far is done, and seen, before what follows.
-///
-/// # Safety
-/// An open list.
-pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList, who: FullWait) {
-    FULL_WAITS[who as usize].fetch_add(1, Ordering::Relaxed);
+/// Whether the waits around a copy at its place are barriers that name what
+/// the copy needs ([`Wait`]) instead of full waits
+/// (`VICTORY_PLACE_BARRIERS_SCOPED=1`; off: full waits, as before). Only
+/// with enhanced barriers: without them the full wait stays as it is.
+fn scoped() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACE_BARRIERS_SCOPED"))
+}
+
+/// Since the last line, with [`scoped`]: scoped barriers recorded, by
+/// [`FullWait`] (joints have none).
+static SCOPED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Since the last line, with [`scoped`]: full waits kept because the copy's
+/// source is memory in place ([`plan`]; counted in
+/// [`FULL_WAITS`] too).
+static KEPT_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The line of [`scoped`]: per frame (the title's presents since the last).
+fn scoped_line(full: &[u64; 5]) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::queue::title_presents();
+    let frames = now.saturating_sub(LAST.swap(now, Ordering::Relaxed)).max(1) as f64;
+    let s: [f64; 4] = std::array::from_fn(|i| SCOPED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let kept = KEPT_FULL.swap(0, Ordering::Relaxed) as f64 / frames;
+    let copies = full[..4].iter().sum::<u64>() as f64 / frames;
+    tracing::info!(
+        "barriers around copies at their place per frame (VICTORY_PLACE_BARRIERS_SCOPED=1): full waits {copies:.1} (of them \
+         {kept:.1} kept for sources in place; joints not counted), scoped barriers {:.1}: before a copy {:.1}, between the halves \
+         of one within a buffer {:.1}, after one {:.1}, around the source of a copy into a texture {:.1}",
+        s.iter().sum::<f64>(),
+        s[0],
+        s[1],
+        s[2],
+        s[3],
+    );
+}
+
+/// The places of a wait around a copy at its place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Site {
+    /// Before a buffer copy ([`HostList::place_copy`]).
+    Before,
+    /// Between its two halves within one buffer (source to the buffer
+    /// between, then that to the destination).
+    Between,
+    /// After it.
+    After,
+    /// Before the copy of a texture copy's source into the buffer between
+    /// ([`HostList::place_source`]).
+    SourceBefore,
+    /// After that, before the texture copy reads it.
+    SourceAfter,
+}
+
+impl Site {
+    fn who(self) -> FullWait {
+        match self {
+            Site::Before => FullWait::Before,
+            Site::Between => FullWait::Between,
+            Site::After => FullWait::After,
+            Site::SourceBefore | Site::SourceAfter => FullWait::Source,
+        }
+    }
+
+    /// The scoped barrier for it.
+    fn scoped(self) -> Wait {
+        match self {
+            Site::Before | Site::SourceBefore => Wait::IntoCopy,
+            Site::Between | Site::SourceAfter => Wait::CopyToCopy,
+            Site::After => Wait::OutOfCopy,
+        }
+    }
+}
+
+/// What is recorded at a [`Site`]. All are global barriers (all memory, no
+/// layouts): the buffers involved are committed resources that legacy
+/// transitions name as well (the buffer between), and global barriers keep
+/// those untouched, as the full wait did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wait {
+    /// Everything before, done and seen by everything after (all stages, all
+    /// access): the full wait.
+    Full,
+    /// Before a copy: every earlier write of the list that the copy may read
+    /// (a shader's unordered access, a copy's or `WriteBufferImmediate`'s
+    /// write: copy destination) is done and seen by copies; every earlier
+    /// reader of the destination is done before it is written (stages: all,
+    /// so nothing that reads or writes a buffer is left out, larp
+    /// `c2821e4`). Render target and depth writes are not flushed: neither
+    /// lies over a host copy that is not memory in place.
+    IntoCopy,
+    /// Between two copies, where the first's destination is the second's
+    /// source (the buffer between): copies to copies, copy destination to
+    /// copy source (and destination, for the halves within one buffer).
+    CopyToCopy,
+    /// After a copy: what it wrote is seen by whatever reads or writes a
+    /// buffer later (vertex, index, constant, shader resource, unordered
+    /// access, indirect arguments, predication; copies, a copy destination
+    /// that is a copy's source later included; acceleration structure builds
+    /// that read geometry; clears of unordered access).
+    OutOfCopy,
+}
+
+/// The wait at `site`: full unless `on` ([`scoped`]) and the site does not
+/// keep it (`keeps_full`: the source is memory in place, over which the
+/// title's textures and render targets may lie).
+fn plan(on: bool, site: Site, keeps_full: bool) -> Wait {
+    if !on || keeps_full { Wait::Full } else { site.scoped() }
+}
+
+/// The global barrier of a [`Wait`].
+fn global(wait: Wait) -> D3D12_GLOBAL_BARRIER {
+    match wait {
+        Wait::Full => D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        },
+        Wait::IntoCopy => D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST,
+        },
+        Wait::CopyToCopy => D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST,
+        },
+        Wait::OutOfCopy => D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING
+                | D3D12_BARRIER_SYNC_INDEX_INPUT
+                | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+                | D3D12_BARRIER_SYNC_COPY
+                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
+                | D3D12_BARRIER_SYNC_RAYTRACING
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_VERTEX_BUFFER
+                | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER
+                | D3D12_BARRIER_ACCESS_INDEX_BUFFER
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT
+                | D3D12_BARRIER_ACCESS_PREDICATION
+                | D3D12_BARRIER_ACCESS_COPY_SOURCE
+                | D3D12_BARRIER_ACCESS_COPY_DEST,
+        },
+    }
+}
+
+/// Whether the card has enhanced barriers.
+fn enhanced(host: &Host) -> bool {
     static ENHANCED: OnceLock<bool> = OnceLock::new();
-    let enhanced = *ENHANCED.get_or_init(|| {
+    *ENHANCED.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
         // SAFETY: a feature structure of its size.
         let known = unsafe {
@@ -391,23 +547,62 @@ pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList,
             )
         };
         known.is_ok() && o.EnhancedBarriersSupported.as_bool()
-    });
+    })
+}
+
+/// Records `barrier`; `false` (nothing recorded) without enhanced barriers.
+///
+/// # Safety
+/// An open list.
+unsafe fn global_barrier(host: &Host, list: &ID3D12GraphicsCommandList, barrier: D3D12_GLOBAL_BARRIER) -> bool {
+    if !enhanced(host) {
+        return false;
+    }
+    let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() else {
+        return false;
+    };
+    let all = [barrier];
     // SAFETY: the caller's.
     unsafe {
-        if enhanced && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() {
-            let all = [D3D12_GLOBAL_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_ALL,
-                SyncAfter: D3D12_BARRIER_SYNC_ALL,
-                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-            }];
-            list.Barrier(&[D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_GLOBAL,
-                NumBarriers: 1,
-                Anonymous: D3D12_BARRIER_GROUP_0 {
-                    pGlobalBarriers: all.as_ptr(),
-                },
-            }]);
+        list.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pGlobalBarriers: all.as_ptr(),
+            },
+        }]);
+    }
+    true
+}
+
+/// The wait at `site` ([`plan`]): a scoped barrier, or [`wait_for_all`]
+/// (also where the card has no enhanced barriers, as it is).
+///
+/// # Safety
+/// An open list.
+unsafe fn copy_wait(host: &Host, list: &ID3D12GraphicsCommandList, site: Site, keeps_full: bool) {
+    let on = scoped();
+    let wait = plan(on, site, keeps_full);
+    // SAFETY (both): the caller's.
+    if wait != Wait::Full && unsafe { global_barrier(host, list, global(wait)) } {
+        SCOPED[site.who() as usize].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if on && keeps_full {
+        KEPT_FULL.fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe { wait_for_all(host, list, site.who()) };
+}
+
+/// Everything recorded so far is done, and seen, before what follows.
+///
+/// # Safety
+/// An open list.
+pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList, who: FullWait) {
+    FULL_WAITS[who as usize].fetch_add(1, Ordering::Relaxed);
+    // SAFETY: the caller's.
+    unsafe {
+        if global_barrier(host, list, global(Wait::Full)) {
             return;
         }
         let alias = D3D12_RESOURCE_BARRIER {
@@ -478,6 +673,24 @@ impl HostList {
         } else {
             crate::shadow::peek(dst as u64, len as u64)
         };
+        // In place by `VICTORY_INPLACE=2`: a buffer the title copies into is
+        // let go there (`crate::inplace::copied_into` says why) and is a
+        // copy from here on, this copy's destination already. What other
+        // memory in place takes (renderer port 1's) is done at submission,
+        // as before.
+        let to = match to {
+            Some(placed) if placed.in_place() => match crate::inplace::copied_into(dst as u64, len as u64) {
+                true => crate::shadow::find(dst as u64, len as u64),
+                false => Some(placed),
+            },
+            None => {
+                // No copy yet (done at submission, as before): its buffer is
+                // not placed when a draw asks for it.
+                crate::inplace::copied_into(dst as u64, len as u64);
+                None
+            }
+            to => to,
+        };
         let Some(to) = to.filter(|s| !s.in_place()) else {
             return false;
         };
@@ -495,9 +708,11 @@ impl HostList {
         crate::host::copy_wait::asking(crate::host::copy_wait::Asked::PlacedDestination);
         to.refresh(self, dst as u64, len as u64);
         let _step = self.pass_ours(super::passes::Ours::Placed);
+        // A source in place keeps its full wait ([`plan`]).
+        let in_place = own.as_ref().is_some_and(|from| from.in_place());
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
-        unsafe { wait_for_all(host, &self.list, FullWait::Before) };
+        unsafe { copy_wait(host, &self.list, Site::Before, in_place) };
         match (&own, &scratch) {
             (Some(from), _) => {
                 crate::host::copy_wait::asking(crate::host::copy_wait::Asked::PlacedSource);
@@ -510,7 +725,7 @@ impl HostList {
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                        wait_for_all(host, &self.list, FullWait::Between);
+                        copy_wait(host, &self.list, Site::Between, false);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
                 } else {
@@ -523,7 +738,7 @@ impl HostList {
             },
             (None, None) => return false,
         }
-        unsafe { wait_for_all(host, &self.list, FullWait::After) };
+        unsafe { copy_wait(host, &self.list, Site::After, false) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
@@ -543,7 +758,7 @@ impl HostList {
             deferred.placed.copied(dst, src, len);
         }
         deferred.title_written();
-        self.changed_something();
+        self.changed_because(crate::census::why::PLACED);
         true
     }
 
@@ -563,10 +778,10 @@ impl HostList {
         let _step = self.pass_ours(super::passes::Ours::Placed);
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
-            wait_for_all(host, &self.list, FullWait::Source);
+            copy_wait(host, &self.list, Site::SourceBefore, from.in_place());
             self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
             self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            wait_for_all(host, &self.list, FullWait::Source);
+            copy_wait(host, &self.list, Site::SourceAfter, false);
         }
         Some(between)
     }
@@ -659,6 +874,171 @@ mod tests {
         // Onto itself: not kept.
         s.copied(0x3000, 0x3080, 0x100);
         assert_eq!(s.from(0x3000, 0x10), None);
+    }
+
+    /// The waits at the sites of one copy, in their order: a copy, one within
+    /// a buffer, one into a texture's source.
+    fn copy_waits(on: bool, sites: &[Site], in_place: bool) -> Vec<D3D12_GLOBAL_BARRIER> {
+        sites
+            .iter()
+            .map(|&s| global(plan(on, s, in_place && matches!(s, Site::Before | Site::SourceBefore))))
+            .collect()
+    }
+
+    const COPY: &[Site] = &[Site::Before, Site::After];
+    const WITHIN: &[Site] = &[Site::Before, Site::Between, Site::After];
+    const SOURCE: &[Site] = &[Site::SourceBefore, Site::SourceAfter];
+
+    fn has_sync(b: D3D12_BARRIER_SYNC, s: D3D12_BARRIER_SYNC) -> bool {
+        b.0 & s.0 == s.0
+    }
+
+    fn has_access(b: D3D12_BARRIER_ACCESS, a: D3D12_BARRIER_ACCESS) -> bool {
+        b.0 & a.0 == a.0
+    }
+
+    fn same(a: &D3D12_GLOBAL_BARRIER, b: &D3D12_GLOBAL_BARRIER) -> bool {
+        (a.SyncBefore, a.SyncAfter, a.AccessBefore, a.AccessAfter) == (b.SyncBefore, b.SyncAfter, b.AccessBefore, b.AccessAfter)
+    }
+
+    #[test]
+    fn switch_off_keeps_the_full_waits() {
+        let full = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        };
+        for sites in [COPY, WITHIN, SOURCE] {
+            for in_place in [false, true] {
+                let waits = copy_waits(false, sites, in_place);
+                assert_eq!(waits.len(), sites.len());
+                assert!(waits.iter().all(|w| same(w, &full)));
+            }
+        }
+        // Who is counted, as before.
+        let who: Vec<_> = [Site::Before, Site::Between, Site::After, Site::SourceBefore, Site::SourceAfter]
+            .map(|s| s.who() as usize)
+            .into();
+        assert_eq!(who, [0, 1, 2, 3, 3]);
+    }
+
+    #[test]
+    fn scoped_waits_of_a_copy() {
+        let w = copy_waits(true, WITHIN, false);
+        // Before: every earlier write (any stage) seen by the copy that reads
+        // and writes; nothing about render targets or depth.
+        assert!(has_sync(w[0].SyncBefore, D3D12_BARRIER_SYNC_ALL));
+        assert_eq!(w[0].SyncAfter, D3D12_BARRIER_SYNC_COPY);
+        assert!(has_access(w[0].AccessBefore, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST));
+        assert!(has_access(w[0].AccessAfter, D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST));
+        // Between: the first half's destination is the second's source.
+        assert_eq!((w[1].SyncBefore, w[1].SyncAfter), (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COPY));
+        assert!(has_access(w[1].AccessBefore, D3D12_BARRIER_ACCESS_COPY_DEST));
+        assert!(has_access(w[1].AccessAfter, D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST));
+        // None of them flushes render targets or depth, or waits for all.
+        for b in &w {
+            assert_ne!(b.AccessBefore, D3D12_BARRIER_ACCESS_COMMON);
+            assert_ne!(b.AccessAfter, D3D12_BARRIER_ACCESS_COMMON);
+            assert_ne!(b.SyncAfter, D3D12_BARRIER_SYNC_ALL);
+            let target = D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+                | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+                | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+                | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0;
+            assert_eq!((b.AccessBefore.0 | b.AccessAfter.0) & target, 0);
+        }
+        // A plain copy has the same before and after.
+        let c = copy_waits(true, COPY, false);
+        assert!(same(&c[0], &w[0]) && same(&c[1], &w[2]));
+        // A source in place keeps its full wait before; the rest is scoped.
+        let p = copy_waits(true, COPY, true);
+        assert_eq!(p[0].AccessBefore, D3D12_BARRIER_ACCESS_COMMON);
+        assert!(same(&p[1], &w[2]));
+    }
+
+    #[test]
+    fn a_destination_is_seen_by_shaders_right_after() {
+        let after = global(plan(true, Site::After, false));
+        assert_eq!(after.SyncBefore, D3D12_BARRIER_SYNC_COPY);
+        assert!(has_access(after.AccessBefore, D3D12_BARRIER_ACCESS_COPY_DEST));
+        for s in [
+            D3D12_BARRIER_SYNC_ALL_SHADING,
+            D3D12_BARRIER_SYNC_INDEX_INPUT,
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+            D3D12_BARRIER_SYNC_RAYTRACING,
+            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+        ] {
+            assert!(has_sync(after.SyncAfter, s), "{s:?}");
+        }
+        for a in [
+            D3D12_BARRIER_ACCESS_VERTEX_BUFFER,
+            D3D12_BARRIER_ACCESS_CONSTANT_BUFFER,
+            D3D12_BARRIER_ACCESS_INDEX_BUFFER,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            D3D12_BARRIER_ACCESS_PREDICATION,
+            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            D3D12_BARRIER_ACCESS_COPY_DEST,
+        ] {
+            assert!(has_access(after.AccessAfter, a), "{a:?}");
+        }
+    }
+
+    /// A copy's destination is the source of the next (a copy, a texture
+    /// copy's source): the first's after and the second's before each carry
+    /// copy destination to copy source on copies.
+    #[test]
+    fn a_copy_chain_destination_to_source() {
+        for next in [Site::Before, Site::SourceBefore] {
+            let chain = [global(plan(true, Site::After, false)), global(plan(true, next, false))];
+            for b in &chain {
+                assert!(has_sync(b.SyncBefore, D3D12_BARRIER_SYNC_COPY) || has_sync(b.SyncBefore, D3D12_BARRIER_SYNC_ALL));
+                assert!(has_access(b.AccessBefore, D3D12_BARRIER_ACCESS_COPY_DEST));
+                assert!(has_sync(b.SyncAfter, D3D12_BARRIER_SYNC_COPY));
+                assert!(has_access(b.AccessAfter, D3D12_BARRIER_ACCESS_COPY_SOURCE));
+            }
+        }
+        // The buffer between, read by the texture copy.
+        let s = copy_waits(true, SOURCE, false);
+        assert_eq!((s[1].SyncBefore, s[1].SyncAfter), (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COPY));
+        assert!(has_access(s[1].AccessBefore, D3D12_BARRIER_ACCESS_COPY_DEST));
+        assert!(has_access(s[1].AccessAfter, D3D12_BARRIER_ACCESS_COPY_SOURCE));
+    }
+
+    /// Every access a scoped barrier names has a stage of it that does that
+    /// access (what the debug layer checks).
+    #[test]
+    fn scoped_accesses_match_their_stages() {
+        let s = |v: &[D3D12_BARRIER_SYNC]| v.iter().fold(0, |m, s| m | s.0);
+        let shading = s(&[D3D12_BARRIER_SYNC_ALL_SHADING]);
+        let fits: [(D3D12_BARRIER_ACCESS, i32); 9] = [
+            (D3D12_BARRIER_ACCESS_VERTEX_BUFFER, shading | s(&[D3D12_BARRIER_SYNC_VERTEX_SHADING])),
+            (D3D12_BARRIER_ACCESS_CONSTANT_BUFFER, shading),
+            (D3D12_BARRIER_ACCESS_INDEX_BUFFER, s(&[D3D12_BARRIER_SYNC_INDEX_INPUT])),
+            (D3D12_BARRIER_ACCESS_SHADER_RESOURCE, shading | s(&[D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE])),
+            (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, shading | s(&[D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW])),
+            (D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, s(&[D3D12_BARRIER_SYNC_EXECUTE_INDIRECT])),
+            (D3D12_BARRIER_ACCESS_PREDICATION, s(&[D3D12_BARRIER_SYNC_PREDICATION])),
+            (D3D12_BARRIER_ACCESS_COPY_SOURCE, s(&[D3D12_BARRIER_SYNC_COPY])),
+            (D3D12_BARRIER_ACCESS_COPY_DEST, s(&[D3D12_BARRIER_SYNC_COPY])),
+        ];
+        let all = D3D12_BARRIER_SYNC_ALL.0;
+        for wait in [Wait::IntoCopy, Wait::CopyToCopy, Wait::OutOfCopy] {
+            let b = global(wait);
+            for (sync, access) in [(b.SyncBefore, b.AccessBefore), (b.SyncAfter, b.AccessAfter)] {
+                let mut left = access.0;
+                for (a, stages) in fits {
+                    if access.0 & a.0 != 0 {
+                        assert!(sync.0 & (stages | all) != 0, "{wait:?}: {a:?} without its stage in {sync:?}");
+                        left &= !a.0;
+                    }
+                }
+                assert_eq!(left, 0, "{wait:?}: an access not checked");
+            }
+        }
     }
 
     /// What copies with two sides cost to make (ignored: a measurement for

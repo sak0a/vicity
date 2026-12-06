@@ -48,8 +48,16 @@ pub mod bvh_calls;
 pub mod bvh_sizes;
 #[cfg(windows)]
 mod cores;
+/// Why table entries take the slow path, and what binding costs
+/// (`VICTORY_BIND_CENSUS=1`; off by default).
+#[cfg(windows)]
+mod census;
 #[cfg(windows)]
 mod cardall;
+/// Buffer classes from the title's creation call (`VICTORY_CARD_CLASS`; off
+/// by default): its census, its audit, card-owned buffers left on the card.
+#[cfg(windows)]
+pub mod cardclass;
 #[cfg(windows)]
 mod cardowns;
 #[cfg(windows)]
@@ -65,8 +73,14 @@ pub mod dxgi;
 pub mod external;
 pub mod fence;
 pub mod frame;
+/// When the title is told a frame is done (`VICTORY_FRAME_END_FENCE`; landed by default).
+#[cfg(windows)]
+mod frame_end;
 #[cfg(windows)]
 pub mod framegen;
+/// Streamed geometry's windows on the card (`VICTORY_GEOMETRY_ON_CARD=1`).
+#[cfg(windows)]
+mod geomcard;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
@@ -127,6 +141,9 @@ mod memory;
 mod shadow;
 #[cfg(windows)]
 mod soft;
+/// What the screen shows: refreshes per shown picture (`VICTORY_SHOWN_INTERVALS=1`; off by default).
+#[cfg(windows)]
+mod shown;
 /// DirectStorage's reads as they complete: the long-frame line's count of
 /// bytes taken again that a read put there before, and `VICTORY_COPY_AHEAD`.
 #[cfg(windows)]
@@ -166,6 +183,14 @@ mod watch;
 mod watchdraw;
 #[cfg(windows)]
 mod texback;
+/// AMD Anti-Lag 2 at the title's game tick (`VICTORY_ANTILAG2=1`; off by
+/// default, nothing hooked without it or the tick meter).
+#[cfg(windows)]
+pub mod antilag;
+/// Time from the title's game tick to our Present of its frame
+/// (`VICTORY_TICK_METER=1`, and with Anti-Lag 2; off by default).
+#[cfg(windows)]
+mod tick_meter;
 
 #[cfg(windows)]
 pub use cores::{title_named_processors, title_names_processors};

@@ -48,6 +48,48 @@ pub(crate) fn on() -> bool {
     crate::toggled!("VICTORY_VRAM_POLICY")
 }
 
+/// The budget of the card's memory the layer goes by: the system's, or
+/// `VICTORY_CARD_BUDGET_MB` where that is lower (off unless set; 2,048 MB at
+/// least). Every reader of the budget (`Host::video_memory`: this policy's
+/// lines, the room for new textures, the BLAS budget, the windows' and
+/// buffers' gates) then keeps under it, as larp's `--card-budget`. On this
+/// driver the card's memory counts in the process's private commit, so what
+/// the card keeps less the commit does too; it is not RAM.
+pub(crate) fn budget_for_us(system: u64) -> u64 {
+    match budget_asked() {
+        Some(asked) => capped_budget(system, asked),
+        None => system,
+    }
+}
+
+/// `VICTORY_CARD_BUDGET_MB` in bytes, said once.
+fn budget_asked() -> Option<u64> {
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let spec = std::env::var("VICTORY_CARD_BUDGET_MB").ok()?;
+        let asked = parse_card_budget(&spec);
+        match asked {
+            Some(b) => tracing::info!(
+                "card memory: the layer's budget is at most {} MB (VICTORY_CARD_BUDGET_MB); the lower of it and the system's holds, and the policy's lines are shares of that",
+                b >> 20
+            ),
+            None => tracing::warn!("VICTORY_CARD_BUDGET_MB={spec}: expected 2048 MB or more; the system's budget holds"),
+        }
+        asked
+    })
+}
+
+/// `VICTORY_CARD_BUDGET_MB`'s value in bytes: 2,048 MB or more.
+fn parse_card_budget(spec: &str) -> Option<u64> {
+    spec.trim().parse::<u64>().ok().filter(|&mb| mb >= 2048).map(|mb| mb << 20)
+}
+
+/// The lower of the system's budget and the one asked for; a system that
+/// says 0 (no budget known) stays 0.
+fn capped_budget(system: u64, asked: u64) -> u64 {
+    if system == 0 { 0 } else { system.min(asked) }
+}
+
 /// Whether the line new textures stop at lies above the line the sweep
 /// drains to by eight points (`VICTORY_VRAM_GAP`, on; `0`: both at 90, as in
 /// the build that played play-20261128-164643; A/B-able): [`lines_for`].
@@ -1040,6 +1082,22 @@ mod tests {
     use super::*;
 
     const MB: u64 = 1 << 20;
+
+    /// `VICTORY_CARD_BUDGET_MB` only lowers the budget, never below 2 GB,
+    /// and an unknown budget stays unknown.
+    #[test]
+    fn the_card_budget_asked_only_lowers_the_systems() {
+        assert_eq!(parse_card_budget("10240"), Some(10_240 * MB));
+        assert_eq!(parse_card_budget(" 2048 "), Some(2_048 * MB));
+        assert_eq!(parse_card_budget("2047"), None);
+        assert_eq!(parse_card_budget("lots"), None);
+        assert_eq!(capped_budget(14_245 * MB, 10_240 * MB), 10_240 * MB);
+        assert_eq!(capped_budget(9_000 * MB, 10_240 * MB), 9_000 * MB);
+        assert_eq!(capped_budget(0, 10_240 * MB), 0);
+        // The policy's line is then a share of the lower budget: 85 % of
+        // 10,240 MB.
+        assert_eq!(capped_budget(14_245 * MB, 10_240 * MB) / 100 * 85, 10_240 * MB / 100 * 85);
+    }
 
     #[test]
     fn levels_are_given_up_when_two_looks_a_second_apart_agree() {

@@ -938,6 +938,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
+    let _stamp = list.pass_ours(crate::host::passes::Ours::AliasCopies);
     let before = list.transition(source, COPY_SOURCE).map(|(texture, before)| {
         let state = crate::host::legal_state(texture, COPY_SOURCE);
         let barrier = crate::host::transition(
@@ -2864,6 +2865,9 @@ fn mapped_bytes_cached(start: usize, len: usize, ask: impl FnOnce() -> u64) -> u
     if crate::soft::streaming_1155() || !crate::toggled!("VICTORY_MAPPED_CACHE") {
         return ask();
     }
+    if let Some(frames) = mapped_shared() {
+        return MAPPED_SHARED.answer(start, len, crate::frame::current(), frames, crate::watch::changes, ask);
+    }
     let (frame, changes) = (crate::frame::current(), crate::watch::changes());
     // (While a change is under way, nothing is kept.)
     let steady = changes % 2 == 0;
@@ -2896,6 +2900,160 @@ fn mapped_bytes_cached(start: usize, len: usize, ask: impl FnOnce() -> u64) -> u
 /// Since the start: [`mapped_bytes`] answered from what this thread kept,
 /// and asked of the kernel.
 pub(crate) static MAPPED_CACHE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Round 28, `VICTORY_MAPPED_SHARED=1` (off by default): the answers of
+/// [`mapped_bytes_cached`] kept in one table all threads share, across
+/// frames, instead of per thread for the frame. An answer stays good while
+/// no change of what title memory shows began or ended since it was asked
+/// (`crate::watch::changes`, which the title's own mapping calls move too:
+/// `victory-hle`'s `xmem` holds `title_memory_remapping` for them), and for
+/// at most `VICTORY_MAPPED_SHARED_FRAMES` frames (8 by default; a bound for
+/// what moves no count, if anything does). Ten translating threads asked the
+/// kernel the same question every frame: 281 samples of
+/// `NtQueryVirtualMemory`, 1.59 ms a frame, at 61 % hits per thread
+/// (`D:\victory-runs\research\cpu-bottleneck-fable.md` 2.11). The counts of
+/// [`MAPPED_CACHE`] count its answers as the thread's ones were.
+///
+/// `Some(frames)`: on, answers kept that many frames.
+fn mapped_shared() -> Option<u64> {
+    static ON: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = mapped_shared_of(
+            std::env::var("VICTORY_MAPPED_SHARED").ok().as_deref(),
+            std::env::var("VICTORY_MAPPED_SHARED_FRAMES").ok().as_deref(),
+        );
+        if let Some(frames) = on {
+            tracing::info!(frames, "VICTORY_MAPPED_SHARED=1: textures' mapped bytes answered from one table of all threads, kept across frames while no mapping changed");
+        }
+        on
+    })
+}
+
+/// [`mapped_shared`] of the two switches' values.
+fn mapped_shared_of(on: Option<&str>, frames: Option<&str>) -> Option<u64> {
+    (on.map(str::trim) == Some("1"))
+        .then(|| frames.and_then(|f| f.trim().parse::<u64>().ok()).filter(|&f| f >= 1).unwrap_or(8))
+}
+
+static MAPPED_SHARED: MappedShared = MappedShared::new();
+
+/// The shared table of [`mapped_shared`]: by range, the frame and the count
+/// of changes it was asked at, and the answer; in shards by the range's
+/// start, each a lock held only to look or to put.
+struct MappedShared {
+    shards: [std::sync::Mutex<Option<MappedKept>>; MappedShared::SHARDS],
+}
+
+type MappedKept = std::collections::HashMap<(usize, usize), (u64, u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+impl MappedShared {
+    const SHARDS: usize = 64;
+    /// Entries a shard keeps at most; beyond, those of older frames go.
+    const ROOM: usize = 1024;
+
+    const fn new() -> Self {
+        MappedShared { shards: [const { std::sync::Mutex::new(None) }; MappedShared::SHARDS] }
+    }
+
+    fn shard(&self, start: usize) -> &std::sync::Mutex<Option<MappedKept>> {
+        // (Textures lie on 64 KiB at least: the bits above those.)
+        &self.shards[(start >> 16).wrapping_mul(0x9e37_79b9) % Self::SHARDS]
+    }
+
+    /// The answer for `[start, start + len)` at `frame`: kept, if asked at
+    /// most `frames` frames ago with `changes()` as it is now and steady;
+    /// else `ask`ed and kept if `changes()` stood meanwhile.
+    fn answer(&self, start: usize, len: usize, frame: u64, frames: u64, changes: impl Fn() -> u64, ask: impl FnOnce() -> u64) -> u64 {
+        let now = changes();
+        // (While a change is under way, nothing is kept.)
+        let steady = now % 2 == 0;
+        let shard = self.shard(start);
+        if steady {
+            let found = shard.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|kept| kept.get(&(start, len)).copied());
+            if let Some((f, c, bytes)) = found
+                && c == now
+                && frame >= f
+                && frame - f < frames
+            {
+                MAPPED_CACHE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return bytes;
+            }
+        }
+        MAPPED_CACHE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let bytes = ask();
+        if steady && changes() == now {
+            let mut held = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let kept = held.get_or_insert_with(MappedKept::default);
+            if kept.len() >= Self::ROOM {
+                kept.retain(|_, v| v.1 == now && frame.saturating_sub(v.0) < frames);
+                if kept.len() >= Self::ROOM {
+                    kept.clear();
+                }
+            }
+            kept.insert((start, len), (frame, now, bytes));
+        }
+        bytes
+    }
+}
+
+#[cfg(test)]
+mod mapped_shared_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// Round 28: an answer is kept across threads and frames while the
+    /// count of changes stands, for at most the frames given; asked again
+    /// when the count moved, and not kept while a change is under way or
+    /// when one happened during the asking.
+    #[test]
+    fn answers_are_shared_while_no_mapping_changed() {
+        let table = MappedShared::new();
+        let asked = Cell::new(0u32);
+        let ask = |bytes: u64| {
+            asked.set(asked.get() + 1);
+            bytes
+        };
+        let (start, len) = (0x7_0000_0000usize, 0x4_0000usize);
+        assert_eq!(table.answer(start, len, 10, 8, || 4, || ask(100)), 100);
+        // Another thread, later frames: kept.
+        let other = std::thread::scope(|s| s.spawn(|| table.answer(start, len, 17, 8, || 4, || 999)).join().unwrap());
+        assert_eq!(other, 100);
+        assert_eq!(asked.get(), 1);
+        // Eight frames on: asked again.
+        assert_eq!(table.answer(start, len, 18, 8, || 4, || ask(200)), 200);
+        assert_eq!(asked.get(), 2);
+        // A mapping changed: asked again.
+        assert_eq!(table.answer(start, len, 18, 8, || 6, || ask(300)), 300);
+        assert_eq!(table.answer(start, len, 18, 8, || 6, || ask(301)), 300);
+        assert_eq!(asked.get(), 3);
+        // A change under way: asked, and not kept.
+        assert_eq!(table.answer(start, len, 18, 8, || 7, || ask(400)), 400);
+        assert_eq!(table.answer(start, len, 18, 8, || 8, || ask(500)), 500);
+        assert_eq!(asked.get(), 5);
+        // A change during the asking: not kept.
+        let count = Cell::new(10u64);
+        let moving = || {
+            let c = count.get();
+            count.set(c + 2);
+            c
+        };
+        assert_eq!(table.answer(start + 0x10_0000, len, 18, 8, moving, || ask(600)), 600);
+        assert_eq!(table.answer(start + 0x10_0000, len, 18, 8, || 14, || ask(700)), 700);
+        assert_eq!(asked.get(), 7);
+        // Another length of the same start is another question.
+        assert_eq!(table.answer(start, len * 2, 18, 8, || 8, || ask(800)), 800);
+    }
+
+    #[test]
+    fn the_shared_table_is_off_unless_one() {
+        assert_eq!(mapped_shared_of(None, None), None);
+        assert_eq!(mapped_shared_of(Some("0"), Some("4")), None);
+        assert_eq!(mapped_shared_of(Some("1"), None), Some(8));
+        assert_eq!(mapped_shared_of(Some("1"), Some("4")), Some(4));
+        assert_eq!(mapped_shared_of(Some("1"), Some("0")), Some(8));
+        assert_eq!(mapped_shared_of(Some("1"), Some("x")), Some(8));
+    }
+}
 
 /// [`mapped_bytes`] asked of the kernel.
 fn mapped_bytes_asked(at: *const u8, len: usize) -> u64 {

@@ -268,9 +268,10 @@ fn spares_under(memory: Option<[u64; 4]>, keep: bool, empty: usize, percent: u64
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 static SMALL_AT_64K: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// [`SMALL_AT_64K`] for the policy's line.
+/// [`SMALL_AT_64K`] for the policy's line, and what tight alignment holds
+/// ([`TIGHTLY`]) in every build.
 pub(crate) fn small_line() -> String {
-    if cfg!(feature = "diagnostics") {
+    let small = if cfg!(feature = "diagnostics") {
         let [n, tight] = SMALL_AT_64K.each_ref().map(|s| s.load(Ordering::Relaxed));
         format!(
             "{n} textures take {} MB where 4 KiB steps would give them {} MB (VICTORY_POOL_SMALL={})",
@@ -280,7 +281,88 @@ pub(crate) fn small_line() -> String {
         )
     } else {
         "counted in diagnostics builds".into()
+    };
+    format!("{small}; {}", tight_line())
+}
+
+/// Live textures placed with tight alignment ([`tight_alignment`]): how
+/// many, the bytes their pieces take, the bytes the same textures would take
+/// asked as before (64 KiB steps).
+static TIGHTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The host's tight alignment tier (`D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT`),
+/// once asked; -1: not asked yet.
+static TIGHT_TIER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// [`TIGHTLY`] for the policy's line.
+fn tight_line() -> String {
+    let [n, held, asked_before] = TIGHTLY.each_ref().map(|s| s.load(Ordering::Relaxed));
+    let tier = match TIGHT_TIER.load(Ordering::Relaxed) {
+        -1 => "not asked yet".to_owned(),
+        t => t.to_string(),
+    };
+    tight_census(tight_asked(), &tier, n, held, asked_before)
+}
+
+/// The tight alignment part of the line: `n` textures in `held` bytes that
+/// would take `before` bytes at 64 KiB steps.
+fn tight_census(asked: bool, tier: &str, n: u64, held: u64, before: u64) -> String {
+    if !asked {
+        return format!("tight alignment off (VICTORY_POOL_TIGHT unset; the host's tier {tier})");
     }
+    format!(
+        "tight alignment (VICTORY_POOL_TIGHT=1, the host's tier {tier}): {n} textures take {} MB where 64 KiB steps would take {} MB, {} MB saved",
+        held >> 20,
+        before >> 20,
+        before.saturating_sub(held) >> 20
+    )
+}
+
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` (Agility SDK 1.716; not in
+/// the `windows` crate we use).
+const TIGHT_FLAG: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(0x400);
+
+/// `D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT`.
+const TIGHT_FEATURE: D3D12_FEATURE = D3D12_FEATURE(54);
+
+/// Whether tight alignment is asked for (`VICTORY_POOL_TIGHT=1`; off by
+/// default).
+fn tight_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_POOL_TIGHT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether the title's textures are cut from blocks with tight alignment
+/// (`VICTORY_POOL_TIGHT=1`, off by default, and the host's tier 1 or more):
+/// a texture is asked with `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` and its
+/// piece is the size at the alignment the host answers, 4 KiB steps or less
+/// for a small one where 64 KiB were taken (VIctory-xmem 51704b2: rounding
+/// 1,161 MB -> 108 MB of 2,760 MB of pieces, RX 9070 XT on Linux).
+///
+/// Off by default: xmem's users report device losses ("GPUVM SQC page
+/// fault") since it went in, cause unproven (their escape switch, PR #615);
+/// ours of 2026-11-25 with 4 KiB placement ([`small_placement`]) were page
+/// faults in small textures too. The tier is asked and said once in any
+/// case, so one run tells whether this runtime has the feature at all: the
+/// in-box D3D12 of Windows 11 24H2 predates it, and we ship no Agility SDK.
+fn tight_alignment(device: &ID3D12Device) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let mut tier = 0i32;
+        // SAFETY: the feature's data is one tier, written in place.
+        let asked = unsafe { device.CheckFeatureSupport(TIGHT_FEATURE, (&raw mut tier).cast(), size_of::<i32>() as u32) };
+        let tier = if asked.is_ok() { tier } else { 0 };
+        TIGHT_TIER.store(tier, Ordering::Relaxed);
+        let on = tight_asked() && tier >= 1;
+        tracing::info!(
+            tier,
+            asked = tight_asked(),
+            on,
+            known = asked.is_ok(),
+            "pool: the host's tight alignment tier (D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT; 0 or not known: textures at 64 KiB steps; VICTORY_POOL_TIGHT=1 uses it where the tier is 1 or more)"
+        );
+        on
+    })
 }
 
 /// Diagnostics: the bytes a texture of `d` would take placed at a multiple
@@ -940,6 +1022,9 @@ struct Reclaim {
     texture: usize,
     /// What it adds to [`SMALL_AT_64K`] while it lives (0: not counted).
     tight: u64,
+    /// Placed with tight alignment: what it would take asked as before,
+    /// added to [`TIGHTLY`] with its piece while it lives (0: not so placed).
+    before: u64,
 }
 
 struct Methods([*const (); 3]);
@@ -985,6 +1070,11 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             if gone.tight != 0 {
                 SMALL_AT_64K[0].fetch_sub(1, Ordering::Relaxed);
                 SMALL_AT_64K[1].fetch_sub(gone.tight, Ordering::Relaxed);
+            }
+            if gone.before != 0 {
+                TIGHTLY[0].fetch_sub(1, Ordering::Relaxed);
+                TIGHTLY[1].fetch_sub(gone.piece.len, Ordering::Relaxed);
+                TIGHTLY[2].fetch_sub(gone.before, Ordering::Relaxed);
             }
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
             lock(&TEXTURES).give(gone.piece, now());
@@ -1150,15 +1240,21 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes
-/// (`tight`: [`SMALL_AT_64K`]).
-fn give_back_with(texture: &ID3D12Resource, piece: Piece, tight: u64) {
+/// (`tight`: [`SMALL_AT_64K`]; `before`: [`TIGHTLY`]).
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, tight: u64, before: u64) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let at = texture.as_raw() as usize;
     WHERE.lock().unwrap_or_else(|e| e.into_inner()).insert(at, piece.block);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, texture: at, tight }));
+    let made =
+        Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, texture: at, tight, before }));
     if tight != 0 {
         SMALL_AT_64K[0].fetch_add(1, Ordering::Relaxed);
         SMALL_AT_64K[1].fetch_add(tight, Ordering::Relaxed);
+    }
+    if before != 0 {
+        TIGHTLY[0].fetch_add(1, Ordering::Relaxed);
+        TIGHTLY[1].fetch_add(piece.len, Ordering::Relaxed);
+        TIGHTLY[2].fetch_add(before, Ordering::Relaxed);
     }
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
@@ -1290,13 +1386,32 @@ pub(crate) unsafe fn texture(
     // each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
-    // SAFETY: plain queries.
-    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+    // With tight alignment ([`tight_alignment`]) the host is asked once with
+    // the flag and its answer is the piece; what the same texture takes as
+    // before is asked too, for the line ([`TIGHTLY`]).
+    let mut before = 0;
+    let info = if tight_alignment(device) {
+        // SAFETY: plain queries.
+        let plain = unsafe { device.GetResourceAllocationInfo(0, &[D3D12_RESOURCE_DESC { Alignment: 0, ..d }]) };
         d.Alignment = 0;
-        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    }
+        d.Flags |= TIGHT_FLAG;
+        let info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+        // A piece's place in a block is aligned to its 64 KiB at most.
+        if info.SizeInBytes == u64::MAX || info.Alignment > 64 << 10 {
+            return None;
+        }
+        before = if plain.SizeInBytes == u64::MAX { info.SizeInBytes } else { plain.SizeInBytes };
+        info
+    } else {
+        d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
+        // SAFETY: plain queries.
+        let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+        if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+            d.Alignment = 0;
+            info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+        }
+        info
+    };
     if info.SizeInBytes == u64::MAX {
         return None;
     }
@@ -1329,7 +1444,7 @@ pub(crate) unsafe fn texture(
             let tight = tight(device, &d, piece.len);
             #[cfg(not(feature = "diagnostics"))]
             let tight = 0;
-            give_back_with(&made, piece, tight);
+            give_back_with(&made, piece, tight, before);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
@@ -1362,6 +1477,48 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The line says what tight alignment saved, and that it is off.
+    #[test]
+    fn the_tight_alignment_census_says_what_it_saved() {
+        assert_eq!(
+            tight_census(false, "0", 0, 0, 0),
+            "tight alignment off (VICTORY_POOL_TIGHT unset; the host's tier 0)"
+        );
+        assert_eq!(
+            tight_census(true, "1", 3, 3 << 20, 1_100 << 20),
+            "tight alignment (VICTORY_POOL_TIGHT=1, the host's tier 1): 3 textures take 3 MB where 64 KiB steps would take 1100 MB, 1097 MB saved"
+        );
+        assert_eq!(TIGHT_FLAG.0, 0x400);
+        assert_eq!(TIGHT_FEATURE.0, 54);
+    }
+
+    /// Pieces of the sizes tight alignment answers (4 KiB steps, 256 bytes
+    /// for the smallest) are cut back to back, never overlap, and join again
+    /// into the whole block when given back.
+    #[test]
+    fn tightly_aligned_pieces_lie_back_to_back_and_join_again() {
+        let block = 32 << 20;
+        let mut ranges = Ranges::new(block);
+        let sizes = [(0x6000u64, 0x1000u64), (0x100, 0x100), (0x2_0000, 0x1_0000), (0x3000, 0x1000), (0x100, 0x100)];
+        let mut taken = Vec::new();
+        for &(len, align) in sizes.iter().cycle().take(500) {
+            let at = ranges.take(len, align).unwrap();
+            assert_eq!(at % align, 0);
+            taken.push((at, len));
+        }
+        let mut sorted = taken.clone();
+        sorted.sort();
+        assert!(sorted.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "pieces overlap");
+        // Back to back: what the 500 took is little more than their bytes.
+        let (last, len) = *sorted.last().unwrap();
+        let bytes: u64 = taken.iter().map(|t| t.1).sum();
+        assert!(last + len - bytes < 0x1_1000 * 100, "{} bytes of gaps", last + len - bytes);
+        for (at, len) in taken {
+            ranges.give(at, len);
+        }
+        assert!(ranges.whole(block));
+    }
 
     #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {

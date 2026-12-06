@@ -360,6 +360,10 @@ struct Stats {
     /// Pages that came for an address in constants, a written view, another
     /// view, a structure named in upload memory.
     came: [u64; 4],
+    /// Scans of upload memory for structures named there
+    /// ([`Memory::named_in_upload`]), and their bytes.
+    upload_scans: u64,
+    upload_scanned: u64,
     micros: u64,
     /// With [`FaultCaps::watch`], past the cap: frames, pages the faults
     /// named that had no copy, of them the title's, and some of those.
@@ -1489,6 +1493,8 @@ impl Memory {
         let Some((from, len)) = crate::upload::block(address as usize) else {
             return;
         };
+        self.stats.upload_scans += 1;
+        self.stats.upload_scanned += len as u64;
         // SAFETY: the block is handed out and stays mapped; the title wrote
         // it before it recorded the dispatch.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
@@ -1606,7 +1612,8 @@ impl Memory {
         let waits = WAITS.each_ref().map(|w| w.swap(0, Ordering::Relaxed));
         let memo = format!(
             "; per frame {:.1} dispatches found done without the lock, {:.1} not, {:.1} generations (VICTORY_MEMORY_READY_MEMO={}); \
-             the lock waited for {:.1} times in {:.2} ms a frame by lists, {:.1} times in {:.2} ms by submissions",
+             the lock waited for {:.1} times in {:.2} ms a frame by lists, {:.1} times in {:.2} ms by submissions; \
+             upload memory scanned {:.1} times in {:.1} KB a frame (VICTORY_UPLOAD_SCAN_ONE={})",
             (found[0] + found[1]) as f64 / frames,
             (s.uses[0] + s.uses[1]) as f64 / frames,
             s.generations as f64 / frames,
@@ -1615,6 +1622,9 @@ impl Memory {
             waits[1] as f64 / 1000.0 / frames,
             waits[2] as f64 / frames,
             waits[3] as f64 / 1000.0 / frames,
+            s.upload_scans as f64 / frames,
+            s.upload_scanned as f64 / 1024.0 / frames,
+            u8::from(crate::upload::scans_one()),
         );
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas ({} pools), {} view slots in all; per frame {:.0} dispatches that read, {:.0} that build, \

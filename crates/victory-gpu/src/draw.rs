@@ -45,6 +45,10 @@ struct TableGroup {
     /// The descriptors whose first declaration is a constant buffer, in
     /// order: what a table's shape leaves out ([`State::tables`], templates).
     cbvs: Vec<u32>,
+    /// Where its entries lie in the plan's direct ones, and how many, if
+    /// none of another group's lie among them: the group memo's
+    /// (`VICTORY_GROUP_MEMO`, [`GroupMemos`]), which goes by whole groups.
+    run: Option<(usize, usize)>,
 }
 
 impl TablePlan {
@@ -67,6 +71,7 @@ impl TablePlan {
                 by_descriptor: Vec::new(),
                 cbvs: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                run: None,
             })
             .collect();
         let mut direct = Vec::new();
@@ -94,8 +99,19 @@ impl TablePlan {
                 .map(|&(d, _)| d)
                 .collect();
         }
+        for (g, group) in groups.iter_mut().enumerate() {
+            group.run = direct_run(&direct, g);
+        }
         Self { groups, direct }
     }
+}
+
+/// Where group `g`'s entries lie in `direct`, and how many, if they lie
+/// side by side ([`TableGroup::run`]).
+fn direct_run(direct: &[(usize, usize)], g: usize) -> Option<(usize, usize)> {
+    let start = direct.iter().position(|&(of, _)| of == g)?;
+    let len = direct[start..].iter().take_while(|&&(of, _)| of == g).count();
+    direct[start + len..].iter().all(|&(of, _)| of != g).then_some((start, len))
 }
 
 impl TableGroup {
@@ -543,6 +559,10 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) â†’ first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Round 28 (`VICTORY_FRESH_REUSE`, else empty): the first table made
+    /// afresh in this list of each content (title heap, slot count, the hash
+    /// of its records), by its address: its key in `fresh_tables`.
+    fresh_content: std::collections::HashMap<(usize, u32, u64), u64, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Which of the parts the list is cut into at its waits
     /// ([`State::replay`]) records now.
     part: u32,
@@ -596,11 +616,55 @@ pub(crate) struct State {
     /// The slots of the table being made afresh, for its template
     /// ([`State::tables`]; kept for its room).
     template_places: Vec<crate::descriptor::host::Place>,
+    /// The bind census only (`VICTORY_BIND_CENSUS=1`; never kept with it
+    /// off): what the list's last bind had, graphics and compute.
+    census_last: [Option<CensusBind>; 2],
+    /// `VICTORY_CBV_KEPT=audit` only: the title slots of kept constant
+    /// buffers [`HostHeap::constant_kept`] went through in this call of
+    /// [`State::tables`], with the record it saw (kept for its room).
+    ///
+    /// [`HostHeap::constant_kept`]: crate::descriptor::host::HostHeap::constant_kept
+    cbv_seen: Vec<(u32, [u32; 3])>,
+    /// `VICTORY_GROUP_MEMO` only: what the last tables of each group went
+    /// through ([`GroupMemos`]).
+    group_memos: GroupMemos,
+    /// `VICTORY_SLOT_DEFER=1` only ([`slot_defer`]): title slots whose lock
+    /// was held when an entry of this list's tables found them stale, to be
+    /// made before the chunk being translated ends ([`State::slot_drain`]).
+    slot_deferred: Vec<Deferred>,
+}
+
+/// What a bind had, for the bind census's count of binds with the same as
+/// the bind before ([`State::census_bind`]): what could let a bind that
+/// follows the same one skip its work, and whether anything changed since.
+#[derive(Clone, Copy, PartialEq)]
+struct CensusBind {
+    /// The pipeline (its stages' table plans with it).
+    pipeline: usize,
+    /// The root tables its plans' groups name, in order (0: not a table);
+    /// `wide`: more than 8, not compared.
+    tables: [u64; 8],
+    count: u8,
+    wide: bool,
+    /// Which stages store (`STORES`), and the depth target only tested
+    /// (`TESTED_DEPTH.0`).
+    stores: u8,
+    tested: usize,
+    /// The memo stamp at the bind.
+    stamp: MemoStamp,
 }
 
 impl Drop for State {
     fn drop(&mut self) {
         self.let_go_held();
+        // (`VICTORY_FRESH_ROOM=1`: its maps' room kept for the next list;
+        // cleared here, where they would have been dropped.)
+        if fresh_room() {
+            Rooms::put_fresh(std::mem::take(&mut self.fresh_tables));
+            Rooms::put_root(std::mem::take(&mut self.root_srv_slots));
+            Rooms::put_root(std::mem::take(&mut self.root_uav_slots));
+            Rooms::put_memos(std::mem::take(&mut self.group_memos.ways));
+        }
     }
 }
 
@@ -695,11 +759,18 @@ impl State {
         // from its list at the next submission (`std::mem::take` in
         // `list.rs`), so room made ahead was never used, only allocated.
         let tables = std::mem::take(&mut self.fresh_tables);
-        crate::host::later(move || drop(tables));
+        // (`VICTORY_FRESH_ROOM=1`: cleared there and kept for the next list.)
+        if fresh_room() {
+            crate::host::later(move || Rooms::put_fresh(tables));
+        } else {
+            crate::host::later(move || drop(tables));
+        }
         self.recording = 0;
+        self.fresh_content.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.entries_ready.clear();
+        self.group_memos.clear();
         self.root_views.clear();
         self.tables_gone = true;
     }
@@ -1809,6 +1880,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
+        // (Round 27, `VICTORY_SLOT_DEFER=1`: slots left for later are made
+        // before what the list was is forgotten; the chunk's and the close's
+        // drains leave none here but for a reset in the middle of a chunk.)
+        if !self.slot_deferred.is_empty() {
+            self.slot_drain(SlotDrain::Close);
+        }
         // The table entries gone through keep their room (`VICTORY_MEMO_ROOM`,
         // on; `0`: begun empty): begun empty with each recording, the map
         // grew again draw by draw, each growth rehashing it (2 % of the
@@ -1882,6 +1959,8 @@ impl State {
     }
 
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        // `VICTORY_CARD_CLASS`: binds against the title's table fills.
+        crate::cardclass::table_bound(handle);
         set(self.roots(compute), slot, Root::Table(handle));
     }
 
@@ -2132,6 +2211,7 @@ impl State {
         self.host_index = None;
         self.host_args = Default::default();
         self.entries_ready.clear();
+        self.group_memos.clear();
         self.root_views.clear();
         // Nothing by address declared in it either.
         self.ready_memo.forget();
@@ -2493,6 +2573,8 @@ impl State {
 
     /// As [`State::prepare_with`], resolving the bound pipeline first.
     fn prepare_with(&mut self, list: &HostList, p: &HostPipeline, indexed: bool, mesh: bool) -> bool {
+        // (Timed 1 in 16 with the bind census on, `VICTORY_BIND_CENSUS=1`.)
+        let _timed = crate::census::timed(crate::census::T_PREPARE);
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
@@ -2513,7 +2595,8 @@ impl State {
         // given these same ones last, with nothing changed since that the
         // copies found and brought up to date for them depend on
         // ([`memo_on`]).
-        let now = MemoStamp::now(list);
+        let scope = epoch_scope();
+        let now = MemoStamp::now_in(list, scope);
         let same = |(slots, vertex, stamp): &(u32, [VertexView; 32], MemoStamp)| {
             *slots == p.slots && *stamp == now && (0..32).all(|s| p.slots & 1 << s == 0 || vertex[s] == self.vertex[s])
         };
@@ -2547,7 +2630,7 @@ impl State {
                     l.quiet().IASetVertexBuffers(0, Some(&views[..count]));
                 }
             }
-            self.host_vertex = Some((p.slots, self.vertex, MemoStamp { epoch: list.epoch(), ..now }));
+            self.host_vertex = Some((p.slots, self.vertex, now.after(list, scope)));
             memo_count(Memo::Vertex, false);
         }
         if indexed {
@@ -2567,7 +2650,7 @@ impl State {
                 };
                 // SAFETY: an open list; the view names a live host buffer.
                 unsafe { l.quiet().IASetIndexBuffer(Some(&view)) };
-                self.host_index = Some((v, MemoStamp { epoch: list.epoch(), ..now }));
+                self.host_index = Some((v, now.after(list, scope)));
                 memo_count(Memo::Index, false);
             }
         }
@@ -2609,6 +2692,14 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // The bind census (`VICTORY_BIND_CENSUS=1`): the bind counted and
+        // timed (1 in 16), not the rebinding one inside it.
+        let _timed = if crate::census::on() && !self.rebinding {
+            self.census_bind(list, p, compute);
+            crate::census::start(crate::census::T_BIND)
+        } else {
+            None
+        };
         #[cfg(feature = "diagnostics")]
         self.watch_tables.clear();
         // Relaxed format casting: what this draw reads and writes is noted
@@ -3026,6 +3117,9 @@ impl State {
                 if shadow.is_none() {
                     host.null_raw_uav_at(index);
                 }
+                if self.root_uav_slots.capacity() == 0 && fresh_room() {
+                    Rooms::root_for(&mut self.root_uav_slots);
+                }
                 self.root_uav_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 (index, shadow)
@@ -3076,6 +3170,9 @@ impl State {
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
+                if self.root_srv_slots.capacity() == 0 && fresh_room() {
+                    Rooms::root_for(&mut self.root_srv_slots);
+                }
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -5424,10 +5521,71 @@ impl State {
         }
     }
 
+    /// The bind census (`VICTORY_BIND_CENSUS=1`) of a bind of `p` as it
+    /// begins: counted as graphics or compute, and as one with the same
+    /// pipeline, root tables, stores and tested depth as the list's bind
+    /// before of the same kind, and of those, with the same memo stamp too:
+    /// how many binds a shortcut for "nothing changed since the last draw"
+    /// could skip. Reads the state; changes nothing but its own record.
+    #[cold]
+    fn census_bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) {
+        use crate::census as c;
+        c::count(c::BINDS);
+        c::count(if compute { c::BINDS_COMPUTE } else { c::BINDS_GRAPHICS });
+        let mut now = CensusBind {
+            pipeline: std::ptr::from_ref(p) as usize,
+            tables: [0; 8],
+            count: 0,
+            wide: false,
+            stores: 0,
+            // (As `bind` sets it.)
+            tested: if !compute && self.depth_state == DEPTH_READ { self.depth } else { 0 },
+            stamp: MemoStamp::now(list),
+        };
+        for (k, stage) in p.stages.iter().enumerate() {
+            let t = stage.translated();
+            if t.stores {
+                now.stores |= 1 << k.min(7);
+            }
+            for group in &t.tables.groups {
+                let table = match self.roots_ref(compute).get(usize::from(group.slot)) {
+                    Some(&Root::Table(table)) => table,
+                    _ => 0,
+                };
+                match now.tables.get_mut(usize::from(now.count)) {
+                    Some(at) => {
+                        *at = table;
+                        now.count += 1;
+                    }
+                    None => now.wide = true,
+                }
+            }
+        }
+        let side = usize::from(compute);
+        if now.wide {
+            c::count(c::BINDS_WIDE);
+        } else if let Some(last) = &self.census_last[side]
+            && !last.wide
+            && (CensusBind { stamp: now.stamp, ..*last }) == now
+        {
+            c::count(c::BINDS_SAME);
+            if last.stamp == now.stamp {
+                c::count(c::BINDS_SAME_STAMP);
+            }
+        }
+        self.census_last[side] = Some(now);
+    }
+
     /// `kept`: the entry's table keeps the title's slots though it holds
     /// constant buffers ([`State::constants_in_place`]): its constant buffers
     /// are in title memory in place, the card's to read where they are, with
     /// nothing to refresh (as for a fresh table's, `constant_raw_at`).
+    /// `cbv_done`: and the groups loop made them from their records
+    /// (`VICTORY_CBV_KEPT=1`).
+    ///
+    /// Returns the record words read, and what the entry's end left in the
+    /// list's map of entries if it ended quick or gone through (for the group
+    /// memo, `VICTORY_GROUP_MEMO`).
     #[allow(clippy::too_many_arguments)]
     fn table_entry(
         &mut self,
@@ -5442,39 +5600,453 @@ impl State {
         stores: bool,
         tested_depth: usize,
         now: &mut MemoStamp,
-    ) {
+        census: bool,
+        r26: Round26,
+        cbv_done: bool,
+    ) -> ([u32; 3], Option<EntryEnd>) {
         // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
         let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let kept_cbv = kept && kind == ResourceType::Cbv;
+        // (Round 26: a kept constant buffer's entry timed whole, 1 in 16,
+        // with the census on.)
+        let _kept_timed = if census && kept_cbv { crate::census::start(crate::census::T_KEPT_ENTRY) } else { None };
+        // Made from its record in the groups loop (`VICTORY_CBV_KEPT=1`,
+        // [`HostHeap::constant_kept`]): what the mirror would find and do
+        // for it is done; it needs no `readable` (as below).
+        //
+        // [`HostHeap::constant_kept`]: crate::descriptor::host::HostHeap::constant_kept
+        // (Round 27: and still made from the record read now. The title may
+        // rewrite a record after the groups loop made its slot and before
+        // this entry; the slot is then the mirror's to make again, as the
+        // entry did before round 26. Without this the slot stayed made from
+        // the older record for this draw: a window of `VICTORY_CBV_KEPT=1`
+        // named after its lost device. One acquire load; with
+        // `VICTORY_QUICK_MIRROR=0` every such entry goes to the mirror.)
+        if kept_cbv && cbv_done {
+            if host.made_from(index, words) {
+                if census {
+                    crate::census::count(crate::census::CBV_DONE);
+                }
+                host.tabled_in(index, false, frame);
+                return (words, None);
+            }
+            if census || r26.cbv == Mode::Audit {
+                crate::census::count(crate::census::CBV_AGAIN);
+            }
+        }
+        // Round 27 (`VICTORY_SLOT_ONCE`, [`slot_once`]): a slot not made from
+        // the record is made the lean way first where it can be, ahead of the
+        // census and the quick return, which then go as they would; or, with
+        // `VICTORY_SLOT_DEFER=1`, left for later in the chunk.
+        if r26.slot != Mode::Off
+            && !kept_cbv
+            && !host.made_from(index, words)
+            && let Some(end) = self.slot_once_entry(host, index, handle, words, kind, frame, *now, entry_quick, stores, tested_depth, census, r26)
+        {
+            return (words, end);
+        }
         // Made from this record already, as `mirror` would find first, and
         // gone through by this list with nothing changed since: nothing to
         // do but say so, without the view (`VICTORY_ENTRY_QUICK`, on; `0`:
         // the view made each time). Most entries of most draws (105,925 of
         // 185,417 a frame, play-1127-1026), each a view looked up and copied
         // for nothing (4 % of the translating threads' time).
-        if !(kept && kind == ResourceType::Cbv)
+        if census {
+            // The same decision, with why the quick return is not taken
+            // (`VICTORY_BIND_CENSUS=1`): `not_made_from` tests what
+            // `made_from` tests, and the memo entry is looked at as
+            // `entry_done` does.
+            if let Some((texture, depth)) = self.entry_census(host, index, kind, kept, entry_quick, words, stores, tested_depth, *now) {
+                host.tabled_in(index, texture, frame);
+                return (words, Some(EntryEnd { stamp: *now, depth, texture }));
+            }
+        } else if !kept_cbv
             && entry_quick
             && host.made_from(index, words)
-            && let Some(texture) = self.entry_done(*now, kind, words, stores, tested_depth)
+            && let Some((texture, depth)) = self.entry_done(*now, kind, words, stores, tested_depth)
         {
             host.tabled_in(index, texture, frame);
-            return;
+            return (words, Some(EntryEnd { stamp: *now, depth, texture }));
         }
+        // (Timed with the census on, 1 slow path in 16: from here to the
+        // end, and the mirror alone.)
+        let mut slow = if census { crate::census::start(crate::census::T_SLOW) } else { None };
+        // (`VICTORY_CBV_KEPT=audit`: the slot as the groups loop left it,
+        // to compare with what the mirror leaves.)
+        let audit = (kept_cbv && r26.cbv == Mode::Audit).then(|| self.cbv_audit_before(host, index));
         // The host slot is made every time (other threads make and unmake
         // slots too); only what `readable` does is remembered.
-        if let Some(view) = host.mirror(index, handle, true) {
-            if kept && kind == ResourceType::Cbv {
-                crate::port_cbv::in_place(match view {
+        let mirrored = host.mirror(index, handle, true);
+        if census {
+            crate::census::lap(&mut slow, crate::census::T_MIRROR);
+            if mirrored.is_none() {
+                crate::census::count(crate::census::MIRROR_NONE);
+            }
+        }
+        if let Some(before) = audit {
+            Self::cbv_audit_after(host, index, handle, words, before);
+        }
+        if let Some(view) = mirrored {
+            if kept_cbv {
+                let size = match view {
                     View::Constant(_, size) => size,
                     _ => 0,
-                });
+                };
+                // (Counted in this thread's cells with `VICTORY_CBV_KEPT`.)
+                if r26.cbv == Mode::Off {
+                    crate::port_cbv::in_place(size);
+                } else {
+                    crate::port_cbv::in_place_here(1, u64::from(size));
+                }
                 host.tabled_in(index, false, frame);
-                return;
+                return (words, None);
             }
-            self.entry_readable(list, kind, handle, words, &view);
-            now.epoch = list.epoch();
+            let noted = self.entry_readable(list, kind, handle, words, &view, r26.scope);
+            now.epoch = memo_epoch(list, r26.scope);
+            now.hard = hard_epoch(list, r26.scope);
             now.copies = crate::shadow::copies_changed();
             // Up to date by this draw: not the texture pass's to make.
-            host.tabled_in(index, crate::descriptor::host::is_texture_view(&view), frame);
+            let texture = crate::descriptor::host::is_texture_view(&view);
+            host.tabled_in(index, texture, frame);
+            return (words, noted.map(|(stamp, depth)| EntryEnd { stamp, depth, texture }));
+        }
+        (words, None)
+    }
+
+    /// Round 27 ([`slot_once`]): `table_entry`'s title slot `index`, not made
+    /// from the record `words` at `handle`, made from it by
+    /// [`HostHeap::slot_once`] where this thread's cache holds its view.
+    /// `Some`: the entry ends here with that (its slot left for later,
+    /// [`slot_defer`]: its lock was held, and this list's memo vouches for
+    /// the entry, so the entry's quick return is taken as `entry_done` takes
+    /// it). `None`: the entry goes on as it would, whatever was made.
+    ///
+    /// [`HostHeap::slot_once`]: crate::descriptor::host::HostHeap::slot_once
+    #[allow(clippy::too_many_arguments)]
+    fn slot_once_entry(
+        &mut self,
+        host: &crate::descriptor::host::HostHeap,
+        index: u32,
+        handle: u64,
+        words: [u32; 3],
+        kind: ResourceType,
+        frame: u64,
+        now: MemoStamp,
+        entry_quick: bool,
+        stores: bool,
+        tested_depth: usize,
+        census: bool,
+        r26: Round26,
+    ) -> Option<Option<EntryEnd>> {
+        use crate::census as c;
+        use crate::descriptor::host::SlotOnce;
+        let count = census || r26.slot == Mode::Audit;
+        // (Timed 1 in 16 with the census on: every call, and of them the
+        // makes, against the mirror's time in the same line.)
+        let mut timed = if census { c::start(c::T_SLOT_ONCE) } else { None };
+        // (Left for later only on a translating thread, whose chunk's end
+        // makes what is left: `crate::list::thin`.)
+        let defer = r26.defer && crate::list::thin::translating();
+        let mut waited = 0u64;
+        let mut did = host.slot_once(index, handle, words, (!defer).then_some(&mut waited));
+        if did == SlotOnce::Busy {
+            let vouched = entry_quick && self.entries_ready.get(&(words, kind, stores, tested_depth)).is_some_and(|e| e.0 == now);
+            if vouched && let Some((texture, depth)) = self.entry_done(now, kind, words, stores, tested_depth) {
+                self.slot_deferred.push(Deferred {
+                    host: std::ptr::from_ref(host) as usize,
+                    index,
+                    handle,
+                    words,
+                    since: if count { c::ticks() } else { 0 },
+                });
+                if count {
+                    c::count(c::SO_DEFERRED);
+                }
+                host.tabled_in(index, texture, frame);
+                return Some(Some(EntryEnd { stamp: now, depth, texture }));
+            }
+            if count {
+                c::count(c::SO_BUSY_WAITED);
+            }
+            did = host.slot_once(index, handle, words, Some(&mut waited));
+        }
+        // Round 28: a miss because this thread's cache does not hold the
+        // view: why (the census), and with `VICTORY_SLOT_ONCE_WIDE` the view
+        // made into the cache and the lean make tried again.
+        let mut wide_made = false;
+        if did == SlotOnce::Missed(crate::descriptor::host::SlotMissed::NotHeld) {
+            let wide = slot_once_wide();
+            if census {
+                let (kind, why) = crate::descriptor::host::missed_why(words);
+                c::count(c::MISS_KIND + kind);
+                if let Some(why) = why {
+                    c::count(c::MISS_WHERE + why);
+                }
+            }
+            if wide != Mode::Off {
+                let filled = crate::descriptor::host::slot_once_fill(words);
+                if census || wide == Mode::Audit {
+                    c::count(if filled { c::WIDE_FILLED } else { c::WIDE_NOT_FILLED });
+                }
+                if filled {
+                    did = host.slot_once(index, handle, words, Some(&mut waited));
+                    wide_made = did == SlotOnce::Made;
+                    if wide_made && (census || wide == Mode::Audit) {
+                        c::count(c::WIDE_MADE);
+                    }
+                }
+            }
+        }
+        if count {
+            c::slot_once(did);
+            if did == SlotOnce::Made {
+                c::lap(&mut timed, c::T_SLOT_MADE);
+            }
+        }
+        // (`VICTORY_SLOT_ONCE_WIDE=audit`: each of its makes compared.)
+        if wide_made && slot_once_wide() == Mode::Audit {
+            host.slot_once_audit(index, handle, words);
+        } else if did == SlotOnce::Made && r26.slot == Mode::Audit {
+            thread_local! {
+                static EVERY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+            }
+            let k = EVERY.get();
+            EVERY.set(k.wrapping_add(1));
+            if k % 64 == 0 {
+                host.slot_once_audit(index, handle, words);
+            }
+        }
+        None
+    }
+
+    /// `VICTORY_CBV_KEPT=audit`: title slot `index` of a kept constant
+    /// buffer before `table_entry`'s mirror, as the groups loop left it, and
+    /// the record that loop saw there ([`State::cbv_seen`]). The descriptor's
+    /// bytes are read for 1 entry in 16 of each thread (memory the CPU reads
+    /// slowly).
+    #[cold]
+    fn cbv_audit_before(&self, host: &crate::descriptor::host::HostHeap, index: u32) -> (crate::descriptor::host::SlotState, Option<[u32; 3]>) {
+        thread_local! {
+            static EVERY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let bytes = EVERY.with(|e| {
+            let k = e.get();
+            e.set(k.wrapping_add(1));
+            k % 16 == 0
+        });
+        let seen = self.cbv_seen.iter().find(|(at, _)| *at == index).map(|&(_, words)| words);
+        (host.slot_state(index, bytes), seen)
+    }
+
+    /// `VICTORY_CBV_KEPT=audit`: after the mirror, what it changed of the
+    /// slot the groups loop made from the record `words` (as `table_entry`
+    /// read it), counted: the same; different (must be 0: with the switch on
+    /// the slot would have been left otherwise than the mirror leaves it);
+    /// the record rewritten by the title since the groups loop or meanwhile
+    /// (not compared); not gone through there.
+    #[cold]
+    fn cbv_audit_after(
+        host: &crate::descriptor::host::HostHeap,
+        index: u32,
+        handle: u64,
+        words: [u32; 3],
+        (before, seen): (crate::descriptor::host::SlotState, Option<[u32; 3]>),
+    ) {
+        use crate::census as c;
+        let bytes = before.bytes != [0; 64];
+        let after = host.slot_state(index, bytes);
+        // SAFETY: as in `table_entry`.
+        let now = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let Some(seen) = seen else {
+            c::count(c::CBV_AUDIT_UNSEEN);
+            return;
+        };
+        if seen != words || now != words {
+            c::count(c::CBV_AUDIT_REWRITTEN);
+            return;
+        }
+        let same = if bytes { after == before } else { (after.made, after.quick, after.kept) == (before.made, before.quick, before.kept) };
+        if same {
+            c::count(c::CBV_AUDIT_SAME);
+            return;
+        }
+        c::count(c::CBV_AUDIT_DIFFERS);
+        static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if TOLD.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(
+                index,
+                ?words,
+                made = format_args!("{:#x} -> {:#x}", before.made, after.made),
+                quick = format_args!("{:#x} -> {:#x}", before.quick, after.quick),
+                kept = format_args!("{:#x} -> {:#x}", before.kept, after.kept),
+                bytes_differ = before.bytes != after.bytes,
+                "VICTORY_CBV_KEPT=audit: the mirror changed a kept constant buffer's slot the groups loop had made from the same record"
+            );
+        }
+    }
+
+    /// `VICTORY_GROUP_MEMO` at the head of group `g` of `plan`, whose table
+    /// is at `table` of `heap` (`host` its host heap), in [`State::tables`]'
+    /// direct loop at stamp `now` ([`GroupMemos`]): whether its memo finds
+    /// it done. `1`: then what the entries' quick returns would have done is
+    /// done here for all of them, and the loop skips them
+    /// ([`GroupAsk::Skip`]). Else (and with `audit` always) the entries are
+    /// gone through one by one, their ends gathered for the memo.
+    #[allow(clippy::too_many_arguments)]
+    fn group_memo_ask(
+        &mut self,
+        plan: &TablePlan,
+        g: usize,
+        compute: bool,
+        table: u64,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        now: MemoStamp,
+        stores: bool,
+        tested: usize,
+        frame: u64,
+        mode: Mode,
+        census: bool,
+    ) -> GroupAsk {
+        use crate::census as c;
+        let count = census || mode == Mode::Audit;
+        let group = &plan.groups[g];
+        let Some((from, len)) = group.run else {
+            if count {
+                c::count(c::GM_INTERLEAVED);
+            }
+            return GroupAsk::Gather(None);
+        };
+        let _timed = if census { c::start(c::T_GROUP_MEMO) } else { None };
+        if count {
+            c::count(c::GM_ASKED);
+        }
+        let plan_at = std::ptr::from_ref(plan) as usize;
+        let heap_at = std::ptr::from_ref(heap) as usize;
+        // (Read before the records are: a view released after this moves it.)
+        let forgotten = crate::descriptor::forgotten();
+        let verdict = match self.group_memos.find(plan_at, g, compute, table) {
+            None => Err(c::GM_MISS_NONE),
+            Some(memo) => group_memo_holds(memo, plan, group, from, len, table, heap_at, host, now, stores, tested, forgotten),
+        };
+        let hit = match verdict {
+            Ok(depth) => Some(depth),
+            Err(why) => {
+                if count {
+                    c::count(why);
+                }
+                None
+            }
+        };
+        if let Some(depth) = hit {
+            if count {
+                c::count(c::GM_HITS);
+                c::add(c::GM_HIT_ENTRIES, len as u64);
+            }
+            if mode == Mode::On
+                && let Some(memo) = self.group_memos.find(plan_at, g, compute, table)
+            {
+                if memo.forgotten != forgotten {
+                    if count {
+                        c::count(c::GM_FORGOTTEN_LIVE);
+                    }
+                    memo.forgotten = forgotten;
+                }
+                // What each entry's quick return does: the depth target's
+                // flag, the memo's count, and `tabled_in` once a frame.
+                if depth {
+                    TESTED_DEPTH.set((tested, true));
+                }
+                memo_count_n(Memo::Entry, true, len as u32);
+                if census {
+                    c::add(c::ENTRY_QUICK, len as u64);
+                }
+                if memo.frame != frame {
+                    for &(index, _, texture, _) in &memo.entries {
+                        host.tabled_in(index, texture, frame);
+                    }
+                    memo.frame = frame;
+                }
+                return GroupAsk::Skip;
+            }
+        }
+        GroupAsk::Gather(Some(Gather {
+            group: g,
+            table,
+            heap: heap_at,
+            forgotten,
+            whole: true,
+            stamp: None,
+            depth: false,
+            entries: std::mem::take(&mut self.group_memos.spare),
+            hit,
+        }))
+    }
+
+    /// `VICTORY_GROUP_MEMO`: group `gather.group`'s entries were gone through
+    /// one by one ([`State::group_memo_ask`]): if each ended quick or gone
+    /// through, all with the same stamp, its memo is written (the entries'
+    /// map holds that stamp for every one of them). `audit` of a group the
+    /// memo found done: whether the entries' depth flag was the memo's.
+    #[allow(clippy::too_many_arguments)]
+    fn group_memo_write(&mut self, plan: &TablePlan, compute: bool, stores: bool, tested: usize, frame: u64, mut gather: Gather, count: bool) {
+        use crate::census as c;
+        let len = plan.groups[gather.group].run.map_or(0, |(_, len)| len);
+        let whole = gather.whole && gather.entries.len() == len;
+        if let Some(depth) = gather.hit
+            && whole
+            && depth != gather.depth
+        {
+            c::count(c::GM_AUDIT_DEPTH);
+        }
+        match gather.stamp.filter(|_| whole) {
+            Some(stamp) => {
+                let plan_at = std::ptr::from_ref(plan) as usize;
+                let memo = self.group_memos.place(plan_at, gather.group, compute, gather.table);
+                memo.plan = plan_at;
+                memo.group = gather.group;
+                memo.compute = compute;
+                memo.table = gather.table;
+                memo.heap = gather.heap;
+                memo.stamp = stamp;
+                memo.stores = stores;
+                memo.tested = tested;
+                memo.depth = gather.depth;
+                memo.frame = frame;
+                memo.forgotten = gather.forgotten;
+                std::mem::swap(&mut memo.entries, &mut gather.entries);
+                if count {
+                    c::count(c::GM_WRITTEN);
+                }
+            }
+            None => {
+                if count {
+                    c::count(c::GM_NOT_WRITTEN);
+                }
+            }
+        }
+        gather.entries.clear();
+        self.group_memos.spare = gather.entries;
+    }
+
+    /// `VICTORY_GROUP_MEMO=audit`: an entry of a group the memo found done,
+    /// before `table_entry` goes through it: whether its own quick return's
+    /// tests find it done too, counted by why not (each must be 0, but the
+    /// entries' map letting go of all for room, which changes nothing).
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    fn group_memo_audit(&self, host: &crate::descriptor::host::HostHeap, index: u32, handle: u64, kind: ResourceType, now: MemoStamp, stores: bool, tested: usize) {
+        use crate::census as c;
+        // SAFETY: as in `table_entry`.
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        if !host.made_from(index, words) {
+            c::count(c::GM_AUDIT_MADE);
+            return;
+        }
+        match self.entries_ready.get(&(words, kind, stores, tested)) {
+            None => c::count(c::GM_AUDIT_EVICTED),
+            Some(&(stamp, ..)) if stamp != now => c::count(c::GM_AUDIT_STAMP),
+            Some(_) => {}
         }
     }
 
@@ -5488,7 +6060,10 @@ impl State {
     /// buffers put on 256 bytes (`VICTORY_TITLE_CBV_ALIGN`, the loader),
     /// most tables with constant buffers stay direct; without, the few on
     /// 256 bytes by chance do.
-    fn constants_direct(&self, group: &TableGroup, compute: bool) -> Result<(), crate::port_cbv::Afresh> {
+    ///
+    /// `resolve` (`VICTORY_CBV_KEPT`): each constant buffer that passes is
+    /// made from its record there ([`CbvResolve::kept`]).
+    fn constants_direct(&self, group: &TableGroup, compute: bool, mut resolve: Option<&mut CbvResolve>) -> Result<(), crate::port_cbv::Afresh> {
         use crate::port_cbv::Afresh;
         if !group.indexed.is_empty() {
             return Err(Afresh::Indexed);
@@ -5507,9 +6082,12 @@ impl State {
             let Some(index) = heap.index(handle).filter(|&i| i < host.count()) else {
                 return Err(Afresh::Slot);
             };
-            let Some(View::Constant(address, size)) = crate::descriptor::view(handle).filter(|v| matches!(v, View::Constant(_, size) if *size > 0)) else {
+            // (Round 26: the record read once, and the view of what was read.)
+            let (words, view) = record_view(handle, resolve.is_some());
+            let Some(View::Constant(address, size)) = view.filter(|v| matches!(v, View::Constant(_, size) if *size > 0)) else {
                 return Err(Afresh::View);
             };
+            let resolve = resolve.as_deref_mut();
             // (The copy lent, `crate::shadow::find_with`.)
             let fits = crate::shadow::find_with(address, u64::from(size), |shadow| {
                 if !shadow.in_place() {
@@ -5519,6 +6097,9 @@ impl State {
                 } else if !host.shows_or_unmade(index, handle, &shadow.buffer) {
                     Err(Afresh::Stale)
                 } else {
+                    if let Some(resolve) = resolve {
+                        resolve.kept(host, index, handle, words, shadow, address, size);
+                    }
                     Ok(())
                 }
             });
@@ -5537,7 +6118,10 @@ impl State {
     /// Whatever else (another heap, a slot past the host's, a buffer copied as
     /// before, a title slot made earlier from the same record with another
     /// copy than the one found now): afresh, as before, and why.
-    fn constants_in_place(&self, group: &TableGroup, compute: bool) -> Result<(), crate::port_cbv::Afresh> {
+    ///
+    /// `resolve` (`VICTORY_CBV_KEPT`): each constant buffer that passes is
+    /// made from its record there ([`CbvResolve::kept`]).
+    fn constants_in_place(&self, group: &TableGroup, compute: bool, mut resolve: Option<&mut CbvResolve>) -> Result<(), crate::port_cbv::Afresh> {
         use crate::port_cbv::Afresh;
         if !group.indexed.is_empty() {
             return Err(Afresh::Indexed);
@@ -5559,9 +6143,12 @@ impl State {
             let Some(index) = heap.index(handle).filter(|&i| i < host.count() && host.has_twin(i)) else {
                 return Err(Afresh::Slot);
             };
-            let Some(View::Constant(address, size)) = crate::descriptor::view(handle).filter(|v| matches!(v, View::Constant(_, size) if *size > 0)) else {
+            // (Round 26: the record read once, and the view of what was read.)
+            let (words, view) = record_view(handle, resolve.is_some());
+            let Some(View::Constant(address, size)) = view.filter(|v| matches!(v, View::Constant(_, size) if *size > 0)) else {
                 return Err(Afresh::View);
             };
+            let resolve = resolve.as_deref_mut();
             // (The copy lent, `crate::shadow::find_with`.)
             let fits = crate::shadow::find_with(address, u64::from(size), |shadow| {
                 if !shadow.in_place() {
@@ -5571,6 +6158,9 @@ impl State {
                 } else if !host.shows_or_unmade(index, handle, &shadow.buffer) {
                     Err(Afresh::Stale)
                 } else {
+                    if let Some(resolve) = resolve {
+                        resolve.kept(host, index, handle, words, shadow, address, size);
+                    }
                     Ok(())
                 }
             });
@@ -5596,7 +6186,8 @@ impl State {
     /// moves the epoch), the tables of copies and the moment before.
     /// Whether this list went through the record `words` at `handle` for
     /// the same reader with nothing changed since ([`State::entry_readable`]'s
-    /// memo, counted as found): then whether its view is a texture's.
+    /// memo, counted as found): then whether its view is a texture's, and
+    /// whether it read the depth target only tested.
     #[inline]
     fn entry_done(
         &mut self,
@@ -5605,7 +6196,7 @@ impl State {
         words: [u32; 3],
         stores: bool,
         tested_depth: usize,
-    ) -> Option<bool> {
+    ) -> Option<(bool, bool)> {
         let key = (words, kind, stores, tested_depth);
         let &(stamp, depth, texture) = self.entries_ready.get(&key)?;
         if stamp != now {
@@ -5615,36 +6206,145 @@ impl State {
             TESTED_DEPTH.set((tested_depth, true));
         }
         memo_count(Memo::Entry, true);
-        Some(texture)
+        Some((texture, depth))
     }
 
-    fn entry_readable(&mut self, list: &HostList, kind: ResourceType, handle: u64, words: [u32; 3], view: &View) {
+    /// `table_entry`'s quick return with the bind census on: the same
+    /// tests as there ([`HostHeap::made_from`] by
+    /// [`HostHeap::not_made_from`], then [`State::entry_done`]'s), each
+    /// outcome counted, and the quick return's work done when it is taken
+    /// (`Some`: whether the view is a texture's). Changes nothing else.
+    ///
+    /// [`HostHeap::made_from`]: crate::descriptor::host::HostHeap::made_from
+    /// [`HostHeap::not_made_from`]: crate::descriptor::host::HostHeap::not_made_from
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    fn entry_census(
+        &mut self,
+        host: &crate::descriptor::host::HostHeap,
+        index: u32,
+        kind: ResourceType,
+        kept: bool,
+        entry_quick: bool,
+        words: [u32; 3],
+        stores: bool,
+        tested_depth: usize,
+        now: MemoStamp,
+    ) -> Option<(bool, bool)> {
+        use crate::census as c;
+        if kept && kind == ResourceType::Cbv {
+            c::count(c::ENTRY_KEPT_CBV);
+            return None;
+        }
+        if !entry_quick {
+            c::count(c::ENTRY_QUICK_OFF);
+            return None;
+        }
+        if let Some(not) = host.not_made_from(index, words) {
+            c::not_made(not);
+            // (Round 28: "host slot not made", by who made it from no record.)
+            if not == 3 {
+                c::count(c::UNMADE + host.unmade_by(index).min(c::UNMADE_NAMES.len() - 1));
+            }
+            return None;
+        }
+        let Some(&(stamp, depth, texture)) = self.entries_ready.get(&(words, kind, stores, tested_depth)) else {
+            c::count(c::ENTRY_NO_MEMO);
+            return None;
+        };
+        if stamp != now {
+            c::count(c::ENTRY_STAMP);
+            let moved = [stamp.epoch != now.epoch, stamp.copies != now.copies, stamp.moment != now.moment];
+            let only = moved.iter().filter(|&&m| m).count() == 1;
+            for (k, _) in moved.iter().enumerate().filter(|(_, m)| **m) {
+                c::count(c::STAMP_EPOCH + k);
+                if only {
+                    c::count(c::STAMP_ONLY_EPOCH + k);
+                }
+            }
+            return None;
+        }
+        // (As `entry_done`.)
+        if depth {
+            TESTED_DEPTH.set((tested_depth, true));
+        }
+        memo_count(Memo::Entry, true);
+        c::count(c::ENTRY_QUICK);
+        Some((texture, depth))
+    }
+
+    /// Returns what the list's map of entries holds for the entry after it
+    /// (its stamp, and whether it read the depth target only tested), if it
+    /// holds it (for the group memo, `VICTORY_GROUP_MEMO`). `scope`:
+    /// `VICTORY_EPOCH_SCOPE`, read by the caller.
+    fn entry_readable(&mut self, list: &HostList, kind: ResourceType, handle: u64, words: [u32; 3], view: &View, scope: Mode) -> Option<(MemoStamp, bool)> {
         let tested = TESTED_DEPTH.get();
         let key = (words, kind, STORES.get(), tested.0);
-        let now = MemoStamp::now(list);
-        if memo_on()
-            && let Some(&(stamp, depth, _)) = self.entries_ready.get(&key)
+        let now = MemoStamp::now_in(list, scope);
+        // (The bind census: this second chance found done, gone through, of
+        // those the record rewritten meanwhile.)
+        let census = crate::census::on();
+        let found = if memo_on() { self.entries_ready.get(&key).copied() } else { None };
+        if let Some((stamp, depth, _)) = found
             && stamp == now
         {
             if depth {
                 TESTED_DEPTH.set((tested.0, true));
             }
             memo_count(Memo::Entry, true);
-            return;
+            if census {
+                crate::census::count(crate::census::READABLE_MEMO);
+            }
+            return Some((now, depth));
         }
+        // `VICTORY_EPOCH_SCOPE=audit`: the epoch without new textures would
+        // have found it done (all else the same): whether `readable` changes
+        // anything in the list then (it would have been left out).
+        let hard_hit = scope == Mode::Audit && found.is_some_and(|(stamp, ..)| stamp.epoch != now.epoch && MemoStamp { epoch: now.epoch, ..stamp } == now);
         TESTED_DEPTH.set((tested.0, false));
         readable(list, kind, view);
         let depth = TESTED_DEPTH.get().1;
         TESTED_DEPTH.set((tested.0, tested.1 || depth));
+        if hard_hit {
+            Self::epoch_audit(list, now.epoch, crate::census::EP_ENTRY_HITS, crate::census::EP_ENTRY_MOVED);
+        }
         // SAFETY: as in `table_entry`.
         let after = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-        // A record the title rewrote meanwhile may not be the one the view
-        // came from: not kept.
-        if after == words {
-            let texture = crate::descriptor::host::is_texture_view(view);
-            self.entries_ready.note(key, (MemoStamp { epoch: list.epoch(), ..now }, depth, texture));
+        if census {
+            crate::census::count(crate::census::READABLE_DONE);
+            if after != words {
+                crate::census::count(crate::census::READABLE_REWRITTEN);
+            }
         }
         memo_count(Memo::Entry, false);
+        // A record the title rewrote meanwhile may not be the one the view
+        // came from: not kept.
+        if after != words {
+            return None;
+        }
+        let texture = crate::descriptor::host::is_texture_view(view);
+        let stamp = now.after(list, scope);
+        self.entries_ready.note(key, (stamp, depth, texture));
+        Some((stamp, depth))
+    }
+
+    /// `VICTORY_EPOCH_SCOPE=audit`: work the epoch without new textures
+    /// would have left out was done from `epoch` (the list's) on: counted
+    /// as `hits`, and as `moved` (must be 0) if it moved the list's epoch,
+    /// which every transition, deferred step or texture new to the list does.
+    #[cold]
+    fn epoch_audit(list: &HostList, epoch: u64, hits: usize, moved: usize) {
+        crate::census::count(hits);
+        if list.epoch() != epoch {
+            crate::census::count(moved);
+            static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if TOLD.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    fresh_table = hits == crate::census::EP_TABLE_HITS,
+                    "VICTORY_EPOCH_SCOPE=audit: work the epoch without new textures would have left out changed the list"
+                );
+            }
+        }
     }
 
     /// [`root_view`], unless this list brought the same root view up to date
@@ -5652,7 +6352,8 @@ impl State {
     /// found before, and its range is noted already. A copy in upload
     /// memory is made every time.
     fn root_view_ready(&mut self, list: &HostList, address: u64, srv: bool) -> Option<u64> {
-        let now = MemoStamp::now(list);
+        let scope = epoch_scope();
+        let now = MemoStamp::now_in(list, scope);
         let known = self.root_views.iter().position(|r| (r.0, r.1) == (address, srv));
         if memo_on()
             && let Some(&(_, _, stamp, gpu, _len)) = known.map(|at| &self.root_views[at])
@@ -5665,7 +6366,7 @@ impl State {
         }
         let found = root_view(list, address, srv);
         memo_count(Memo::RootView, false);
-        let kept = found.filter(|&(_, len)| len != 0).map(|(gpu, len)| (address, srv, MemoStamp { epoch: list.epoch(), ..now }, gpu, len));
+        let kept = found.filter(|&(_, len)| len != 0).map(|(gpu, len)| (address, srv, now.after(list, scope), gpu, len));
         match (known, kept) {
             (Some(at), Some(kept)) => self.root_views[at] = kept,
             (Some(at), None) => {
@@ -5727,13 +6428,47 @@ impl State {
         // Tables with constant buffers that keep the title's slots (port 5).
         let mut kept_mask = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        // The bind census (`VICTORY_BIND_CENSUS=1`): read once here; with
+        // it on, the call and its three parts timed (1 in 16) and what the
+        // entries and fresh tables do counted.
+        let census = crate::census::on();
+        let mut timed = if census { crate::census::start(crate::census::T_TABLES) } else { None };
+        // Round 26's switches, and round 27's lean make, read once here (off:
+        // one relaxed load each).
+        let r26 = Round26 {
+            cbv: cbv_kept(),
+            memo: group_memo(),
+            scope: epoch_scope(),
+            slot: slot_once(),
+            defer: slot_defer(),
+            reuse: fresh_reuse(),
+        };
+        // `VICTORY_CBV_KEPT=1`: kept tables whose constant buffers the
+        // groups loop made from their records, all of them.
+        let mut cbv_done = [0u64; 4];
+        // (`audit`: the slots it made, for `table_entry` to compare.)
+        let mut cbv_seen = if r26.cbv == Mode::Audit {
+            let mut seen = std::mem::take(&mut self.cbv_seen);
+            seen.clear();
+            Some(seen)
+        } else {
+            None
+        };
         let tables_on = crate::port_cbv::tables_on();
+        // Round 28 (the bind census): why each table that goes to the fresh
+        // tables loop must be made in dynamic slots ([`FreshWhy`]), by slot.
+        let mut fresh_why = Few::<(u8, u8), 8>::default();
         for group in &plan.groups {
             let slot = group.slot;
+            let mut resolve = (r26.cbv != Mode::Off && group.has_cbv).then(|| CbvResolve {
+                count: census || r26.cbv == Mode::Audit,
+                seen: cbv_seen.take(),
+                ..CbvResolve::default()
+            });
             let in_place = if group.has_cbv && tables_on {
-                Some(self.constants_in_place(group, compute))
+                Some(self.constants_in_place(group, compute, resolve.as_mut()))
             } else if group.has_cbv && cbv_direct() && !crate::port_cbv::on() {
-                Some(self.constants_direct(group, compute))
+                Some(self.constants_direct(group, compute, resolve.as_mut()))
             } else {
                 None
             };
@@ -5750,7 +6485,17 @@ impl State {
             let needs_snapshot = (group.has_cbv && !kept) || past_host;
             match in_place {
                 Some(Ok(())) if !past_host => {
-                    crate::port_cbv::table_direct();
+                    if let Some(resolve) = &resolve {
+                        // (`VICTORY_CBV_KEPT`: in this thread's cells.)
+                        crate::port_cbv::table_direct_here();
+                        if r26.cbv == Mode::On && resolve.all() {
+                            cbv_done[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                            // (What `table_entry` counted for each.)
+                            crate::port_cbv::in_place_here(resolve.done, resolve.bytes);
+                        }
+                    } else {
+                        crate::port_cbv::table_direct();
+                    }
                     self.table_counts[3] += 1;
                     kept_mask[usize::from(slot / 64)] |= 1u64 << (slot % 64);
                 }
@@ -5758,24 +6503,54 @@ impl State {
                 Some(Err(why)) => crate::port_cbv::table_afresh(why),
                 None => {}
             }
+            if let Some(resolve) = &mut resolve {
+                // Slots made from their records for a table made afresh all
+                // the same: what the mirror would make of them when a draw
+                // reads them through a table kept direct.
+                if resolve.done > 0 && needs_snapshot && resolve.count {
+                    crate::census::count(crate::census::CBV_GROUP_AFRESH);
+                }
+                cbv_seen = resolve.seen.take();
+            }
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                if census {
+                    fresh_why.push((slot, fresh_why_of(group.has_cbv, in_place, past_host)));
+                }
             }
         }
+        if let Some(seen) = cbv_seen {
+            self.cbv_seen = seen;
+        }
+        if census {
+            crate::census::lap(&mut timed, crate::census::T_GROUPS);
+        }
         if !plan.direct.is_empty() {
-            let mut now = MemoStamp::now(list);
+            let mut now = MemoStamp::now_in(list, r26.scope);
             let frame = now.moment >> 32;
             let entry_quick = memo_on() && crate::toggled!("VICTORY_ENTRY_QUICK");
             let stores = STORES.get();
             let tested_depth = TESTED_DEPTH.get().0;
             let mut last: (usize, Option<(u64, &'static crate::descriptor::Heap, &'static crate::descriptor::host::HostHeap)>) =
                 (usize::MAX, None);
+            // `VICTORY_GROUP_MEMO`: the group found done as a whole (`1`:
+            // its entries skipped), and the entries' ends of the group gone
+            // through one by one, for its memo.
+            let memo = r26.memo != Mode::Off && entry_quick;
+            let mut skipped = usize::MAX;
+            let mut gather: Option<Gather> = None;
             for &(g, e) in &plan.direct {
+                if g == skipped {
+                    continue;
+                }
                 let group = &plan.groups[g];
                 if selected_slot(&fresh, group.slot) {
                     continue;
                 }
                 if last.0 != g {
+                    if let Some(done) = gather.take() {
+                        self.group_memo_write(plan, compute, stores, tested_depth, frame, done, census || r26.memo == Mode::Audit);
+                    }
                     let resolved = self
                         .roots_ref(compute)
                         .get(usize::from(group.slot))
@@ -5788,6 +6563,20 @@ impl State {
                             _ => None,
                         });
                     last = (g, resolved);
+                    // (Not a table with constant buffers kept: those end at
+                    // the mirror or `tabled_in`, never quick.)
+                    if memo
+                        && let Some((table, heap, host)) = last.1
+                        && !selected_slot(&kept_mask, group.slot)
+                    {
+                        match self.group_memo_ask(plan, g, compute, table, heap, host, now, stores, tested_depth, frame, r26.memo, census) {
+                            GroupAsk::Skip => {
+                                skipped = g;
+                                continue;
+                            }
+                            GroupAsk::Gather(next) => gather = next,
+                        }
+                    }
                 }
                 let Some((table, heap, host)) = last.1 else {
                     continue;
@@ -5795,9 +6584,15 @@ impl State {
                 let u = &group.entries[e];
                 let handle = table + u64::from(u.table_offset_dwords) * 4;
                 let Some(index) = heap.index(handle) else {
+                    if let Some(gather) = &mut gather {
+                        gather.whole = false;
+                    }
                     continue;
                 };
-                self.table_entry(
+                if let Some(Gather { hit: Some(_), .. }) = &gather {
+                    self.group_memo_audit(host, index, handle, u.kind, now, stores, tested_depth);
+                }
+                let (words, end) = self.table_entry(
                     list,
                     host,
                     index,
@@ -5809,8 +6604,20 @@ impl State {
                     stores,
                     tested_depth,
                     &mut now,
+                    census,
+                    r26,
+                    selected_slot(&cbv_done, group.slot),
                 );
+                if let Some(gather) = &mut gather {
+                    gather.end(index, words, u.kind, end);
+                }
             }
+            if let Some(done) = gather.take() {
+                self.group_memo_write(plan, compute, stores, tested_depth, frame, done, census || r26.memo == Mode::Audit);
+            }
+        }
+        if census {
+            crate::census::lap(&mut timed, crate::census::T_DIRECT);
         }
         let mut made = Few::default();
         for group in &plan.groups {
@@ -5872,6 +6679,51 @@ impl State {
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             let part = self.part;
+            // Round 28 (`VICTORY_FRESH_REUSE`): a table of the same heap,
+            // slot count and records (the key's hash of every slot's record)
+            // made in this part of the list at another address of the title's
+            // heap. `1`: its dynamic slots are this one's too, the title's
+            // slots of this address noted as afresh does
+            // ([`fresh_title_slots`]), and it is found made under this key
+            // from then on; `audit`: made afresh all the same, and the two
+            // tables' slots compared ([`fresh_audit`]).
+            let reuse = r26.reuse;
+            let content = (std::ptr::from_ref(heap) as usize, n, key.2);
+            let mut audit_from: Option<u32> = None;
+            if reuse != Mode::Off
+                && !self.fresh_tables.contains_key(&key)
+                && let Some(&made_at) = self.fresh_content.get(&content)
+                && let Some(known) = self.fresh_tables.get(&(made_at, n, key.2))
+            {
+                let count = census || reuse == Mode::Audit;
+                if known.part != part {
+                    if count {
+                        crate::census::count(crate::census::FR_REUSE_OTHER_PART);
+                    }
+                } else {
+                    if count {
+                        crate::census::count(crate::census::FR_REUSE_HITS);
+                        crate::census::add(crate::census::FR_REUSE_SLOTS, u64::from(n));
+                    }
+                    if reuse == Mode::Audit {
+                        audit_from = Some(known.first);
+                    } else {
+                        // (What its readers had brought up to date holds for
+                        // this one: the same records, the same views; what
+                        // [`readable`] does goes by the view and the list.)
+                        let copy = FreshTable {
+                            first: known.first,
+                            part,
+                            epoch: known.epoch,
+                            ready: known.ready.clone(),
+                            hard: known.hard,
+                            textures: known.textures,
+                        };
+                        fresh_title_slots(list, heap, host, group, &selected, table, n, copy.textures);
+                        self.fresh_tables.insert(key, copy);
+                    }
+                }
+            }
             if let Some(known) = self.fresh_tables.get_mut(&key).filter(|known| known.part == part || !made_before_a_cut(crate::toggled!("VICTORY_CUT_TABLES"))) {
                 let first = known.first;
                 self.table_counts[1] += 1;
@@ -5879,15 +6731,45 @@ impl State {
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
                 if once
-                    && known.epoch == list.epoch()
+                    && known.epoch == memo_epoch(list, r26.scope)
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
                 {
                     if *depth {
                         TESTED_DEPTH.set((reader.3, true));
                     }
+                    if census {
+                        crate::census::count(crate::census::FRESH_READY);
+                    }
                     made.push((slot, first * 32));
                     continue;
                 }
+                if census {
+                    crate::census::count(if !once {
+                        crate::census::FRESH_AGAIN_NOT_ONCE
+                    } else if known.epoch != memo_epoch(list, r26.scope) {
+                        crate::census::FRESH_AGAIN_EPOCH
+                    } else {
+                        crate::census::FRESH_AGAIN_READER
+                    });
+                    // Round 28: why, finer.
+                    crate::census::count(crate::census::FR_AGAIN + fresh_again_why(
+                        ready_once(),
+                        !selected.is_empty(),
+                        group.has_uav,
+                        known.epoch,
+                        memo_epoch(list, r26.scope),
+                        known.ready.len(),
+                    ));
+                }
+                // `VICTORY_EPOCH_SCOPE=audit`: the epoch without new
+                // textures would have left it as it is.
+                let hard_hit = r26.scope == Mode::Audit
+                    && once
+                    && known.epoch != list.epoch()
+                    && known.hard == list.epoch_hard()
+                    && known.ready.iter().any(|(r, _)| *r == reader);
+                // (The list's epoch before the work, to see whether it moved it.)
+                let hard_hit = hard_hit.then(|| list.epoch());
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
@@ -5909,17 +6791,26 @@ impl State {
                 }
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
+                if let Some(epoch) = hard_hit {
+                    Self::epoch_audit(list, epoch, crate::census::EP_TABLE_HITS, crate::census::EP_TABLE_MOVED);
+                }
                 if once && let Some(known) = self.fresh_tables.get_mut(&key) {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
-                    let epoch = list.epoch();
+                    let epoch = memo_epoch(list, r26.scope);
                     if known.epoch != epoch {
                         known.epoch = epoch;
                         known.ready.clear();
+                        if r26.scope == Mode::Audit {
+                            known.hard = list.epoch_hard();
+                        }
                     }
                     if known.ready.len() < 16 {
                         known.ready.push((reader, depth));
                     }
+                }
+                if census {
+                    crate::census::count(crate::census::FRESH_AGAIN);
                 }
                 made.push((slot, first * 32));
                 continue;
@@ -5949,19 +6840,37 @@ impl State {
                         }
                     })
                 });
-            match (shape.is_some(), had, template.is_some()) {
-                (false, ..) => self.template_why[0] += 1,
-                (true, false, _) => self.template_why[1] += 1,
-                (true, true, false) => self.template_why[2] += 1,
-                _ => {}
+            let none = match (shape.is_some(), had, template.is_some()) {
+                (false, ..) => Some(0),
+                (true, false, _) => Some(1),
+                (true, true, false) => Some(2),
+                _ => None,
+            };
+            if let Some(why) = none {
+                self.template_why[why] += 1;
+                if census {
+                    crate::census::count(crate::census::FR_TEMPLATE + why);
+                }
+            }
+            // (Round 28, the bind census: why it is made in dynamic slots.)
+            if census {
+                let why = fresh_why.iter().find(|&&(s, _)| s == slot).map_or(FRESH_WHY_UNKNOWN, |&(_, why)| why);
+                crate::census::count(crate::census::FR_AFRESH + usize::from(why));
             }
             let Some(first) = host.dynamic(n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
+                if census {
+                    crate::census::count(crate::census::FRESH_NO_ROOM);
+                }
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), part });
+            // (`VICTORY_FRESH_ROOM=1`: begun with a kept map's room.)
+            if self.fresh_tables.capacity() == 0 && fresh_room() {
+                Rooms::fresh_for(&mut self.fresh_tables);
+            }
+            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, hard: 0, ready: Vec::new(), part, textures: u64::MAX });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             if holds && crate::descriptor::host::null_released() {
@@ -5978,6 +6887,9 @@ impl State {
                 && host.template_copy(recording, shape, template, first)
             {
                 self.table_counts[2] += 1;
+                if census {
+                    crate::census::add(crate::census::FRESH_TEMPLATE_SLOTS, u64::from(n));
+                }
                 for &(k, address, size) in constants.iter() {
                     fresh_constant(list, heap, host, first + k, address, size, holds.then_some(&mut self.held));
                 }
@@ -6006,10 +6918,17 @@ impl State {
                         }
                     }
                 }
+                // (Round 28, `VICTORY_FRESH_REUSE=audit`.)
+                if let Some(from) = audit_from {
+                    fresh_audit(host, from, first, n, table);
+                }
                 made.push((slot, first * 32));
                 continue;
             }
             self.table_counts[0] += 1;
+            if census {
+                crate::census::add(crate::census::FRESH_AFRESH_SLOTS, u64::from(n));
+            }
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
@@ -6024,6 +6943,14 @@ impl State {
             let mut places = std::mem::take(&mut self.template_places);
             places.clear();
             let mut whole = shape.is_some();
+            // (Round 28, `VICTORY_FRESH_REUSE`: which of its first 64 slots
+            // show textures, for [`fresh_title_slots`]; all, past 64.)
+            let mut textures = if n > 64 { u64::MAX } else { 0 };
+            let texture_at = |textures: &mut u64, k: u32| {
+                if k < 64 {
+                    *textures |= 1u64 << k;
+                }
+            };
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -6034,6 +6961,9 @@ impl State {
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(listed) = host.make_listed(recording, words, index, holds.then_some(&mut self.held))
                 {
+                    if listed.texture {
+                        texture_at(&mut textures, k);
+                    }
                     listed_ready(list, host, group, &selected, title_first, table, recording, k, words, listed);
                     if whole {
                         places.push(Place::Listed(words));
@@ -6050,6 +6980,9 @@ impl State {
                     }
                     Some(view) => {
                         whole = false;
+                        if crate::descriptor::host::is_texture_view(&view) {
+                            texture_at(&mut textures, k);
+                        }
                         host.make_at(index, &view);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
@@ -6088,8 +7021,9 @@ impl State {
             // still those the table was keyed and made by (the title
             // rewrites records whenever it likes: a template of a record
             // rewritten meanwhile might show another view than its words).
+            let mut no_template = None;
             if shape.is_some() && !whole {
-                self.template_why[3] += 1;
+                no_template = Some(3);
             }
             if whole
                 && let Some(shape) = shape
@@ -6102,15 +7036,121 @@ impl State {
                 })
             {
                 if !host.template_make(recording, shape, &group.cbvs, &places) {
-                    self.template_why[5] += 1;
+                    no_template = Some(5);
                 }
             } else if whole && shape.is_some() {
-                self.template_why[4] += 1;
+                no_template = Some(4);
+            }
+            if let Some(why) = no_template {
+                self.template_why[why] += 1;
+                if census {
+                    crate::census::count(crate::census::FR_TEMPLATE + why);
+                }
             }
             self.template_places = places;
+            // Round 28 (`VICTORY_FRESH_REUSE`): the first table of this
+            // content in the list, if its records are still those it was
+            // keyed by now that its slots are made (a record the title
+            // rewrote meanwhile may be shown by one of them: such a table is
+            // not lent out); `audit`: compared with the one it would have
+            // reused.
+            if reuse != Mode::Off {
+                if let Some(from) = audit_from {
+                    fresh_audit(host, from, first, n, table);
+                } else if table_keys(table, n, None, read).0 == key {
+                    if let Some(made) = self.fresh_tables.get_mut(&key) {
+                        made.textures = textures;
+                    }
+                    self.fresh_content.entry(content).or_insert(table);
+                } else if census || reuse == Mode::Audit {
+                    crate::census::count(crate::census::FR_REUSE_REWRITTEN);
+                }
+            }
             made.push((slot, first * 32));
         }
+        if census {
+            crate::census::lap(&mut timed, crate::census::T_FRESH);
+        }
+        // Round 27 (`VICTORY_SLOT_DEFER=1`): the slots left for later whose
+        // lock is free now.
+        if !self.slot_deferred.is_empty() {
+            self.slot_drain(SlotDrain::Tables);
+        }
         made
+    }
+
+    /// Round 27 ([`slot_defer`]): makes the slots this list's entries left
+    /// for later ([`State::slot_deferred`]): at [`SlotDrain::Tables`] those
+    /// whose lock is free, else all of them, their locks waited for. One that
+    /// is no cache hit any more (rewritten, missed, refused) goes through the
+    /// mirror, as it would have at its entry.
+    pub(crate) fn slot_drain(&mut self, at: SlotDrain) {
+        use crate::census as c;
+        use crate::descriptor::host::SlotOnce;
+        let audit = slot_once() == Mode::Audit;
+        let count = crate::census::on() || audit;
+        let now = if count { c::ticks() } else { 0 };
+        let mut waited = 0u64;
+        let mut deferred = std::mem::take(&mut self.slot_deferred);
+        deferred.retain(|d| {
+            // SAFETY: the host heap of a heap this list binds, which lives
+            // while the list records (as `tables` holds it).
+            let host = unsafe { &*(d.host as *const crate::descriptor::host::HostHeap) };
+            let wait = (at != SlotDrain::Tables).then_some(&mut waited);
+            let did = host.slot_once(d.index, d.handle, d.words, wait);
+            if did == SlotOnce::Busy {
+                return true;
+            }
+            let by_mirror = !did.done();
+            if by_mirror {
+                let _ = host.mirror(d.index, d.handle, true);
+            }
+            // (`VICTORY_SLOT_ONCE=audit`: a lean make of the drain compared
+            // as the entries' are, 1 in 64; and every slot drained looked at
+            // after: made from its record if that is still the one read.)
+            if audit {
+                if did == SlotOnce::Made && AUDIT_EVERY.get() % 64 == 0 {
+                    host.slot_once_audit(d.index, d.handle, d.words);
+                }
+                AUDIT_EVERY.set(AUDIT_EVERY.get().wrapping_add(u32::from(did == SlotOnce::Made)));
+                // SAFETY: as `table_entry` reads it.
+                let now = unsafe { (d.handle as *const [u32; 3]).read_unaligned() };
+                if now == d.words
+                    && crate::descriptor::record_live(d.words[1], d.words[2])
+                    && host.slot_state(d.index, false).made != u64::from(d.words[2]) << 32 | u64::from(d.words[1])
+                {
+                    c::count(c::SO_AUDIT_UNMADE);
+                }
+            }
+            if count {
+                c::count(match (at, by_mirror) {
+                    (_, true) => c::SO_DRAIN_OLD,
+                    (SlotDrain::Tables, false) => c::SO_DRAIN_TABLES,
+                    (SlotDrain::Chunk, false) => c::SO_DRAIN_CHUNK,
+                    (SlotDrain::Close, false) => c::SO_DRAIN_CLOSE,
+                });
+                c::deferred_waited(now.saturating_sub(d.since));
+            }
+            false
+        });
+        if count && waited > 0 {
+            c::add(c::SO_DRAIN_WAIT_TICKS, waited);
+        }
+        // (Its room kept.)
+        self.slot_deferred = deferred;
+    }
+
+    /// For the tests of [`State::slot_drain`]: title slot `index` of `host`,
+    /// its record at `handle` read as `words`, left for later.
+    #[cfg(test)]
+    pub(crate) fn defer_for_test(&mut self, host: &crate::descriptor::host::HostHeap, index: u32, handle: u64, words: [u32; 3]) {
+        self.slot_deferred.push(Deferred { host: std::ptr::from_ref(host) as usize, index, handle, words, since: 0 });
+    }
+
+    /// For the tests: how many slots are left for later.
+    #[cfg(test)]
+    pub(crate) fn deferred_for_test(&self) -> usize {
+        self.slot_deferred.len()
     }
 
     /// The first draws, at debug level: what they bind and read
@@ -6986,6 +8026,125 @@ impl<T: PartialEq, const N: usize> PartialEq for Few<T, N> {
 
 impl<T: Eq, const N: usize> Eq for Few<T, N> {}
 
+/// The record at `handle` and the view it names: read once, the view of
+/// the words read (`once`, `VICTORY_CBV_KEPT`: the caller compares them with
+/// what is there later), or as [`crate::descriptor::view`] reads it (words
+/// left 0).
+#[inline]
+fn record_view(handle: u64, once: bool) -> ([u32; 3], Option<View>) {
+    if !once {
+        return ([0; 3], crate::descriptor::view(handle));
+    }
+    // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
+    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    (words, crate::descriptor::view_from(words))
+}
+
+/// What [`State::tables`] read once of round 26's switches, and of round
+/// 27's lean make ([`slot_once`], [`slot_defer`]), and of round 28's
+/// ([`fresh_reuse`]).
+#[derive(Clone, Copy)]
+struct Round26 {
+    cbv: Mode,
+    memo: Mode,
+    scope: Mode,
+    slot: Mode,
+    defer: bool,
+    reuse: Mode,
+}
+
+/// Round 27 ([`slot_defer`]): a table entry's title slot left to be made
+/// later in the chunk ([`State::slot_deferred`]): its host heap (a heap the
+/// list binds: it outlives the chunk), the slot, its record's place and the
+/// words read there, and when ([`crate::census::ticks`]).
+struct Deferred {
+    host: usize,
+    index: u32,
+    handle: u64,
+    words: [u32; 3],
+    since: u64,
+}
+
+thread_local! {
+    /// `VICTORY_SLOT_ONCE=audit`: this thread's lean makes in drains, for
+    /// the 1 in 64 compared ([`State::slot_drain`]).
+    static AUDIT_EVERY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Where [`State::slot_drain`] makes the deferred slots.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotDrain {
+    /// At the end of a `tables` call: those whose lock is free.
+    Tables,
+    /// At the end of a translated chunk: all, waiting for their locks.
+    Chunk,
+    /// Before the list is closed: all, waiting for their locks.
+    Close,
+}
+
+/// Round 26, `VICTORY_CBV_KEPT` ([`cbv_kept`]): what the groups loop did
+/// with one table's constant buffers, each made from its record once it
+/// passed the checks of `constants_in_place` or `constants_direct`
+/// ([`HostHeap::constant_kept`]).
+///
+/// [`HostHeap::constant_kept`]: crate::descriptor::host::HostHeap::constant_kept
+#[derive(Default)]
+struct CbvResolve {
+    /// Gone through, and of them made from their records now; the bytes of
+    /// those (for `crate::port_cbv`'s line).
+    asked: u32,
+    done: u32,
+    bytes: u64,
+    /// Count what each did (the census on, or an audit).
+    count: bool,
+    /// `audit`: the slots made, with the record seen ([`State::cbv_seen`]).
+    seen: Option<Vec<(u32, [u32; 3])>>,
+}
+
+impl CbvResolve {
+    /// The constant buffer of `size` bytes at title `address` in title slot
+    /// `index`, its record at `handle` read as `words`, passed its checks
+    /// with the copy `shadow`: its slot made from the record.
+    #[allow(clippy::too_many_arguments)]
+    fn kept(
+        &mut self,
+        host: &crate::descriptor::host::HostHeap,
+        index: u32,
+        handle: u64,
+        words: [u32; 3],
+        shadow: &crate::shadow::Shadow,
+        address: u64,
+        size: u32,
+    ) {
+        use crate::census as c;
+        use crate::descriptor::host::ConstantKept;
+        let _timed = if self.count && c::on() { c::start(c::T_CBV_KEPT) } else { None };
+        let did = host.constant_kept(index, handle, words, &shadow.buffer, shadow.gpu(address), address, size);
+        self.asked += 1;
+        if did.done() {
+            self.done += 1;
+            self.bytes += u64::from(size);
+            if let Some(seen) = &mut self.seen {
+                seen.push((index, words));
+            }
+        }
+        if self.count {
+            c::count(match did {
+                ConstantKept::Quick => c::CBV_QUICK,
+                ConstantKept::Already => c::CBV_ALREADY,
+                ConstantKept::Made => c::CBV_MADE,
+                ConstantKept::Rewritten => c::CBV_REWRITTEN,
+                ConstantKept::Refused => c::CBV_REFUSED,
+            });
+        }
+    }
+
+    /// Every one gone through is made from its record now.
+    fn all(&self) -> bool {
+        self.asked > 0 && self.done == self.asked
+    }
+}
+
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
@@ -6997,6 +8156,13 @@ struct FreshTable {
     /// tested depth target.
     epoch: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
+    /// `VICTORY_EPOCH_SCOPE=audit`: the epoch new textures do not move, when
+    /// `epoch` was set.
+    hard: u64,
+    /// Round 28 (`VICTORY_FRESH_REUSE`): which of its first 64 slots show a
+    /// texture (all bits: not known, or past 64), for the title's slots of
+    /// another table that reuses it ([`fresh_title_slots`]).
+    textures: u64,
 }
 
 /// Since the last frame-rate line: draws and dispatches whose table was made
@@ -7059,21 +8225,589 @@ fn memo_on() -> bool {
 /// copies are found in ([`crate::shadow::copies_changed`]) and the moment
 /// ([`crate::host::moment`], which the copies of memory outside buffers note
 /// when they are asked for).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// With `VICTORY_EPOCH_SCOPE=1` the epoch is the one a texture's first use in
+/// the list does not move ([`HostList::epoch_hard`]); with `audit` it is the
+/// list's, and `hard` holds the other beside it (0 otherwise), for the audit
+/// to say where the two would decide apart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct MemoStamp {
     epoch: u64,
     copies: u64,
     moment: u64,
+    hard: u64,
 }
 
 impl MemoStamp {
     fn now(list: &HostList) -> Self {
-        MemoStamp { epoch: list.epoch(), copies: crate::shadow::copies_changed(), moment: crate::host::moment() }
+        Self::now_in(list, epoch_scope())
+    }
+
+    /// [`MemoStamp::now`] with `VICTORY_EPOCH_SCOPE` read by the caller.
+    fn now_in(list: &HostList, scope: Mode) -> Self {
+        MemoStamp {
+            epoch: memo_epoch(list, scope),
+            copies: crate::shadow::copies_changed(),
+            moment: crate::host::moment(),
+            hard: hard_epoch(list, scope),
+        }
+    }
+
+    /// The stamp of work begun at `self` and done now: with the list's
+    /// epoch after it (what the work changed itself it need not do again).
+    fn after(self, list: &HostList, scope: Mode) -> Self {
+        MemoStamp { epoch: memo_epoch(list, scope), hard: hard_epoch(list, scope), ..self }
+    }
+}
+
+/// The epoch memos go by ([`MemoStamp`]): the list's, or with
+/// `VICTORY_EPOCH_SCOPE=1` the one new textures do not move.
+#[inline]
+fn memo_epoch(list: &HostList, scope: Mode) -> u64 {
+    if scope == Mode::On { list.epoch_hard() } else { list.epoch() }
+}
+
+/// [`MemoStamp::hard`]: the epoch new textures do not move, with
+/// `VICTORY_EPOCH_SCOPE=audit` only.
+#[inline]
+fn hard_epoch(list: &HostList, scope: Mode) -> u64 {
+    if scope == Mode::Audit { list.epoch_hard() } else { 0 }
+}
+
+/// A switch of round 26, read once: `1` on; `audit`, the old path decides
+/// and the new one is run beside it, what they would do apart counted (the
+/// bind census's line, `crate::census`, written with the census off too);
+/// unset, `0` or anything else, off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Off,
+    Audit,
+    On,
+}
+
+impl Mode {
+    fn of(value: Option<&std::ffi::OsStr>) -> Mode {
+        match value.and_then(|v| v.to_str()).map(str::trim) {
+            Some("1") => Mode::On,
+            Some(v) if v.eq_ignore_ascii_case("audit") => Mode::Audit,
+            _ => Mode::Off,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Off => "0",
+            Mode::Audit => "audit",
+            Mode::On => "1",
+        }
+    }
+}
+
+/// A [`Mode`] kept in `cell` (0: not read yet, else one more than the mode),
+/// read from `name` the first time.
+#[inline]
+fn mode_in(cell: &std::sync::atomic::AtomicU8, name: &str) -> Mode {
+    match cell.load(Ordering::Relaxed) {
+        1 => Mode::Off,
+        2 => Mode::Audit,
+        3 => Mode::On,
+        _ => mode_first(cell, name),
+    }
+}
+
+#[cold]
+fn mode_first(cell: &std::sync::atomic::AtomicU8, name: &str) -> Mode {
+    let mode = Mode::of(std::env::var_os(name).as_deref());
+    cell.store(1 + mode as u8, Ordering::Relaxed);
+    if mode != Mode::Off {
+        tracing::info!("{name}={}", mode.name());
+    }
+    mode
+}
+
+/// `VICTORY_CBV_KEPT` (round 26, off by default): the constant buffers of a
+/// table that keeps the title's slots made from their records where they are
+/// checked, in the groups loop of [`State::tables`]
+/// ([`HostHeap::constant_kept`]), with the copy found there; the direct loop
+/// then only says so (`1`). They were the dearest views a draw made: the
+/// copy looked for a second time, a reference to it taken and let go from
+/// every translating thread, 16,672 entries a title frame (round 25 census).
+///
+/// [`HostHeap::constant_kept`]: crate::descriptor::host::HostHeap::constant_kept
+pub(crate) fn cbv_kept() -> Mode {
+    static CELL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    mode_in(&CELL, "VICTORY_CBV_KEPT")
+}
+
+/// `VICTORY_GROUP_MEMO` (round 26, off by default): a group of a table's
+/// entries that went through quick last time, with nothing changed since,
+/// is said done as a whole ([`GroupMemos`]), not entry by entry, each a
+/// look into a map of 1.8 MB.
+pub(crate) fn group_memo() -> Mode {
+    static CELL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    mode_in(&CELL, "VICTORY_GROUP_MEMO")
+}
+
+/// `VICTORY_EPOCH_SCOPE` (round 26, off by default): memos go by the epoch
+/// a texture's first use in the list does not move
+/// ([`crate::host::Epochs`]).
+pub(crate) fn epoch_scope() -> Mode {
+    static CELL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    mode_in(&CELL, "VICTORY_EPOCH_SCOPE")
+}
+
+/// For the bind census's line: round 26's switches, as set.
+pub(crate) fn round26_modes() -> [&'static str; 3] {
+    [cbv_kept().name(), group_memo().name(), epoch_scope().name()]
+}
+
+/// Whether a switch of round 26 is at `audit`.
+pub(crate) fn round26_audit() -> bool {
+    [cbv_kept(), group_memo(), epoch_scope()].contains(&Mode::Audit)
+}
+
+/// `VICTORY_SLOT_ONCE` (round 27, stage 1 of the lean make; off by default):
+/// a table entry whose title slot is not made from its record, and whose
+/// view this thread's cache of made views holds, has its slot made by
+/// [`HostHeap::slot_once`] before anything else looks at it, instead of the
+/// mirror's whole way (the view looked up, its kind, stride and range worked
+/// out, the cache looked up by it, `note_buffer_with`): the 31,500 slots a
+/// title frame the cache serves (`cpu-bottleneck-fable.md` 2.5). What it
+/// cannot make goes the old way. `audit`: on, and 1 make in 64 of each thread
+/// made again the old way and compared ([`HostHeap::slot_once_audit`]).
+///
+/// [`HostHeap::slot_once`]: crate::descriptor::host::HostHeap::slot_once
+/// [`HostHeap::slot_once_audit`]: crate::descriptor::host::HostHeap::slot_once_audit
+pub(crate) fn slot_once() -> Mode {
+    static CELL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    mode_in(&CELL, "VICTORY_SLOT_ONCE")
+}
+
+/// `VICTORY_SLOT_DEFER=1` (round 27, with [`slot_once`]; off by default): on
+/// a translating thread, an entry whose slot's lock another thread holds,
+/// and which this list's memo vouches for (`entry_done`), is not waited for:
+/// a draw's translation records the table's base, and the card reads the slot
+/// when the list runs. The slot is put on the list's [`State::slot_deferred`]
+/// and made at the end of the `tables` call if its lock is free then, else
+/// at the end of the chunk being translated or before the list is closed,
+/// whichever comes first, on the same thread (whose cache holds its view);
+/// what is no cache hit by then goes through the mirror. No deferred slot
+/// outlives its chunk.
+pub(crate) fn slot_defer() -> bool {
+    static CELL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    switch_in(&CELL, "VICTORY_SLOT_DEFER")
+}
+
+/// `VICTORY_FRESH_ROOM=1` (round 27; off by default): a list's maps of fresh
+/// tables and root view slots and its group memos keep their room from list
+/// to list ([`Rooms`]), as its map of entries does (`VICTORY_MEMO_ROOM`):
+/// begun empty with every list, they grew by doubling, each growth an
+/// allocation under the process heap's lock and a rehash (`State::tables`
+/// 2.7 ms a title frame inside the heap, round 25's profile).
+pub(crate) fn fresh_room() -> bool {
+    static CELL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    switch_in(&CELL, "VICTORY_FRESH_ROOM")
+}
+
+/// An on/off switch kept in `cell` (0: not read yet, 1: off, 2: on), read
+/// from `name` the first time ([`crate::switch::on`]).
+#[inline]
+fn switch_in(cell: &std::sync::atomic::AtomicU8, name: &str) -> bool {
+    match cell.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => switch_first(cell, name),
+    }
+}
+
+#[cold]
+fn switch_first(cell: &std::sync::atomic::AtomicU8, name: &str) -> bool {
+    let on = crate::switch::on(name);
+    cell.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    if on {
+        tracing::info!("{name}=1");
+    }
+    on
+}
+
+/// For the bind census's line: round 27's switches, as set.
+pub(crate) fn round27_modes() -> [&'static str; 4] {
+    let on = |b: bool| if b { "1" } else { "0" };
+    [on(crate::descriptor::host::wc_order()), slot_once().name(), on(slot_defer()), on(fresh_room())]
+}
+
+/// Whether round 27's lean make is at `audit` (its audit counts with the
+/// census off).
+pub(crate) fn round27_audit() -> bool {
+    slot_once() == Mode::Audit
+}
+
+/// `VICTORY_FRESH_REUSE` (round 28, off by default): a table to be made
+/// afresh in dynamic slots whose records (all of its slots', by the hash
+/// fresh tables are keyed by) and slot count equal those of one this part of
+/// the list made afresh already in the same title heap, at another address,
+/// reuses that one's dynamic slots ([`State::tables`]): the title writes the
+/// table of each draw afresh at another place of its heap, so the key with
+/// the address found few of them made. What the slots show is made from the
+/// records alone (views a list keeps by their record, constant buffers by
+/// the address and size their record names, copied at submission); what
+/// depends on the address, the title's slots of the table, is noted for the
+/// new one as its making would ([`fresh_title_slots`]). A table whose records
+/// changed while it was made is not lent out. Not across lists: a list's
+/// dynamic slots, the constant buffers' copies and what its tables hold are
+/// its own, given back when it has run. `audit`: made afresh as before, and
+/// its slots compared with those it would have reused ([`fresh_audit`]).
+pub(crate) fn fresh_reuse() -> Mode {
+    static CELL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    mode_in(&CELL, "VICTORY_FRESH_REUSE")
+}
+
+/// For the bind census's line: round 28's switches, as set
+/// (`VICTORY_FRESH_REUSE`, `VICTORY_SLOT_ONCE_WIDE`).
+pub(crate) fn round28_modes() -> [&'static str; 2] {
+    [fresh_reuse().name(), slot_once_wide().name()]
+}
+
+/// Whether a switch of round 28 is at `audit`.
+pub(crate) fn round28_audit() -> bool {
+    fresh_reuse() == Mode::Audit || slot_once_wide() == Mode::Audit
+}
+
+/// `VICTORY_SLOT_ONCE_WIDE` (round 28, with [`slot_once`] on; off by
+/// default): an entry [`HostHeap::slot_once`] misses because this thread's
+/// cache of made views does not hold its record's view, where that view is
+/// one the cache keeps (a buffer view whose memory has a copy), has the view
+/// made into the cache first, as the mirror's making would put it there
+/// (`made_view_with`, into a slot of the thread's own), and then made the lean
+/// way, instead of going the mirror's whole way. `audit`: so, and every such
+/// make compared with the mirror's making of the slot
+/// ([`HostHeap::slot_once_audit`]).
+///
+/// [`HostHeap::slot_once`]: crate::descriptor::host::HostHeap::slot_once
+/// [`HostHeap::slot_once_audit`]: crate::descriptor::host::HostHeap::slot_once_audit
+pub(crate) fn slot_once_wide() -> Mode {
+    static CELL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    mode_in(&CELL, "VICTORY_SLOT_ONCE_WIDE")
+}
+
+/// Round 27, `VICTORY_FRESH_ROOM` ([`fresh_room`]): maps of lists that went,
+/// cleared, for the next list to begin with: fresh tables, root view slots
+/// (two a list), group memos. At most [`Rooms::MOST`] of each, none larger
+/// than [`Rooms::ROOM`] entries (a list that made more keeps no more room
+/// than that for the next).
+struct Rooms {
+    fresh: Vec<FreshMap>,
+    roots: Vec<RootMap>,
+    memos: Vec<Vec<GroupMemo>>,
+}
+
+type FreshMap = std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+type RootMap = std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+static ROOMS_KEPT: std::sync::Mutex<Rooms> = std::sync::Mutex::new(Rooms { fresh: Vec::new(), roots: Vec::new(), memos: Vec::new() });
+
+/// Since the last census line: maps taken from [`ROOMS_KEPT`], put there,
+/// and let go as too many or too big.
+pub(crate) static FRESH_ROOMS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+impl Rooms {
+    /// (A map of fresh tables at this room is some 150 KB: 32 of them, under
+    /// 5 MB. A list makes tens to a few hundred fresh tables.)
+    const MOST: usize = 32;
+    const ROOM: usize = 2048;
+
+    fn kept() -> std::sync::MutexGuard<'static, Rooms> {
+        ROOMS_KEPT.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A kept map of fresh tables for `map`, empty and with no room yet.
+    fn fresh_for(map: &mut FreshMap) {
+        if let Some(kept) = Self::kept().fresh.pop() {
+            *map = kept;
+            FRESH_ROOMS[0].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn root_for(map: &mut RootMap) {
+        if let Some(kept) = Self::kept().roots.pop() {
+            *map = kept;
+            FRESH_ROOMS[0].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn memos_for(ways: &mut Vec<GroupMemo>) {
+        if let Some(kept) = Self::kept().memos.pop() {
+            *ways = kept;
+            FRESH_ROOMS[0].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Keeps `map`'s room (cleared here, by the caller's thread).
+    fn put_fresh(mut map: FreshMap) {
+        if map.capacity() == 0 {
+            return;
+        }
+        let fits = map.capacity() <= Self::ROOM;
+        map.clear();
+        let mut kept = Self::kept();
+        if fits && kept.fresh.len() < Self::MOST {
+            kept.fresh.push(map);
+            FRESH_ROOMS[1].fetch_add(1, Ordering::Relaxed);
+        } else {
+            drop(kept);
+            FRESH_ROOMS[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn put_root(mut map: RootMap) {
+        if map.capacity() == 0 {
+            return;
+        }
+        let fits = map.capacity() <= Self::ROOM;
+        map.clear();
+        let mut kept = Self::kept();
+        if fits && kept.roots.len() < 2 * Self::MOST {
+            kept.roots.push(map);
+            FRESH_ROOMS[1].fetch_add(1, Ordering::Relaxed);
+        } else {
+            drop(kept);
+            FRESH_ROOMS[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn put_memos(mut ways: Vec<GroupMemo>) {
+        if ways.len() != 2 * GroupMemos::SETS {
+            return;
+        }
+        for way in &mut ways {
+            way.heap = 0;
+            way.entries.clear();
+        }
+        let mut kept = Self::kept();
+        if kept.memos.len() < Self::MOST {
+            kept.memos.push(ways);
+            FRESH_ROOMS[1].fetch_add(1, Ordering::Relaxed);
+        } else {
+            drop(kept);
+            FRESH_ROOMS[2].fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
 /// Root views kept by a list ([`State::root_view_ready`]).
 const ROOT_VIEWS_KEPT: usize = 16;
+
+/// Round 26, `VICTORY_GROUP_MEMO` ([`group_memo`]): per stage plan, group
+/// and kind of bind, what the last two tables a list's draws read through
+/// it went through, for a group whose entries all ended quick or gone
+/// through with the same stamp ([`State::tables`]' direct loop).
+///
+/// A group is done as a whole when its table is the one remembered, the
+/// stamp, the reader (whether it stores, the depth target only tested) and
+/// every entry's record words are the same, and every slot is still made
+/// from its record ([`HostHeap::quick_from`], with the record live: no view
+/// released since, `crate::descriptor::forgotten`, or each record asked).
+/// That is what each entry's quick return asks, but its look into the
+/// list's map of entries (`EntriesReady`): with the same stamp, the map holds
+/// what it held when the memo was written, the same stamp for every entry
+/// (a later note of the same key at the same stamp is the same).
+///
+/// Let go with the list's map (its reset, a new host list): its epoch is
+/// another then anyway.
+///
+/// [`HostHeap::quick_from`]: crate::descriptor::host::HostHeap::quick_from
+#[derive(Default)]
+struct GroupMemos {
+    /// [`GroupMemos::SETS`] sets of two (made on first use).
+    ways: Vec<GroupMemo>,
+    /// Counts uses, for the older of a set's two.
+    used: u64,
+    /// Room for the next [`Gather`]'s entries (a memo written gives its old).
+    spare: Vec<MemoEntry>,
+}
+
+#[derive(Default)]
+struct GroupMemo {
+    /// The plan (its address), the group, graphics or compute, the table's
+    /// address and its heap (0: empty).
+    plan: usize,
+    group: usize,
+    compute: bool,
+    table: u64,
+    heap: usize,
+    /// When its entries were gone through, and for which reader.
+    stamp: MemoStamp,
+    stores: bool,
+    tested: usize,
+    /// Whether one of them read the depth target only tested.
+    depth: bool,
+    /// The frame `tabled_in` was last told of its slots in.
+    frame: u64,
+    /// [`crate::descriptor::forgotten`] when its records were last found live.
+    forgotten: u64,
+    /// The entries in the plan's order.
+    entries: Vec<MemoEntry>,
+    used: u64,
+}
+
+/// An entry of a [`GroupMemo`]: its slot, record words, whether a texture's
+/// view, and the kind the shader reads it as (the plan's address could be
+/// another plan's by then).
+type MemoEntry = (u32, [u32; 3], bool, ResourceType);
+
+impl GroupMemos {
+    const SETS: usize = 128;
+
+    fn clear(&mut self) {
+        for way in &mut self.ways {
+            way.heap = 0;
+            way.entries.clear();
+        }
+    }
+
+    /// The set of `(plan, group, compute)`'s two.
+    fn set(plan: usize, group: usize, compute: bool) -> usize {
+        let h = (plan as u64 ^ (group as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(compute) << 63)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        2 * ((h >> 40) as usize % Self::SETS)
+    }
+
+    /// The memo of the table `table` of `(plan, group, compute)`, if one is
+    /// kept.
+    fn find(&mut self, plan: usize, group: usize, compute: bool, table: u64) -> Option<&mut GroupMemo> {
+        let at = Self::set(plan, group, compute);
+        self.used += 1;
+        let used = self.used;
+        let way = self.ways.get_mut(at..at + 2)?.iter_mut().find(|m| {
+            m.heap != 0 && m.table == table && m.plan == plan && m.group == group && m.compute == compute
+        })?;
+        way.used = used;
+        Some(way)
+    }
+
+    /// Where to write the memo of that table: its own, or the older of
+    /// the set's two.
+    fn place(&mut self, plan: usize, group: usize, compute: bool, table: u64) -> &mut GroupMemo {
+        if self.ways.is_empty() {
+            // (`VICTORY_FRESH_ROOM=1`: a list's that went, with its
+            // entries' room.)
+            if fresh_room() {
+                Rooms::memos_for(&mut self.ways);
+            }
+            if self.ways.is_empty() {
+                self.ways.resize_with(2 * Self::SETS, GroupMemo::default);
+            }
+        }
+        let at = Self::set(plan, group, compute);
+        self.used += 1;
+        let used = self.used;
+        let pair = &mut self.ways[at..at + 2];
+        let own = pair.iter().position(|m| m.heap != 0 && m.table == table && m.plan == plan && m.group == group && m.compute == compute);
+        let k = own.unwrap_or(if pair[0].used <= pair[1].used { 0 } else { 1 });
+        let way = &mut pair[k];
+        way.used = used;
+        way
+    }
+}
+
+/// What the group memo said at a group's head ([`State::group_memo_ask`]).
+enum GroupAsk {
+    /// Done as a whole: its entries are skipped.
+    Skip,
+    /// Its entries are gone through one by one; their ends gathered for its
+    /// memo, if it can have one.
+    Gather(Option<Gather>),
+}
+
+/// Whether `memo` finds group `group` of `plan` done (its entries at
+/// `from..from + len` of the plan's direct ones) in its table at `table` of
+/// the heap at `heap`: `Ok` with whether one read the depth target only
+/// tested, or why not (a `crate::census` count). `forgotten`:
+/// `crate::descriptor::forgotten` before this looked.
+#[allow(clippy::too_many_arguments)]
+fn group_memo_holds(
+    memo: &GroupMemo,
+    plan: &TablePlan,
+    group: &TableGroup,
+    from: usize,
+    len: usize,
+    table: u64,
+    heap: usize,
+    host: &crate::descriptor::host::HostHeap,
+    now: MemoStamp,
+    stores: bool,
+    tested: usize,
+    forgotten: u64,
+) -> Result<bool, usize> {
+    use crate::census as c;
+    if memo.heap != heap || memo.entries.len() != len || memo.stores != stores || memo.tested != tested {
+        return Err(c::GM_MISS_READER);
+    }
+    if memo.stamp != now {
+        return Err(c::GM_MISS_STAMP);
+    }
+    // No view released since its records were found live: they still are.
+    let live = memo.forgotten == forgotten;
+    for (&(_, e), &(index, words, _, kind)) in plan.direct[from..from + len].iter().zip(&memo.entries) {
+        let u = &group.entries[e];
+        if u.kind != kind {
+            return Err(c::GM_MISS_READER);
+        }
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
+        let now = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        if now != words {
+            return Err(c::GM_MISS_RECORD);
+        }
+        if !host.quick_from(index, words) {
+            return Err(c::GM_MISS_QUICK);
+        }
+        if !live && !crate::descriptor::record_live(words[1], words[2]) {
+            return Err(c::GM_MISS_GONE);
+        }
+    }
+    Ok(memo.depth)
+}
+
+/// What a table entry's end left in the list's map of entries
+/// ([`State::table_entry`]), for the group memo: the stamp it holds for the
+/// entry, whether it read the depth target only tested, whether a texture's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EntryEnd {
+    stamp: MemoStamp,
+    depth: bool,
+    texture: bool,
+}
+
+/// A group's entries gone through one by one, gathered for its memo
+/// ([`GroupMemos`]).
+struct Gather {
+    group: usize,
+    table: u64,
+    heap: usize,
+    forgotten: u64,
+    /// Every entry ended quick or gone through, with the same stamp.
+    whole: bool,
+    stamp: Option<MemoStamp>,
+    depth: bool,
+    entries: Vec<MemoEntry>,
+    /// `audit`: the memo found it done; then its depth flag, to compare.
+    hit: Option<bool>,
+}
+
+impl Gather {
+    fn end(&mut self, index: u32, words: [u32; 3], kind: ResourceType, end: Option<EntryEnd>) {
+        let Some(end) = end else {
+            self.whole = false;
+            return;
+        };
+        if *self.stamp.get_or_insert(end.stamp) != end.stamp {
+            self.whole = false;
+        }
+        self.depth |= end.depth;
+        self.entries.push((index, words, end.texture, kind));
+    }
+}
 
 /// A table entry as [`readable`] goes by it: its record words (`[a, b]` as
 /// one `u64`, `c` packed with `kind` and `stores` in the second `u64`), and
@@ -7303,6 +9037,33 @@ fn memo_count(memo: Memo, hit: bool) {
     });
 }
 
+/// [`memo_count`] of `n` at once (a group's entries found done by the group
+/// memo, `VICTORY_GROUP_MEMO`).
+fn memo_count_n(memo: Memo, hit: bool, n: u32) {
+    MEMO_HERE.with(|here| {
+        let one = &here[memo as usize * 2 + usize::from(!hit)];
+        one.set(one.get() + n);
+        let all = &here[2 * MEMOS];
+        all.set(all.get() + n);
+        if all.get() >= 4096 {
+            for (i, n) in here[..2 * MEMOS].iter().enumerate() {
+                MEMO_COUNTS[i / 2][i % 2].fetch_add(u64::from(n.take()), Ordering::Relaxed);
+            }
+            all.set(0);
+        }
+    });
+}
+
+/// [`TABLE_COUNTS`] as [`memo_line`] took them last, for the bind census's
+/// line beside it (`crate::census`).
+static TABLE_COUNTS_LINE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// For the bind census's line: of the tables in [`memo_line`]'s last line,
+/// those made afresh, found made in their list, made from a template.
+pub(crate) fn census_tables() -> [u64; 3] {
+    [0, 1, 2].map(|k| TABLE_COUNTS_LINE[k].load(Ordering::Relaxed))
+}
+
 /// For the frame line of the translating threads (`crate::list::thin`): per
 /// frame, of each memo, the work found done already and all asked for.
 pub(crate) fn memo_line(frames: f64) -> String {
@@ -7316,6 +9077,9 @@ pub(crate) fn memo_line(frames: f64) -> String {
         })
         .collect();
     let tables = TABLE_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    for (kept, n) in TABLE_COUNTS_LINE.iter().zip(tables) {
+        kept.store(n, Ordering::Relaxed);
+    }
     format!(
         "{}{}; tables made afresh {:.0}, found made in their list {:.0}, from a template {:.0}, title slots copied from the mirror cache {:.0} (VICTORY_MIRROR_CACHE), with constant buffers kept direct at the title's slots {:.0} ({}) (none: no shape/none yet/not fitting/slot not keepable/records changed/refused {}; list views full {}) (VICTORY_TABLE_TEMPLATES: {}; lists holding what they show, VICTORY_LIST_HOLDS: {}; their slots made null and let go in {:.2} ms)",
         parts.join(", "),
@@ -7382,6 +9146,147 @@ fn table_keys(table: u64, n: u32, cbvs: Option<&[u32]>, read: impl Fn(u64) -> [u
     // each dispatch afresh at another place of its heap, so every shape was
     // new and no template was ever made.)
     ((table, n, whole.0), cbvs.map(|_| (0, n, shape.0)))
+}
+
+/// Round 28 (the bind census): why a table goes to [`State::tables`]' fresh
+/// tables loop, to be made in dynamic slots: 0 to 7, its constant buffers
+/// could not keep the title's slots, by [`crate::port_cbv::Afresh`]'s why
+/// (in its order; [`crate::port_cbv::Afresh::Span`] also for one whose
+/// constant buffers could but whose slots lie past the host heap); 8, it has
+/// constant buffers and neither `VICTORY_CBV_DIRECT` nor renderer port 5
+/// keeps them; 9, it has none and some slot lies past the host heap.
+fn fresh_why_of(has_cbv: bool, in_place: Option<Result<(), crate::port_cbv::Afresh>>, past_host: bool) -> u8 {
+    match in_place {
+        Some(Err(why)) => why as u8,
+        Some(Ok(())) => crate::port_cbv::Afresh::Span as u8,
+        None if has_cbv => 8,
+        None if past_host => 9,
+        None => FRESH_WHY_UNKNOWN,
+    }
+}
+
+/// [`fresh_why_of`]'s count of whys, the last of them "not known".
+pub(crate) const FRESH_WHYS: usize = 11;
+const FRESH_WHY_UNKNOWN: u8 = 10;
+
+/// Round 28 (the bind census): why a fresh table found made in its list is
+/// gone through again ([`State::tables`]), 0 to 7 in
+/// `crate::census::FR_AGAIN_NAMES`' order: not to be left as it is because
+/// `VICTORY_READY_ONCE=0`, its slots are picked by index, or it has unordered
+/// access; no reader noted since it was made afresh (its making notes none:
+/// `known_epoch` 0); the list's epoch moved; at this epoch no reader, other
+/// readers, or room for no more than the 16 noted.
+pub(crate) fn fresh_again_why(ready_once: bool, indexed: bool, uav: bool, known_epoch: u64, epoch: u64, readers: usize) -> usize {
+    if !ready_once {
+        0
+    } else if indexed {
+        1
+    } else if uav {
+        2
+    } else if known_epoch == 0 {
+        3
+    } else if known_epoch != epoch {
+        4
+    } else if readers == 0 {
+        5
+    } else if readers < 16 {
+        6
+    } else {
+        7
+    }
+}
+
+/// Round 28 (`VICTORY_FRESH_REUSE=1`): the title's slots of the table of `n`
+/// slots at `table`, which reuses the dynamic slots of a table of the same
+/// records made at another address ([`State::tables`]), noted as a table
+/// made afresh there notes them: a table's (all, or of a table of more than
+/// 64 the ones the shader names); and those that show a texture (`textures`:
+/// which of the first 64 do, as the reused table's making found) out of the
+/// queue of textures picked by index if the draw reads them, and made in
+/// place as the texture pass would have made them ([`listed_ready`], the
+/// afresh loop). Nothing else of the making depends on the address: the
+/// dynamic slots are made from the records alone.
+#[allow(clippy::too_many_arguments)]
+fn fresh_title_slots(
+    list: &HostList,
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    group: &TableGroup,
+    selected: &[u32],
+    table: u64,
+    n: u32,
+    textures: u64,
+) {
+    let Some(title) = heap.index(table).filter(|first| first + n <= host.count()) else {
+        return;
+    };
+    for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+        host.slot_tabled(title + k);
+    }
+    for k in (0..n).filter(|&k| k >= 64 || textures & (1u64 << k) != 0) {
+        let handle = table + u64::from(k) * 32;
+        let Some(view) = crate::descriptor::view(handle) else {
+            continue;
+        };
+        if !crate::descriptor::host::is_texture_view(&view) {
+            continue;
+        }
+        let kind = group.entry(k).map(|u| u.kind).or_else(|| selected.binary_search(&k).ok().and_then(|_| view_kind(&view)));
+        host.texture_slot_tabled(title + k, kind.is_some());
+        if kind.is_some() {
+            host.mirror_after(list, title + k, handle);
+        }
+    }
+}
+
+/// Round 28 (`VICTORY_FRESH_REUSE=audit`): the table of `n` slots at `table`
+/// was made afresh at dynamic slot `made`, where `1` would have reused the
+/// slots from `from` of a table of the same records: the two compared slot by
+/// slot as the card reads them ([`crate::descriptor::host::HostHeap::dynamic_state`]:
+/// descriptor bytes, the raw twin's flag and bytes, the view size entered).
+/// Slots of constant buffers are not compared (each table's own copy of the
+/// bytes, made at submission from the same title memory). Counted in the
+/// bind census's round 28 part, each difference must be 0; the first few
+/// logged.
+fn fresh_audit(host: &crate::descriptor::host::HostHeap, from: u32, made: u32, n: u32, table: u64) {
+    use crate::census as c;
+    c::count(c::FR_AUDIT_COMPARED);
+    let mut differs = [false; 3];
+    for k in 0..n {
+        if matches!(crate::descriptor::view(table + u64::from(k) * 32), Some(View::Constant(..))) {
+            c::count(c::FR_AUDIT_CONSTANTS);
+            continue;
+        }
+        let (a, b) = (host.dynamic_state(from + k), host.dynamic_state(made + k));
+        for (field, d) in fresh_slot_differs(&a, &b).iter().enumerate() {
+            if *d {
+                differs[field] = true;
+                c::count(c::FR_AUDIT_SLOTS + field);
+            }
+        }
+    }
+    if differs.contains(&true) {
+        c::count(c::FR_AUDIT_DIFFERS);
+        static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if TOLD.fetch_add(1, Ordering::Relaxed) < 4 {
+            tracing::warn!(
+                table,
+                n,
+                from,
+                made,
+                ?differs,
+                "VICTORY_FRESH_REUSE=audit: a table of the same records made afresh differs from the one it would have reused (descriptor bytes, twin, view size)"
+            );
+        }
+    }
+}
+
+/// Round 28: which of a dynamic slot's descriptor bytes, raw twin (its flag,
+/// and its bytes where both show one) and view size differ between `a` and
+/// `b` ([`crate::descriptor::host::HostHeap::dynamic_state`]).
+fn fresh_slot_differs(a: &([u8; 64], bool, u32), b: &([u8; 64], bool, u32)) -> [bool; 3] {
+    let twin = a.1 != b.1 || (a.1 && a.0[32..] != b.0[32..]);
+    [a.0[..32] != b.0[..32], twin, a.2 != b.2]
 }
 
 /// Makes dynamic slot `index` of `host` (behind the title's `heap`) the
@@ -7873,6 +9778,7 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+    use super::{FreshMap, GroupMemo, GroupMemos, ResourceType, RootMap, Rooms};
 
     /// A table differing from another only in the slots the shader reads as
     /// constant buffers has another key and the same shape; one differing
@@ -7955,6 +9861,40 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+
+    /// `VICTORY_FRESH_ROOM=1`: a map of a list that went is kept, empty with
+    /// its room, for the next list; one larger than the room kept is let go;
+    /// group memos only as a whole set, emptied.
+    #[test]
+    fn maps_that_went_keep_their_room_for_the_next_list() {
+        let mut map = FreshMap::default();
+        map.reserve(100);
+        let room = map.capacity();
+        Rooms::put_fresh(map);
+        let mut again = FreshMap::default();
+        Rooms::fresh_for(&mut again);
+        assert!(again.is_empty() && again.capacity() >= room.min(Rooms::ROOM).min(100));
+        let mut big = FreshMap::default();
+        big.reserve(4 * Rooms::ROOM);
+        Rooms::put_fresh(big);
+        assert!(Rooms::kept().fresh.iter().all(|m| m.capacity() <= Rooms::ROOM && m.is_empty()));
+        let mut roots = RootMap::default();
+        roots.reserve(10);
+        Rooms::put_root(roots);
+        let mut root = RootMap::default();
+        Rooms::root_for(&mut root);
+        assert!(root.is_empty() && root.capacity() > 0);
+        // Group memos: not a whole set, not kept; a set, emptied.
+        Rooms::put_memos(vec![GroupMemo::default()]);
+        let mut ways: Vec<GroupMemo> = (0..2 * GroupMemos::SETS).map(|_| GroupMemo::default()).collect();
+        ways[3].heap = 7;
+        ways[3].entries.push((1, [2, 3, 4], false, ResourceType::Srv));
+        Rooms::put_memos(ways);
+        let mut kept = Vec::new();
+        Rooms::memos_for(&mut kept);
+        assert_eq!(kept.len(), 2 * GroupMemos::SETS);
+        assert!(kept.iter().all(|w| w.heap == 0 && w.entries.is_empty()));
     }
 }
 
@@ -8050,7 +9990,7 @@ mod memo_tests {
     /// target; and kept no further than a bound.
     #[test]
     fn table_entries_are_kept_by_all_they_are_read_by() {
-        let stamp = MemoStamp { epoch: 7, copies: 3, moment: 1 };
+        let stamp = MemoStamp { epoch: 7, copies: 3, moment: 1, hard: 0 };
         let mut ready = EntriesReady::default();
         let key = ([5u32, 6, 7], ResourceType::Srv, true, 0usize);
         ready.note(key, (stamp, true, false));
@@ -8083,7 +10023,7 @@ mod memo_tests {
     /// the room it keeps from list to list.
     #[test]
     fn table_entries_coming_and_going_keep_the_room() {
-        let stamp = MemoStamp { epoch: 1, copies: 0, moment: 0 };
+        let stamp = MemoStamp { epoch: 1, copies: 0, moment: 0, hard: 0 };
         let mut ready = EntriesReady::default();
         let key = |n: u32| ([1, n, 3], ResourceType::Srv, false, 0);
         // Nearly full, then a new entry in and an old one out, over and
@@ -8108,7 +10048,7 @@ mod memo_tests {
         if !super::rooms() {
             return;
         }
-        let stamp = MemoStamp { epoch: 1, copies: 0, moment: 0 };
+        let stamp = MemoStamp { epoch: 1, copies: 0, moment: 0, hard: 0 };
         let mut ready = EntriesReady::default();
         for n in 0..1000u32 {
             ready.note(([1, n, 3], ResourceType::Srv, false, 0), (stamp, false, false));
@@ -8183,6 +10123,337 @@ mod memo_tests {
             .join()
             .expect("thread");
         assert_eq!(other, Some(first as *const _ as usize));
+    }
+}
+
+#[cfg(test)]
+mod round26_tests {
+    use super::{EntryEnd, Gather, GroupMemo, GroupMemos, MemoStamp, Mode, TablePlan, direct_run, group_memo_holds};
+    use crate::census as c;
+    use crate::descriptor::View;
+    use victory_shader::{ResourceType, RootType, UsedResource};
+
+    fn used(slot: u8, dword: u32, kind: ResourceType) -> UsedResource {
+        UsedResource { kind, root: RootType::Table, table_offset_dwords: dword, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot }
+    }
+
+    /// The switches read `1`, `audit`, or off.
+    #[test]
+    fn round_26_switches_read_1_audit_or_off() {
+        use std::ffi::OsStr;
+        assert_eq!(Mode::of(None), Mode::Off);
+        for (value, mode) in [
+            ("1", Mode::On),
+            (" 1 ", Mode::On),
+            ("audit", Mode::Audit),
+            ("AUDIT", Mode::Audit),
+            ("0", Mode::Off),
+            ("on", Mode::Off),
+            ("", Mode::Off),
+            ("2", Mode::Off),
+        ] {
+            assert_eq!(Mode::of(Some(OsStr::new(value))), mode, "{value:?}");
+        }
+        for mode in [Mode::Off, Mode::Audit, Mode::On] {
+            assert_eq!(Mode::of(Some(OsStr::new(mode.name()))), mode);
+        }
+    }
+
+    /// A group has a run in the plan's direct entries only if no other
+    /// group's entry lies among its own.
+    #[test]
+    fn a_group_memo_goes_by_groups_whose_entries_lie_side_by_side() {
+        assert_eq!(direct_run(&[(0, 0), (0, 1), (1, 0)], 0), Some((0, 2)));
+        assert_eq!(direct_run(&[(0, 0), (0, 1), (1, 0)], 1), Some((2, 1)));
+        assert_eq!(direct_run(&[(0, 0), (1, 0), (0, 1)], 0), None);
+        assert_eq!(direct_run(&[(0, 0), (1, 0), (0, 1)], 1), Some((1, 1)));
+        assert_eq!(direct_run(&[(0, 0)], 3), None);
+        // Slot 2's entries with slot 5's between them.
+        let plan = TablePlan::new(&[used(2, 0, ResourceType::Srv), used(5, 0, ResourceType::Cbv), used(2, 8, ResourceType::Srv)], &[]);
+        assert_eq!(plan.groups[0].run, None);
+        assert_eq!(plan.groups[1].run, Some((1, 1)));
+        let plan = TablePlan::new(&[used(2, 0, ResourceType::Srv), used(2, 8, ResourceType::Srv), used(5, 0, ResourceType::Cbv)], &[]);
+        assert_eq!(plan.groups[0].run, Some((0, 2)));
+    }
+
+    /// Two tables a group are kept, the older let go for a third; all let
+    /// go at once with the list's map.
+    #[test]
+    fn group_memos_keep_two_tables_a_group() {
+        let mut memos = GroupMemos::default();
+        assert!(memos.find(64, 0, false, 0x1000).is_none());
+        let put = |memos: &mut GroupMemos, table: u64| {
+            let memo = memos.place(64, 0, false, table);
+            (memo.plan, memo.group, memo.compute, memo.table, memo.heap) = (64, 0, false, table, 1);
+        };
+        put(&mut memos, 0x1000);
+        put(&mut memos, 0x2000);
+        assert!(memos.find(64, 0, false, 0x1000).is_some());
+        assert!(memos.find(64, 0, false, 0x2000).is_some());
+        assert!(memos.find(64, 0, true, 0x1000).is_none(), "compute's apart");
+        assert!(memos.find(64, 1, false, 0x1000).is_none(), "another group's apart");
+        // 0x1000 used last: a third goes where 0x2000 was.
+        assert!(memos.find(64, 0, false, 0x1000).is_some());
+        put(&mut memos, 0x3000);
+        assert!(memos.find(64, 0, false, 0x1000).is_some());
+        assert!(memos.find(64, 0, false, 0x2000).is_none());
+        assert!(memos.find(64, 0, false, 0x3000).is_some());
+        memos.clear();
+        assert!(memos.find(64, 0, false, 0x1000).is_none());
+    }
+
+    /// A group's memo holds while its table, stamp, reader, every entry's
+    /// record and kind and every slot's making are the same, and records
+    /// are live: not with any one of them changed. It carries whether an
+    /// entry read the depth target only tested.
+    #[test]
+    fn a_group_memo_holds_only_while_all_its_entries_do() {
+        let Some(host) = crate::descriptor::host::HostHeap::new(false, 8) else { return };
+        let plan = TablePlan::new(&[used(1, 0, ResourceType::Srv), used(1, 8, ResourceType::Srv)], &[]);
+        let group = &plan.groups[0];
+        let (from, len) = group.run.expect("side by side");
+        // A constant buffer's record (always live), one of a view never made
+        // (not live), another constant buffer's.
+        let live = crate::descriptor::words_for_test(Some(View::Constant(0x10_0000, 256)));
+        let gone = crate::descriptor::words_for_test(None);
+        let other = crate::descriptor::words_for_test(Some(View::Constant(0x10_0100, 256)));
+        assert!(crate::descriptor::record_live(live[1], live[2]));
+        assert!(!crate::descriptor::record_live(gone[1], gone[2]));
+        let mut slots = vec![[0u32; 8]; 2];
+        let at = slots.as_mut_ptr();
+        let write = |k: usize, words: [u32; 3]| {
+            // SAFETY: the test's own slots, read through `table` alone.
+            unsafe { at.add(k).cast::<[u32; 3]>().write_unaligned(words) };
+        };
+        write(0, live);
+        write(1, gone);
+        let table = at as u64;
+        host.made_for_test(0, live);
+        host.made_for_test(1, gone);
+        if !host.quick_from(0, live) {
+            return; // the quick mirror off: nothing is ever quick
+        }
+        let stamp = MemoStamp { epoch: 3, copies: 4, moment: 5 << 32, hard: 0 };
+        let forgotten = crate::descriptor::forgotten();
+        let memo_of = |second: [u32; 3], kind: ResourceType| GroupMemo {
+            plan: std::ptr::from_ref(&plan) as usize,
+            group: 0,
+            compute: false,
+            table,
+            heap: 1,
+            stamp,
+            stores: false,
+            tested: 7,
+            depth: true,
+            frame: 5,
+            forgotten,
+            entries: vec![(0, live, false, ResourceType::Srv), (1, second, true, kind)],
+            used: 0,
+        };
+        let holds = |memo: &GroupMemo, forgotten: u64, now: MemoStamp, stores: bool, tested: usize| {
+            group_memo_holds(memo, &plan, group, from, len, table, 1, &host, now, stores, tested, forgotten)
+        };
+        let memo = memo_of(gone, ResourceType::Srv);
+        assert_eq!(holds(&memo, forgotten, stamp, false, 7), Ok(true), "found done, the tested depth flag with it");
+        // Another moment, another reader, another heap, another kind.
+        assert_eq!(holds(&memo, forgotten, MemoStamp { moment: stamp.moment + 1, ..stamp }, false, 7), Err(c::GM_MISS_STAMP));
+        assert_eq!(holds(&memo, forgotten, MemoStamp { epoch: 4, ..stamp }, false, 7), Err(c::GM_MISS_STAMP));
+        assert_eq!(holds(&memo, forgotten, stamp, true, 7), Err(c::GM_MISS_READER));
+        assert_eq!(holds(&memo, forgotten, stamp, false, 8), Err(c::GM_MISS_READER));
+        assert_eq!(group_memo_holds(&memo, &plan, group, from, len, table, 2, &host, stamp, false, 7, forgotten), Err(c::GM_MISS_READER));
+        assert_eq!(holds(&memo_of(gone, ResourceType::Uav), forgotten, stamp, false, 7), Err(c::GM_MISS_READER));
+        // A record rewritten in place.
+        write(1, other);
+        assert_eq!(holds(&memo, forgotten, stamp, false, 7), Err(c::GM_MISS_RECORD));
+        write(1, gone);
+        // A slot unmade (or made from another record) by another thread.
+        host.made_for_test(1, [0; 3]);
+        assert_eq!(holds(&memo, forgotten, stamp, false, 7), Err(c::GM_MISS_QUICK));
+        host.made_for_test(1, gone);
+        assert_eq!(holds(&memo, forgotten, stamp, false, 7), Ok(true));
+        // A view released since: each record asked, and one not live is a
+        // miss; live ones hold.
+        crate::descriptor::forgotten_bump();
+        let now = crate::descriptor::forgotten();
+        assert_ne!(now, forgotten);
+        assert_eq!(holds(&memo, now, stamp, false, 7), Err(c::GM_MISS_GONE));
+        write(1, other);
+        host.made_for_test(1, other);
+        assert_eq!(holds(&memo_of(other, ResourceType::Srv), now, stamp, false, 7), Ok(true));
+    }
+
+    /// A group's entries gathered for its memo make one whole only if each
+    /// ended quick or gone through, all at the same stamp.
+    #[test]
+    fn a_gathered_group_is_whole_only_with_one_stamp() {
+        let stamp = MemoStamp { epoch: 3, copies: 4, moment: 5, hard: 0 };
+        let gather = || Gather { group: 0, table: 0, heap: 1, forgotten: 0, whole: true, stamp: None, depth: false, entries: Vec::new(), hit: None };
+        let end = |stamp: MemoStamp, depth: bool| Some(EntryEnd { stamp, depth, texture: false });
+        let mut one = gather();
+        one.end(0, [1, 2, 3], ResourceType::Srv, end(stamp, false));
+        one.end(1, [1, 2, 4], ResourceType::Srv, end(stamp, true));
+        assert!(one.whole && one.depth && one.stamp == Some(stamp) && one.entries.len() == 2);
+        let mut two = gather();
+        two.end(0, [1, 2, 3], ResourceType::Srv, end(stamp, false));
+        two.end(1, [1, 2, 4], ResourceType::Srv, end(MemoStamp { epoch: 9, ..stamp }, false));
+        assert!(!two.whole, "two stamps");
+        let mut three = gather();
+        three.end(0, [1, 2, 3], ResourceType::Srv, None);
+        assert!(!three.whole, "an entry not noted");
+    }
+
+    /// A texture's first use in a list moves its epoch but not the one
+    /// `VICTORY_EPOCH_SCOPE=1` goes by: another entry's memo stands. A held
+    /// texture's state changed, a deferred step, the list's reset move both.
+    #[test]
+    fn a_texture_new_to_the_list_moves_only_the_one_epoch() {
+        use crate::census::why;
+        let epochs = crate::host::Epochs::new();
+        let (all, hard) = (epochs.all(), epochs.hard());
+        assert_eq!(all, hard);
+        epochs.moved(why::TRANSITION_NEW);
+        assert_ne!(epochs.all(), all);
+        assert_eq!(epochs.hard(), hard, "another entry's memo stands");
+        for cause in [why::TRANSITION_HELD, why::TRANSITION_MOVED, why::RESET, why::DEFER, why::UNNAMED] {
+            let hard = epochs.hard();
+            epochs.moved(cause);
+            assert_ne!(epochs.hard(), hard, "{cause}");
+            assert_eq!(epochs.hard(), epochs.all());
+        }
+        // And as a list's memos stamp them.
+        let Some(host) = crate::host::host() else { return };
+        let Ok(list) = host.new_list() else { return };
+        let stamps = || [Mode::Off, Mode::Audit, Mode::On].map(|mode| MemoStamp::now_in(&list, mode));
+        let [off, audit, on] = stamps();
+        assert_eq!((off.hard, on.hard), (0, 0));
+        assert_eq!(audit.epoch, off.epoch);
+        assert_eq!(audit.hard, on.epoch);
+        list.changed_because(why::TRANSITION_NEW);
+        let [off2, audit2, on2] = stamps();
+        assert_ne!(off2.epoch, off.epoch, "the list's epoch moved");
+        assert_eq!(on2.epoch, on.epoch, "the one new textures do not move");
+        assert_eq!(audit2.hard, audit.hard);
+        list.changed_because(why::TRANSITION_HELD);
+        let [_, _, on3] = stamps();
+        assert_ne!(on3.epoch, on.epoch, "a held texture's state changed");
+        list.changed_because(why::RESET);
+        let [_, _, on4] = stamps();
+        assert_ne!(on4.epoch, on3.epoch, "a reset");
+        list.close();
+    }
+}
+
+#[cfg(test)]
+mod round28_tests {
+    use super::{FRESH_WHY_UNKNOWN, FRESH_WHYS, fresh_again_why, fresh_slot_differs, fresh_why_of, table_keys};
+    use crate::port_cbv::Afresh;
+
+    /// Why a table is made in dynamic slots: the port's why where its
+    /// constant buffers were looked at, past the host heap where they could
+    /// be kept, else by whether it has any.
+    #[test]
+    fn a_fresh_table_is_made_afresh_for_one_named_why() {
+        for why in [Afresh::Indexed, Afresh::Heap, Afresh::Slot, Afresh::View, Afresh::NotInPlace, Afresh::Unaligned, Afresh::Stale, Afresh::Span] {
+            assert_eq!(fresh_why_of(true, Some(Err(why)), false), why as u8);
+            assert_eq!(fresh_why_of(true, Some(Err(why)), true), why as u8);
+        }
+        assert_eq!(fresh_why_of(true, Some(Ok(())), true), Afresh::Span as u8);
+        assert_eq!(fresh_why_of(true, None, false), 8);
+        assert_eq!(fresh_why_of(true, None, true), 8);
+        assert_eq!(fresh_why_of(false, None, true), 9);
+        assert_eq!(fresh_why_of(false, None, false), FRESH_WHY_UNKNOWN);
+        assert_eq!(usize::from(FRESH_WHY_UNKNOWN) + 1, FRESH_WHYS);
+    }
+
+    /// Why a table found made is gone through again, in order: what keeps it
+    /// from being left first, then its epoch, then its readers.
+    #[test]
+    fn a_table_found_made_is_gone_through_again_for_one_named_why() {
+        assert_eq!(fresh_again_why(false, true, true, 0, 5, 0), 0);
+        assert_eq!(fresh_again_why(true, true, true, 0, 5, 0), 1);
+        assert_eq!(fresh_again_why(true, false, true, 0, 5, 0), 2);
+        assert_eq!(fresh_again_why(true, false, false, 0, 5, 0), 3, "made afresh: no reader noted");
+        assert_eq!(fresh_again_why(true, false, false, 4, 5, 3), 4);
+        assert_eq!(fresh_again_why(true, false, false, 5, 5, 0), 5);
+        assert_eq!(fresh_again_why(true, false, false, 5, 5, 3), 6);
+        assert_eq!(fresh_again_why(true, false, false, 5, 5, 16), 7);
+    }
+
+    /// The content of a table (`VICTORY_FRESH_REUSE`): the same records at
+    /// another address have the same slot count and hash, and only the
+    /// address differs; another record anywhere, another hash.
+    #[test]
+    fn tables_of_the_same_records_elsewhere_share_their_content() {
+        let records = [[0x5649_4557, 7, 1], [0x5649_4557, 9, 2], [0x5649_4557, 7, 1]];
+        let mut heap = vec![[0u32; 8]; 16];
+        let at = |heap: &mut Vec<[u32; 8]>, slot: usize, words: [u32; 3]| heap[slot][..3].copy_from_slice(&words);
+        for (k, words) in records.iter().enumerate() {
+            at(&mut heap, k, *words);
+            at(&mut heap, 8 + k, *words);
+        }
+        let base = heap.as_ptr() as u64;
+        let read = |handle: u64| {
+            let slot = ((handle - base) / 32) as usize;
+            [heap[slot][0], heap[slot][1], heap[slot][2]]
+        };
+        let (a, _) = table_keys(base, 3, None, read);
+        let (b, _) = table_keys(base + 8 * 32, 3, None, read);
+        assert_ne!(a.0, b.0);
+        assert_eq!((a.1, a.2), (b.1, b.2), "the same content");
+        // One more slot, or one record of another generation: another content.
+        assert_ne!(table_keys(base, 4, None, read).0.2, a.2);
+        let mut other = heap.clone();
+        other[9][2] = 3;
+        let read_other = |handle: u64| {
+            let slot = ((handle - base) / 32) as usize;
+            [other[slot][0], other[slot][1], other[slot][2]]
+        };
+        assert_ne!(table_keys(base + 8 * 32, 3, None, read_other).0.2, a.2);
+        // The slots' order counts.
+        let mut swapped = heap.clone();
+        swapped.swap(8, 9);
+        let read_swapped = |handle: u64| {
+            let slot = ((handle - base) / 32) as usize;
+            [swapped[slot][0], swapped[slot][1], swapped[slot][2]]
+        };
+        assert_ne!(table_keys(base + 8 * 32, 3, None, read_swapped).0.2, a.2);
+    }
+
+    /// The audit's comparison of two dynamic slots: descriptor bytes, the
+    /// raw twin (its flag; its bytes only where both show one) and the size.
+    #[test]
+    fn two_slots_differ_by_bytes_twin_or_size() {
+        let mut a = ([0u8; 64], false, 0u32);
+        let b = a;
+        assert_eq!(fresh_slot_differs(&a, &b), [false; 3]);
+        a.0[40] = 1;
+        assert_eq!(fresh_slot_differs(&a, &b), [false; 3], "a twin's bytes not shown");
+        a.1 = true;
+        assert_eq!(fresh_slot_differs(&a, &b), [false, true, false]);
+        let mut c = a;
+        assert_eq!(fresh_slot_differs(&a, &c), [false; 3]);
+        c.0[40] = 2;
+        assert_eq!(fresh_slot_differs(&a, &c), [false, true, false]);
+        c = a;
+        c.0[3] = 9;
+        c.2 = 64;
+        assert_eq!(fresh_slot_differs(&a, &c), [true, false, true]);
+    }
+
+    /// Dynamic slots made the same way read the same for the audit; a slot
+    /// past the heap reads as nothing.
+    #[test]
+    fn dynamic_slots_made_alike_read_alike() {
+        let Some(host) = crate::descriptor::host::HostHeap::new(false, 8) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        let Some(first) = host.dynamic(2) else { return };
+        host.make_null(first);
+        host.make_null(first + 1);
+        assert_eq!(fresh_slot_differs(&host.dynamic_state(first), &host.dynamic_state(first + 1)), [false; 3]);
+        assert_eq!(host.dynamic_state(u32::MAX), ([0u8; 64], false, 0));
+        host.release(first, 2);
     }
 }
 

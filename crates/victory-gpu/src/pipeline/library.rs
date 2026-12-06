@@ -269,11 +269,11 @@ enum Blob {
 }
 
 impl Blob {
-    /// The library file in `dir`: a library a save left beside it
-    /// ([`NEXT_FILE`]) takes its place first.
-    fn of(dir: &std::path::Path) -> Blob {
-        let path = dir.join(LIBRARY_FILE);
-        let next = dir.join(NEXT_FILE);
+    /// The library file `file` in `dir`: a library a save left beside it
+    /// (`next`, [`NEXT_FILE`] for the shared name) takes its place first.
+    fn of(dir: &std::path::Path, file: &str, next: &str) -> Blob {
+        let path = dir.join(file);
+        let next = dir.join(next);
         if next.exists() && std::fs::rename(&next, &path).is_err() {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
         }
@@ -512,6 +512,68 @@ const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
+/// File names for `(library, next)` in the pipeline cache directory, keyed
+/// by the adapter's vendor and device (`host-pipelines-1002-7550.bin`), so
+/// two adapters (an integrated one and a discrete one, two cards) keep their
+/// own library instead of replacing each other's file on every switch. The
+/// host refuses a library of another adapter, so the shared names meant the
+/// first run on each adapter made its pipelines again. An adapter whose
+/// vendor/device cannot be asked of keeps the shared names, as before. (From
+/// upstream 07ebed8, #103; the slow list beside it stays shared here, as
+/// `victory warm` appends to it by its shared name.)
+fn library_names(adapter_ids: Option<(u32, u32)>) -> (String, String) {
+    match adapter_ids {
+        Some((vendor, device)) => (
+            format!("host-pipelines-{vendor:04x}-{device:04x}.bin"),
+            format!("host-pipelines-{vendor:04x}-{device:04x}.next"),
+        ),
+        None => (LIBRARY_FILE.to_owned(), NEXT_FILE.to_owned()),
+    }
+}
+
+/// The PCI vendor and device of the adapter `device` is on.
+fn adapter_ids(device: &ID3D12Device) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+    // SAFETY: plain queries.
+    unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+            .ok()
+            .map(|d| (d.VendorId, d.DeviceId))
+    }
+}
+
+/// This run's `(library, next)` file names ([`library_names`]), set when
+/// the library is opened; the shared names before that.
+static NAMES: OnceLock<(String, String)> = OnceLock::new();
+
+fn active_names() -> &'static (String, String) {
+    NAMES.get_or_init(|| library_names(None))
+}
+
+/// The library for this adapter's `(file, next)` in `dir`, and whether it
+/// is the one under the shared names (the adapter has no file of its own
+/// yet): the library of the runs before the names were keyed, made on
+/// whichever adapter ran last. The host accepts it only if it was this one.
+fn adapter_blob(dir: &std::path::Path, file: &str, next: &str) -> (Blob, bool) {
+    let blob = Blob::of(dir, file, next);
+    if !blob.bytes().is_empty() || file == LIBRARY_FILE {
+        return (blob, false);
+    }
+    drop(blob);
+    let shared = Blob::of(dir, LIBRARY_FILE, NEXT_FILE);
+    let found = !shared.bytes().is_empty();
+    (shared, found)
+}
+
+/// The library under the shared names, accepted by this adapter, becomes
+/// this adapter's `file` (renamed while it is mapped, as a save renames
+/// over it); false if it could not be.
+fn adopt_shared(dir: &std::path::Path, file: &str) -> bool {
+    std::fs::rename(dir.join(LIBRARY_FILE), dir.join(file)).is_ok()
+}
+
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY
@@ -531,8 +593,22 @@ fn library() -> Option<&'static Library> {
                     tracing::info!(others, "other processes of this executable running (AMD's driver keeps the cache of 10)");
                 }
             }
-            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
+            let (file, next) = NAMES.get_or_init(|| library_names(adapter_ids(&device)));
+            let (blob, shared) = DIR.get().map_or((Blob::None, false), |d| adapter_blob(d, file, next));
             let library = open(&device, blob);
+            if let (Some(library), Some(dir)) = (&library, DIR.get())
+                && shared
+                && BLOB.load(Ordering::Relaxed) > 0
+            {
+                // Made on this adapter: kept as its own, without compiling
+                // its pipelines again. Where the name cannot be changed, the
+                // first save writes it under this adapter's name.
+                let renamed = adopt_shared(dir, file);
+                if !renamed {
+                    library.added.fetch_add(1, Ordering::Relaxed);
+                }
+                tracing::info!(file = file.as_str(), renamed, "host pipeline library of the shared name taken as this adapter's");
+            }
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
             }
@@ -689,7 +765,8 @@ pub(crate) fn save(now: bool) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+    let (file, next) = active_names();
+    let tmp = dir.join(file).with_extension("tmp");
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
@@ -722,10 +799,10 @@ pub(crate) fn save(now: bool) {
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
+    let library_written = if bytes > 0 { replace_library(dir, &tmp, file, next) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
+        let in_place = !dir.join(next).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
             REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
             REPLACED[0].fetch_add(1, Ordering::Relaxed);
@@ -774,14 +851,14 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
     std::fs::write(tmp, &bytes)
 }
 
-/// Renames the written library `tmp` over the library's file in `dir`. This
+/// Renames the written library `tmp` over the library's file `file` in `dir`. This
 /// run may have that file mapped: Windows 11 replaces a mapped file, and
 /// the mapping goes on reading the old one for as long as a handle on it
 /// is open ([`holds`]; with none, only the pages in memory at that moment
 /// stay: the rest read as zeros). Where a system refuses, the new library
-/// is left beside it as [`NEXT_FILE`] for the next start.
-fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+/// is left beside it as `next` for the next start.
+fn replace_library(dir: &std::path::Path, tmp: &std::path::Path, file: &str, next: &str) -> std::io::Result<()> {
+    std::fs::rename(tmp, dir.join(file)).or_else(|_| std::fs::rename(tmp, dir.join(next)))
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -903,6 +980,47 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_library_names_are_adapter_keyed_for_every_adapter() {
+        assert_eq!(
+            library_names(Some((0x1002, 0x7550))),
+            ("host-pipelines-1002-7550.bin".to_owned(), "host-pipelines-1002-7550.next".to_owned())
+        );
+        assert_eq!(
+            library_names(Some((0x10de, 0x2783))),
+            ("host-pipelines-10de-2783.bin".to_owned(), "host-pipelines-10de-2783.next".to_owned())
+        );
+        // No adapter to ask: the shared names.
+        assert_eq!(library_names(None), (LIBRARY_FILE.to_owned(), NEXT_FILE.to_owned()));
+    }
+
+    /// An adapter with no library of its own reads the one under the shared
+    /// names, which then becomes its own while mapped; its own is read from
+    /// then on, and another adapter finds no shared one any more.
+    #[test]
+    fn the_shared_library_is_taken_by_the_adapter_it_was_made_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, next) = library_names(Some((0x1002, 0x7550)));
+        let (blob, shared) = adapter_blob(dir.path(), &file, &next);
+        assert!(matches!(blob, Blob::None) && !shared, "no file at all");
+        let old: Vec<u8> = (0..100_000u32).map(|i| (i * 3) as u8).collect();
+        std::fs::write(dir.path().join(LIBRARY_FILE), &old).unwrap();
+        let (blob, shared) = adapter_blob(dir.path(), &file, &next);
+        assert!(shared);
+        assert_eq!(blob.bytes(), &old[..]);
+        assert!(adopt_shared(dir.path(), &file), "renamed while mapped");
+        assert_eq!(blob.bytes(), &old[..]);
+        drop(blob);
+        let (blob, shared) = adapter_blob(dir.path(), &file, &next);
+        assert!(!shared);
+        assert_eq!(blob.bytes(), &old[..]);
+        let (other, other_next) = library_names(Some((0x10de, 0x2783)));
+        assert!(matches!(adapter_blob(dir.path(), &other, &other_next), (Blob::None, false)));
+        // The shared names themselves (no adapter to ask) are never "shared".
+        std::fs::write(dir.path().join(LIBRARY_FILE), &old).unwrap();
+        assert!(!adapter_blob(dir.path(), LIBRARY_FILE, NEXT_FILE).1);
+    }
+
+    #[test]
     fn a_rejected_blob_gives_an_empty_library() {
         let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
             return; // no host GPU here
@@ -920,12 +1038,12 @@ mod tests {
     fn the_library_file_is_mapped_and_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(LIBRARY_FILE);
-        assert!(matches!(Blob::of(dir.path()), Blob::None), "no file yet");
+        assert!(matches!(Blob::of(dir.path(), LIBRARY_FILE, NEXT_FILE), Blob::None), "no file yet");
         std::fs::write(&path, b"").unwrap();
-        assert!(matches!(Blob::of(dir.path()), Blob::None), "an empty file");
+        assert!(matches!(Blob::of(dir.path(), LIBRARY_FILE, NEXT_FILE), Blob::None), "an empty file");
         let old: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
         std::fs::write(&path, &old).unwrap();
-        let blob = Blob::of(dir.path());
+        let blob = Blob::of(dir.path(), LIBRARY_FILE, NEXT_FILE);
         assert!(matches!(blob, Blob::Mapped(_)) || !mapped());
         assert_eq!(blob.bytes(), &old[..]);
         // A save while the old file is mapped.
@@ -936,13 +1054,13 @@ mod tests {
             file.bytes_mut().copy_from_slice(&new);
         }
         assert_eq!(std::fs::read(&tmp).unwrap(), new);
-        replace_library(dir.path(), &tmp).unwrap();
+        replace_library(dir.path(), &tmp, LIBRARY_FILE, NEXT_FILE).unwrap();
         assert!(!tmp.exists());
         // The mapping still reads the old library.
         assert_eq!(blob.bytes(), &old[..]);
         drop(blob);
         // The next start reads the new one, wherever the save left it.
-        assert_eq!(Blob::of(dir.path()).bytes(), &new[..]);
+        assert_eq!(Blob::of(dir.path(), LIBRARY_FILE, NEXT_FILE).bytes(), &new[..]);
         assert!(!dir.path().join(NEXT_FILE).exists());
     }
 
@@ -1006,7 +1124,7 @@ mod tests {
             let mut file = Mapped::create(&tmp, LEN).expect("a new file, mapped");
             file.bytes_mut().fill(0xEE);
         }
-        replace_library(dir.path(), &tmp).unwrap();
+        replace_library(dir.path(), &tmp, LIBRARY_FILE, NEXT_FILE).unwrap();
         // Every page of the old mapping, read for the first time now.
         let mut expected = vec![0u8; 4096];
         for (page, bytes) in mapped.bytes().chunks(4096).enumerate() {

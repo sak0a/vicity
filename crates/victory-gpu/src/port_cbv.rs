@@ -114,6 +114,48 @@ pub(crate) fn in_place(size: u32) {
     STATS[1].fetch_add(u64::from(size), Relaxed);
 }
 
+thread_local! {
+    /// [`table_direct_here`] and [`in_place_here`] of this thread not added
+    /// to [`STATS`] yet: tables kept, constant buffers given in place, their
+    /// bytes, and the calls since the last adding.
+    static HERE: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+/// Calls counted in a thread's cells at most before they go into [`STATS`].
+const HERE_EVERY: u64 = 64;
+
+fn here(table: u64, constants: u64, bytes: u64) {
+    HERE.with(|h| {
+        let mut n = h.get();
+        n[0] += table;
+        n[1] += constants;
+        n[2] += bytes;
+        n[3] += 1;
+        if n[3] >= HERE_EVERY {
+            for (stat, k) in [(5, 0), (0, 1), (1, 2)] {
+                if n[k] > 0 {
+                    STATS[stat].fetch_add(n[k], Relaxed);
+                }
+            }
+            n = [0; 4];
+        }
+        h.set(n);
+    });
+}
+
+/// [`table_direct`] counted in this thread's cells, added every 64 calls
+/// (`VICTORY_CBV_KEPT` on or `audit`, `crate::draw`): the shared counts are
+/// one line every translating thread wrote for every table.
+pub(crate) fn table_direct_here() {
+    here(1, 0, 0);
+}
+
+/// [`in_place`] of `count` constant buffers of `bytes` in all, counted as
+/// [`table_direct_here`] is.
+pub(crate) fn in_place_here(count: u32, bytes: u64) {
+    here(0, u64::from(count), bytes);
+}
+
 /// A table's constant buffer was copied as before: `aligned` false when it
 /// is in place but not on 16 bytes.
 pub(crate) fn copied(aligned: bool) {

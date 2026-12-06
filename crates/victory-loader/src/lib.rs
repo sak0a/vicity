@@ -21,6 +21,12 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+/// A fixed benchmark route the game's script natives take the player along
+/// once the world is in (`VICTORY_BENCH_ROUTE=downtown|drive|night|file:<path>`),
+/// or the player's position recorded as a route (`VICTORY_BENCH_ROUTE_RECORD`);
+/// nothing hooked without them.
+#[cfg(windows)]
+pub mod bench_route;
 #[cfg(windows)]
 mod console_insn;
 pub mod constant_ring;
@@ -36,6 +42,9 @@ mod minidump;
 pub mod pad_effects;
 pub mod prepare;
 pub(crate) mod publish;
+/// The title's range allocator: its slot rebuild under its lock, -1 no free
+/// node (`VICTORY_RANGE_ALLOC_FIX`; off by default).
+pub mod range_alloc;
 pub mod resolution;
 pub mod resolve;
 pub mod rt_preset;
@@ -44,7 +53,17 @@ pub mod queue_hook;
 pub mod settings_hook;
 pub mod stream_pump;
 pub mod submit_merge;
+/// The title's game tick calls ours first, for AMD Anti-Lag 2 and the tick
+/// meter (`VICTORY_ANTILAG2`, `VICTORY_TICK_METER`; nothing hooked without
+/// them).
+pub mod tick_hook;
+/// The title's buffer calls and table fills detoured to ours
+/// (`VICTORY_CARD_CLASS`; off by default).
+pub mod title_buffers;
 pub mod title_quality;
+/// The view finish job leaves out an object its instance map lacks instead
+/// of turning for ever (`VICTORY_VIEW_FINISH_FIX`; off by default).
+pub mod view_finish;
 // (In any build: `VICTORY_PROFILE` samples the release build too, nothing
 // started without it.)
 #[cfg(windows)]

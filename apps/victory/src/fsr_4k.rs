@@ -124,6 +124,13 @@ pub(super) fn cache_name(preset: FsrPreset, output: [u32; 2]) -> String {
     }
 }
 
+/// `VICTORY_FSR_NATIVE_4K_TEMPORAL=1`: Native AA at the 4K output pairs the
+/// title's temporal scene scale with its own (1.0), as before the fix; off
+/// by default (see [`prepare_fsr`]).
+fn native_4k_temporal() -> bool {
+    std::env::var("VICTORY_FSR_NATIVE_4K_TEMPORAL").is_ok_and(|v| v.trim() == "1")
+}
+
 /// The title's own temporal pass's scene scale (`mov dword [rcx+90h], 2/3`
 /// at +0x28f1e78, its immediate): the stock image pairs it with the
 /// FidelityFX path's scale (2/3 each).
@@ -171,10 +178,19 @@ pub(super) fn prepare_fsr(image: &mut PreparedImage, preset: FsrPreset, output: 
         );
     }
     // The temporal scale is changed only where the stock pairing would not
-    // hold: Native AA (the scene at the output's size), and every profile
-    // at 1440p (as jaxe's 1440p output does). The 4K profiles of before
-    // leave it at 2/3, as they always did.
-    let pair_temporal = preset == FsrPreset::NativeAa || output != STOCK_OUTPUT;
+    // hold: every profile at 1440p (as jaxe's 1440p output does). The 4K
+    // profiles of before leave it at 2/3, as they always did, and so does
+    // Native AA at 4K unless `VICTORY_FSR_NATIVE_4K_TEMPORAL=1`
+    // ([`native_4k_temporal`]): paired there (1.0), every start died in the
+    // title's init about 4 s in (`int3`, exit 0x80000003, its crash report
+    // "Game Init", frame 0) with 0x1fe0000 and 0x10000 in its registers, the
+    // bytes and alignment of one 3840x2160 RGBA8 surface in 64 KiB tiles
+    // (`ui_surface_bytes`): most likely a pool sized for the stock 2/3
+    // scene, refused a 4K one (the three gate runs of 5 Dec, 04:11 to
+    // 04:13, and no 4K Native AA start ever lived). At 1440p the paired scene
+    // is 2560x1440, the stock 4K scene's size. Upstream's Native at 4K leaves
+    // the scale alone too.
+    let pair_temporal = output != STOCK_OUTPUT || (preset == FsrPreset::NativeAa && native_4k_temporal());
     if pair_temporal {
         ensure!(
             *field::<4>(image, TEMPORAL_SCALE)? == (2.0f32 / 3.0).to_le_bytes(),
@@ -434,6 +450,8 @@ mod tests {
         };
         let bytes = std::fs::read(path).unwrap();
         for (preset, size) in [
+            // (Native AA at 4K leaves it too: paired, the title died in its init.)
+            (FsrPreset::NativeAa, [3840, 2160]),
             (FsrPreset::Quality, [2560, 1440]),
             (FsrPreset::Balanced, [2258, 1270]),
             (FsrPreset::Performance, [1920, 1080]),

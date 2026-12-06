@@ -46,6 +46,10 @@ const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
 const SKIP_INTRO: Set = &[("VICTORY_SKIP_BINK", "intro")];
 const DUALSENSE: Set = &[("VICTORY_DUALSENSE", "1")];
 const DUALSHOCK: Set = &[("VICTORY_DUALSHOCK", "1")];
+/// The in-game stats a run starts with (not play.ps1's: its `-More`).
+const FPS_COUNTER: Set = &[("VICTORY_FPS_COUNTER", "1")];
+const STATS_DETAIL: Set = &[("VICTORY_HUD", "detail")];
+const STATS_PANEL: Set = &[("VICTORY_PANEL", "1")];
 const FRAMEGEN: Set = &[("VICTORY_FSR_FRAMEGEN", "1")];
 const FAST: Set = &[
     ("VICTORY_PORT_GUARD", "1"),
@@ -141,6 +145,11 @@ pub(super) struct Choices {
     /// The PS5 build's pad effects ([`PADS`]): 0 = off, 1 = DualSense
     /// (`VICTORY_DUALSENSE`), 2 = DualShock 4 light bar (`VICTORY_DUALSHOCK`).
     pub pad: u8,
+    /// An index of [`STATS_MODES`]: what the game shows in its upper left
+    /// corner from the start (F3 goes through them while playing): nothing,
+    /// the small fps counter (`VICTORY_FPS_COUNTER`), the detailed stats
+    /// (`VICTORY_HUD=detail`) or the stats panel (`VICTORY_PANEL`).
+    pub stats: u8,
     /// An index of [`PREPARES`]: what is done before each start, with the
     /// runtime build and the settings of the run.
     pub prepare: u8,
@@ -183,6 +192,10 @@ pub(super) const PREPARES: [(&str, &str); 3] =
 /// Saved keys and display labels for the PlayStation pad effects.
 pub(super) const PADS: [(&str, &str); 3] =
     [("off", "Off"), ("dualsense", "DualSense"), ("dualshock", "DualShock 4")];
+/// Saved keys and display labels of the in-game stats.
+/// In F3's order (the saved key is what a file keeps, not the place).
+pub(super) const STATS_MODES: [(&str, &str); 4] =
+    [("off", "Off"), ("counter", "FPS counter"), ("detail", "Detailed stats"), ("panel", "Full stats panel")];
 /// Saved keys and display labels for the CPU-scaled worker thread stepper.
 /// The last is play.ps1's: `-Fast`'s 12 list threads, the copy threads left
 /// to the runtime.
@@ -199,9 +212,9 @@ pub(super) const SCRIPT_THREADS: usize = 5;
 /// The keys of the launcher's own file and of the menu's it shares, which
 /// a preset may name too (with `name`, `note` and the short forms `cap` and
 /// `ray_tracing`).
-pub(super) const KEYS: [&str; 32] = [
+pub(super) const KEYS: [&str; 33] = [
     "exe", "victory", "framegen_3", "series_s", "borderless", "rt", "hw_rt_blas_mb", "adapter", "fast", "stream",
-    "soft", "gpu_opt", "inplace", "threads", "log", "skip_intro", "pad", "prepare", "record", "rec_dir",
+    "soft", "gpu_opt", "inplace", "threads", "log", "skip_intro", "pad", "stats", "prepare", "record", "rec_dir",
     "coordination_dir", "display_check", "output", "extra", "fsr_profile", "fsr_version", "fsr_framegen",
     "frame_interval_ms", "name", "note", "cap", "ray_tracing",
 ];
@@ -253,6 +266,7 @@ impl Default for Choices {
             log: true,
             skip_intro: false,
             pad: 0,
+            stats: 0,
             prepare: 0,
             record: false,
             rec_dir: String::new(),
@@ -339,6 +353,9 @@ impl Choices {
         if let Some(pos) = own.get("pad").and_then(|key| PADS.iter().position(|(k, _)| k == key)) {
             c.pad = pos as u8;
         }
+        if let Some(pos) = own.get("stats").and_then(|key| STATS_MODES.iter().position(|(k, _)| k == key)) {
+            c.stats = pos as u8;
+        }
         if let Some(pos) = own.get("prepare").and_then(|key| PREPARES.iter().position(|(k, _)| k == key)) {
             c.prepare = pos as u8;
         }
@@ -388,6 +405,7 @@ impl Choices {
             ("log", bit(self.log)),
             ("skip_intro", bit(self.skip_intro)),
             ("pad", pad),
+            ("stats", STATS_MODES.get(usize::from(self.stats)).map_or("off", |(k, _)| *k)),
             ("prepare", PREPARES.get(usize::from(self.prepare)).map_or("0", |(k, _)| *k)),
             ("record", bit(self.record)),
             ("rec_dir", self.rec_dir.as_str()),
@@ -428,6 +446,12 @@ impl Choices {
         match self.pad {
             1 => put(DUALSENSE),
             2 => put(DUALSHOCK),
+            _ => {}
+        }
+        match self.stats {
+            1 => put(FPS_COUNTER),
+            2 => put(STATS_DETAIL),
+            3 => put(STATS_PANEL),
             _ => {}
         }
         if self.fast {
@@ -581,6 +605,7 @@ mod tests {
             log: false,
             skip_intro: true,
             pad: 2,
+            stats: 1,
             prepare: 1,
             record: true,
             rec_dir: r"D:\victory-runs\rec".into(),
@@ -673,6 +698,24 @@ mod tests {
         let ds4 = Choices { pad: 2, ..Choices::default() }.settings(false);
         assert_eq!(ds4["VICTORY_DUALSHOCK"], "1");
         assert!(!ds4.contains_key("VICTORY_DUALSENSE"));
+        // The in-game stats: one switch each, neither when off; typed in, the
+        // extra settings' value instead of ours.
+        let none = ["VICTORY_FPS_COUNTER", "VICTORY_HUD", "VICTORY_PANEL"];
+        assert!(none.iter().all(|k| !s.contains_key(*k)));
+        for (stats, key, value) in [(1, "VICTORY_FPS_COUNTER", "1"), (2, "VICTORY_HUD", "detail"), (3, "VICTORY_PANEL", "1")] {
+            let set = Choices { stats, ..Choices::default() }.settings(false);
+            assert_eq!(set[key], value);
+            assert!(none.iter().filter(|k| **k != key).all(|k| !set.contains_key(*k)), "{set:?}");
+        }
+        let typed = Choices { stats: 1, extra: "VICTORY_FPS_COUNTER=0".into(), ..Choices::default() }.settings(false);
+        assert_eq!(typed["VICTORY_FPS_COUNTER"], "0");
+        // Saved by key: a file of before the detailed stats reads the same.
+        assert_eq!(Choices::read("stats=panel\n", "").stats, 3);
+        assert_eq!(Choices::read("stats=detail\n", "").stats, 2);
+        assert_eq!(Choices::read("stats=huge\n", "").stats, 0);
+        let detail = Choices { stats: 2, ..Choices::default() };
+        assert!(detail.own().contains("stats=detail\n"));
+        assert_eq!(Choices::read(&detail.own(), "").stats, 2);
         // Series S mode forces FSR 4K and frame generation off (FSR 4K is Series X only).
         let ss = Choices { series_s: true, fsr: 1, framegen: true, ..Choices::default() }.settings(false);
         assert_eq!((ss["VICTORY_FSR_4K"].as_str(), ss["VICTORY_FSR_FRAMEGEN"].as_str()), ("0", "0"));

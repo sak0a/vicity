@@ -47,6 +47,14 @@ pub(super) fn mark_play() {
     PLAY_MARKED.store(true, Ordering::Relaxed);
 }
 
+/// Set once the play clock has started (with its log line).
+static PLAY_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the play clock has started.
+pub(super) fn play_started() -> bool {
+    PLAY_STARTED.load(Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Phase {
     Menu,
@@ -542,6 +550,9 @@ impl Driver {
         let phase = now.map(|n| n.0);
         if phase != self.phase {
             self.phase = phase;
+            if phase == Some(Phase::Play) {
+                PLAY_STARTED.store(true, Ordering::Relaxed);
+            }
             match phase {
                 Some(Phase::Menu) => tracing::info!(presents = s.presents, "input: the menu clock starts (the title presented)"),
                 Some(Phase::Play) => tracing::info!(

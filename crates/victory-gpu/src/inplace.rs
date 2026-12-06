@@ -66,7 +66,8 @@ pub(crate) fn probe_level() -> u8 {
 /// buffers that lies in private memory committed whole is not copied: a
 /// part of the title's allocation is opened as a host heap and the window
 /// is a buffer placed over it ([`place_for`]). 2: title buffers too,
-/// except the big ones in the card's memory.
+/// except the big ones in the card's memory and those the title copies
+/// into ([`copied_into`]).
 ///
 /// What stage 1 covers is private memory (`XMemVirtualAlloc`'s). View
 /// memory (the page pool) is turned down here: its section is made
@@ -135,8 +136,96 @@ fn most() -> u64 {
 /// In place now: windows and their bytes, title buffers and their bytes;
 /// then, since the start: asks turned down because the memory is a view
 /// or not private memory committed whole, because the host refused,
-/// because of [`most`]; and what was let go because its memory changed.
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// because of [`most`]; what was let go because its memory changed; title
+/// buffers turned down because the title copies into them ([`copied_into`]),
+/// and those let go for it.
+static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// Whether a title buffer the title copies into stays a copy with level 2
+/// (`VICTORY_INPLACE_COPIED`, on; `0`: it is placed as any other, as
+/// before).
+///
+/// The title copies a block of constants into a small buffer and draws with
+/// it, some 25 times a frame. Such a copy is done on the card at its place
+/// in the list (`crate::host::HostList::place_copy`), into the destination's
+/// host copy: in the order of the draws around it. A destination in place
+/// has no host copy, so its copies were left to the CPU, which does them in
+/// title memory when the list is submitted: before any draw of the
+/// submission has run, and while the submissions in the air still read that
+/// memory, which with the buffer in place is what the card reads. A draw of
+/// the submission before then ran with the next block of constants: the sky
+/// black for a frame, every few seconds, with level 2 and lists translated
+/// by threads of ours (`crate::list::thin`: the next submission is ready
+/// when the one before is sent, so its copies follow at once; without them
+/// the title takes milliseconds to record it and the card has drawn).
+/// play-20261205-124748 (level 1): 25.7 copies a frame at their place, none
+/// on the CPU; play-20261205-132804 (level 2): 0.1 at their place, 23.1 on
+/// the CPU.
+///
+/// So a buffer the title copies into is no buffer for level 2: it is a copy,
+/// as with level 1, and its copies are done at their place again. Buffers
+/// the title fills once by a copy are among them: of some 3,300 title
+/// buffers level 2 had in place, 2,300 to 2,650 stay in place, and the copies
+/// of the rest take 0.09 ms a frame. play-20261205-144544 (level 2, this
+/// on): 26 copies a frame at their place, none on the CPU, the sky whole;
+/// the frame time is that of play-20261205-144751 (`0`) at the same load.
+fn copied_stay_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_COPIED").is_none_or(|v| v != "0"))
+}
+
+/// The title buffers (by their first byte) the title was seen to copy into
+/// ([`copied_into`]): [`place_for`] turns them down.
+static COPIED_INTO: std::sync::RwLock<std::collections::BTreeSet<u64>> = std::sync::RwLock::new(std::collections::BTreeSet::new());
+/// Whether [`COPIED_INTO`] holds any (looked at before its lock).
+static ANY_COPIED_INTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the title buffer that begins at `start` is one the title copies
+/// into ([`copied_into`]).
+fn is_copied_into(start: u64) -> bool {
+    ANY_COPIED_INTO.load(Ordering::Acquire) && COPIED_INTO.read().unwrap_or_else(|e| e.into_inner()).contains(&start)
+}
+
+/// The title records a copy into `[dst, dst + len)`. With level 2 the title
+/// buffer those bytes lie in is not to be in place ([`copied_stay_copies`]):
+/// it is remembered, so that [`place_for`] turns it down from now on, and
+/// let go if it is in place already (the next ask makes its copy). Not
+/// memory renderer port 1 has in place (`crate::port`): that is not placed
+/// here. True if it is such a buffer: a caller that found it in place asks
+/// for it anew.
+pub(crate) fn copied_into(dst: u64, len: u64) -> bool {
+    if level() < 2 || !copied_stay_copies() {
+        return false;
+    }
+    let Some((start, bytes, placed)) = crate::shadow::buffer_at(dst, len) else {
+        return false;
+    };
+    if crate::port::holds(start, bytes) {
+        return false;
+    }
+    if !is_copied_into(start) {
+        let new = COPIED_INTO.write().unwrap_or_else(|e| e.into_inner()).insert(start);
+        ANY_COPIED_INTO.store(true, Ordering::Release);
+        if new {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(
+                    start = format_args!("{start:#x}"),
+                    bytes,
+                    placed,
+                    n,
+                    "title memory in place: a title buffer the title copies into stays a copy (VICTORY_INPLACE_COPIED)"
+                );
+            }
+        }
+    }
+    if placed {
+        let gone = crate::shadow::in_place_let_go(start, bytes);
+        STATS[9].fetch_add(gone, Ordering::Relaxed);
+    }
+    true
+}
 
 /// Since the start, the asks [`place_for`] turned down as view memory or not
 /// private memory committed whole (`STATS[4]`, their sum), by reason: asks,
@@ -199,6 +288,11 @@ fn place_part_why(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed,
 /// be opened; `None` leaves the caller to make a copy, as before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
+        return None;
+    }
+    // A title buffer the title copies into: a copy, as with level 1.
+    if !window && is_copied_into(start) {
+        STATS[8].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     // View memory: known from the runtime without asking Windows.
@@ -279,7 +373,8 @@ fn say() {
         "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole \
          ({} view memory {} MB, {} not committed at the first page {} MB, {} not private memory {} MB, {} not read-write at the first page (a guard of \
          ours, or the title's protection) {} MB, {} private read-write but ending before the window's end (a page not committed or a guard of ours \
-         inside) {} MB; asks and the MB asked for, since the start), {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
+         inside) {} MB; asks and the MB asked for, since the start), {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed; \
+         title buffers the title copies into (VICTORY_INPLACE_COPIED={}): {} asks turned down, {} let go",
         s[0],
         s[1] >> 20,
         s[2],
@@ -297,7 +392,10 @@ fn say() {
         mb(DOWN_ENDS_BEFORE),
         s[5],
         s[6],
-        s[7]
+        s[7],
+        if copied_stay_copies() { "on: copies" } else { "0: in place" },
+        s[8],
+        s[9]
     );
 }
 
@@ -502,6 +600,28 @@ pub(crate) fn shown_elsewhere_up_to(start: usize, end: usize, most: usize) -> Ve
             };
             if (2..=most).contains(&shown.len()) {
                 out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
+            }
+        }
+    }
+    out
+}
+
+/// The 64 KiB pages of `[start, end)` that the title shows in more than
+/// [`crate::watch::MANY_VIEWS`] views, in address order: [`shown_elsewhere`]
+/// leaves those out, so their other views are never made read-only, and a
+/// block of one is never clean (`crate::watch::cover`; xmem 009e892).
+pub(crate) fn shown_in_many_views(start: usize, end: usize) -> Vec<usize> {
+    let v = views();
+    let mut out = Vec::new();
+    if start >= end || v.pages_twice == 0 {
+        return out;
+    }
+    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        let from = start.max(base) & !(K64 - 1);
+        for page in (from..end.min(base + bytes)).step_by(K64) {
+            if v.pages.get(&(section, offset + (page - base) as u64)).is_some_and(|shown| shown.len() > crate::watch::MANY_VIEWS) {
+                out.push(page);
             }
         }
     }
@@ -1654,6 +1774,8 @@ pub(crate) fn tick() {
     if level() > 0 {
         say();
     }
+    // Pages of many views kept from being clean, if any were.
+    crate::watch::many_views_line();
     if probe_level() == 0 {
         return;
     }

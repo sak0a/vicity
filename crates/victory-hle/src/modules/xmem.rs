@@ -843,6 +843,22 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
+    // Each large section once, the others counted: the title's page pool is
+    // sized by its streaming limit (`VICTORY_TITLE_TEX_POOL_MB`), and its
+    // pages, once touched, are the working set's shareable part.
+    {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static SECTIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let calls = SECTIONS[0].fetch_add(1, Relaxed) + 1;
+        let all = SECTIONS[1].fetch_add(size as u64, Relaxed) + size as u64;
+        if size >= 64 << 20 || calls.is_power_of_two() {
+            tracing::info!(
+                "title physical pages: a section of {} MB ({n} pages of 64 KiB, flags {flags:#x}); {calls} sections, {} MB, since the start",
+                size >> 20,
+                all >> 20
+            );
+        }
+    }
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());

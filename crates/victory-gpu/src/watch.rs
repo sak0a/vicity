@@ -23,8 +23,8 @@
 //! ([`views_mapped`]). What we write ourselves is told at one address and
 //! counts at all ([`writing`], [`landed_beside`], [`wrote`]). Not so for a
 //! page shown in more than [`MANY_VIEWS`] places (what the title shows where
-//! it has nothing). `VICTORY_VIEW_GUARD=0`: each address for itself, as
-//! before.
+//! it has nothing): a block of one is never clean. `VICTORY_VIEW_GUARD=0`:
+//! each address for itself, as before.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
@@ -1009,8 +1009,35 @@ fn spread() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_SPREAD").is_some_and(|v| v == "1"))
 }
 
+/// The fewest askings [`spread_each`] spreads over the `victory-under`
+/// threads (`VICTORY_UNDER_MIN=<n>`, round 28; 4 by default, as before).
+/// Those threads are 75 to 80 % kernel and were woken 68 times a frame each
+/// for 3.3 to 4.1 ms of processor time, the lane paying the waking
+/// (`D:\victory-runs\research\cpu-bottleneck-fable.md` row 9): fewer, larger
+/// spreads, the lane asking the small ones itself. Try 16 and 64.
+fn under_min() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        let min = under_min_of(std::env::var("VICTORY_UNDER_MIN").ok().as_deref());
+        if min != UNDER_MIN_DEFAULT {
+            tracing::info!(min, "VICTORY_UNDER_MIN: askings of a submission spread over the under threads from this many on (4 by default)");
+        }
+        min
+    })
+}
+
+/// [`under_min`]'s default: today's 4.
+const UNDER_MIN_DEFAULT: usize = 4;
+
+/// [`under_min`] of the switch's value: a count of at least 2 (one asking is
+/// never spread), else the default.
+fn under_min_of(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n >= 2).unwrap_or(UNDER_MIN_DEFAULT)
+}
+
 /// `each(i)` for every `i` below `n`, on the threads kept for landing if
-/// [`spread`] and there are enough; what each returns, in order.
+/// [`spread`] and there are enough ([`under_min`]); what each returns, in
+/// order.
 ///
 /// (Those threads only call the kernel here: the caller holds every range
 /// ([`Asking::hold_all`]) and notes the answers in the journal itself, in
@@ -1019,7 +1046,7 @@ fn spread() -> bool {
 /// thread that waits there takes whatever job is queued, a refresh among
 /// them, whose asking would wait for the hold of the caller's, its own.)
 fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    if !spread() || n < 4 {
+    if !spread() || n < under_min() {
         return (0..n).map(each).collect();
     }
     let out: Vec<Mutex<Option<T>>> = (0..n).map(|_| Mutex::new(None)).collect();
@@ -4330,10 +4357,64 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// With the lock shared (renderer port #6), `claims` holds the claims of
 /// `[from, to)`'s blocks, and gets those of the other views' blocks it can
 /// have now; a view whose block's claim cannot be had is not covered.
-fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) -> bool {
-    if guard_runs() {
-        return cover_in_runs(g, from, to, claims);
+fn cover(g: &Guards, from: usize, to: usize, claims: Option<&mut Claims>) -> bool {
+    // A page shown in more than `MANY_VIEWS` views is not one `elsewhere`
+    // walks: its other views stay writable, and nothing below would take
+    // the bit `protect` set. A write through one of them would go unseen,
+    // so a block of it is never clean (xmem 009e892): told as written at
+    // every asking. `VICTORY_MANY_VIEWS_CLEAN=1`: as before.
+    let mut all = true;
+    if many_views_never_clean() && view_guard() {
+        let pages = crate::inplace::shown_in_many_views(from * BLOCK, to.saturating_mul(BLOCK));
+        if !pages.is_empty() {
+            MANY_VIEWS_UNCLEAN.fetch_add(pages.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            for page in pages {
+                g.clean.remove(page / BLOCK);
+            }
+            all = false;
+        }
     }
+    let covered = if guard_runs() { cover_in_runs(g, from, to, claims) } else { cover_plain(g, from, to, claims) };
+    all && covered
+}
+
+/// Whether a block of a page shown in more than [`MANY_VIEWS`] views is
+/// never clean ([`cover`]; `VICTORY_MANY_VIEWS_CLEAN=1`: it may be, as
+/// before, and a write through another view of it goes unseen).
+fn many_views_never_clean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MANY_VIEWS_CLEAN").map_or(true, |v| v.trim() != "1"))
+}
+
+/// Pages of more than [`MANY_VIEWS`] views [`cover`] found and kept from
+/// being clean, since the start.
+pub(crate) static MANY_VIEWS_UNCLEAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Every 10 s, if [`MANY_VIEWS_UNCLEAN`] moved: how many such pages
+/// [`cover`] kept from being clean (called by the sweep, `crate::inplace::tick`).
+pub(crate) fn many_views_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + 10_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let n = MANY_VIEWS_UNCLEAN.load(Relaxed);
+    let before = SAID.swap(n, Relaxed);
+    if n != before {
+        tracing::info!(
+            "guards: {} times a page shown in more than {MANY_VIEWS} views was kept from being clean in the last 10 s, {n} since \
+             the start (its other views stay writable; VICTORY_MANY_VIEWS_CLEAN={})",
+            n.saturating_sub(before),
+            u8::from(!many_views_never_clean())
+        );
+    }
+}
+
+/// [`cover`] without [`guard_runs`].
+fn cover_plain(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) -> bool {
     let mut all = true;
     for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
         let block = page / BLOCK;
@@ -6626,6 +6707,20 @@ mod parts_tests {
         assert_eq!(j.note(9, 0b100, 9), 0);
         assert_eq!(j.parts_since(9, 5), 0b100);
     }
+
+    /// Round 28, `VICTORY_UNDER_MIN`: unset or not a count of 2 or more,
+    /// today's 4; else the count.
+    #[test]
+    fn the_under_threshold_is_four_unless_a_count_is_given() {
+        assert_eq!(under_min_of(None), 4);
+        assert_eq!(under_min_of(Some("")), 4);
+        assert_eq!(under_min_of(Some("x")), 4);
+        assert_eq!(under_min_of(Some("1")), 4);
+        assert_eq!(under_min_of(Some("0")), 4);
+        assert_eq!(under_min_of(Some("16")), 16);
+        assert_eq!(under_min_of(Some(" 64 ")), 64);
+        assert_eq!(under_min_of(Some("2")), 2);
+    }
 }
 
 #[cfg(test)]
@@ -8092,9 +8187,32 @@ mod tests {
             crate::inplace::title_memory_view(filler + n * BLOCK, BLOCK, section, 0);
         }
         assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        assert!(!guards().clean.contains(one / BLOCK), "its other views stay writable, so it is not covered and not clean");
         assert!(writable(two), "another view of it is left alone");
         // SAFETY: the guarded view, opened by the handler.
         unsafe { ((one + 8) as *mut u8).write(1) };
+        assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        title_memory_remapped(filler, MANY_VIEWS * BLOCK);
+        drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// A write through another view of a page shown in more than
+    /// `MANY_VIEWS` views raises no fault, so the page is told as written at
+    /// every asking, not only after a write through the guarded view.
+    #[test]
+    fn a_page_of_many_views_is_told_written_at_every_asking() {
+        let _one = crate::watch::one_test_at_a_time();
+        let (section, one, two) = two_views(BLOCK);
+        assert!(crate::inplace::shown_in_many_views(one, one + BLOCK).is_empty(), "two views: not many");
+        let filler = one + (1 << 45);
+        for n in 0..MANY_VIEWS {
+            crate::inplace::title_memory_view(filler + n * BLOCK, BLOCK, section, 0);
+        }
+        assert_eq!(crate::inplace::shown_in_many_views(one, one + BLOCK), vec![one]);
+        assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        // SAFETY: another view of the same page, left writable.
+        unsafe { ((two + 8) as *mut u8).write(2) };
+        assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]), "a write through another view is not missed");
         assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
         title_memory_remapped(filler, MANY_VIEWS * BLOCK);
         drop_views(section, &[one, two], BLOCK);

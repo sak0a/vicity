@@ -675,13 +675,14 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
-/// `VICTORY_SWEEP=0` keeps everything, as before.
-fn sweep() {
+/// `VICTORY_SWEEP=0` keeps everything, as before. Whether it ran (it runs
+/// once a second at most).
+fn sweep() -> bool {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
-        return;
+        return false;
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
@@ -694,7 +695,7 @@ fn sweep() {
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
     {
-        return;
+        return false;
     }
     let _swept = crate::stages::open("the sweep itself (once a second)");
     #[cfg(feature = "diagnostics")]
@@ -766,6 +767,7 @@ fn sweep() {
     } else {
         go();
     }
+    true
 }
 
 /// Every 10 s, from the sweep: where the host lists are, and what the
@@ -1767,6 +1769,9 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // AMD Anti-Lag 2's interface on it (`VICTORY_ANTILAG2=1`; nothing
+        // without it).
+        crate::antilag::device_made(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -2228,8 +2233,9 @@ pub(crate) struct HostList {
     picks: Mutex<Option<(usize, usize)>>,
     /// Another number each time something changes that what a draw reads
     /// depends on ([`HostList::changed_something`]); no two lists have the
-    /// same.
-    epoch: std::sync::atomic::AtomicU64,
+    /// same. With the one moved by all but a texture's first use in the list
+    /// ([`Epochs`], `VICTORY_EPOCH_SCOPE`).
+    epoch: Epochs,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -4391,6 +4397,62 @@ fn sweep_settle_for(ms: Option<u64>) -> u64 {
 /// the long-frame line.
 static SWEEP_SETTLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether the sweep, with the present sent ahead ([`late_free_present`]),
+/// runs behind the flights in the air instead of after a settle of all of
+/// them made for it (`VICTORY_SWEEP_SETTLE=0`; unset or `1`: the settle
+/// every [`sweep_settle_ms`], as before). From xmem a8a4df4. What the sweep
+/// lets go of is safe behind flights: host copies of windows and textures,
+/// batch buffers, command allocators, the buffers of `alias` and the
+/// copies replaced go by [`retire`], which waits for every submission begun
+/// or in the line (and the bury lag); staging buffers, scratch chunks, idle
+/// host lists, the lists' upload pool, the send and up-queue buffers and
+/// the windows' pool hold only what a list gave back once it had run or was
+/// reset, or what no list holds (a list holds what it names until its
+/// reset); the pools' empty blocks hold only pieces given back by objects
+/// gone that way, after a rest. With `VICTORY_SWEEP_ASIDE` (on) most of it
+/// ran beside later submissions already.
+fn sweep_behind() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_SWEEP_SETTLE").is_ok_and(|v| v.trim() == "0");
+        tracing::info!(
+            "the sweep with the present sent ahead: {} (VICTORY_SWEEP_SETTLE={})",
+            if on { "behind the flights in the air, no settle made for it" } else { "after a settle of all flights made for it" },
+            u8::from(!on)
+        );
+        on
+    })
+}
+
+/// The sweep with the present sent ahead, since the last frame-rate line:
+/// settles made for it ([`sweep_settle_ms`]), their microseconds and the
+/// longest; sweeps run behind flights ([`sweep_behind`]), their
+/// microseconds and the longest.
+static SWEEP_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// For the frame-rate line ([`late_line`]): [`SWEEP_STATS`] since its last
+/// call, the counts a minute.
+fn sweep_text() -> String {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_ms();
+    let last = LAST.swap(now, Ordering::Relaxed);
+    let s: [u64; 6] = std::array::from_fn(|i| SWEEP_STATS[i].swap(0, Ordering::Relaxed));
+    let minutes = if last == 0 { 0.0 } else { now.saturating_sub(last) as f64 / 60_000.0 };
+    let per_minute = |n: u64| if minutes > 0.0 { n as f64 / minutes } else { 0.0 };
+    let mean = |us: u64, n: u64| if n > 0 { us as f64 / n as f64 / 1000.0 } else { 0.0 };
+    format!(
+        "the sweep (VICTORY_SWEEP_SETTLE={}): {:.1} settles a minute made for it, {:.1} ms each waiting for the card, \
+         {:.1} ms the longest; {:.1} sweeps a minute behind flights, {:.1} ms each, {:.1} ms the longest",
+        u8::from(!sweep_behind()),
+        per_minute(s[0]),
+        mean(s[1], s[0]),
+        s[2] as f64 / 1000.0,
+        per_minute(s[3]),
+        mean(s[4], s[3]),
+        s[5] as f64 / 1000.0,
+    )
+}
+
 /// The relay's first stage (`VICTORY_RELAY=1`; off by default; it turns
 /// [`late`] on at stage 3 unless `VICTORY_LATE_WAIT` says another stage,
 /// and is off with it, in the timing run and with kept snapshots).
@@ -6031,7 +6093,7 @@ fn late_line(frames: f64) {
          bottom-of-pipe writes (VICTORY_LATE_WAIT_WRITES=0) {:.1}, a blocking fence wait {:.1}, \
          structures' sizes asked (VICTORY_BVH_SIZES_WAIT=1) {:.1}; \
          {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights, \
-         {:.1} calls cut in front of the compare of copies in the card's memory (VICTORY_CHECK_CUT={})",
+         {:.1} calls cut in front of the compare of copies in the card's memory (VICTORY_CHECK_CUT={}); {}",
         s[0],
         s[1],
         if s[1] > 0.0 { s[11] / s[1] } else { 0.0 },
@@ -6054,6 +6116,7 @@ fn late_line(frames: f64) {
         s[14],
         CHECK_CUTS.swap(0, Ordering::Relaxed) as f64 / frames,
         u8::from(check_cut()),
+        sweep_text(),
     );
     {
         let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
@@ -6733,7 +6796,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 picks: Mutex::default(),
-                epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                epoch: Epochs::new(),
                 _alive: alive,
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -6892,6 +6955,17 @@ impl Host {
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
         // What `crate::cardowns` gives back is landed whatever else is.
         let declared = if picked.owned.is_empty() { declared } else { crate::picked::with(declared, &picked.owned_ranges()) };
+        // `VICTORY_CARD_CLASS`: what the card compares, by class (each byte
+        // of a copy once).
+        if crate::cardclass::census() {
+            for (_, ranges) in &declared {
+                let mut joined = Vec::new();
+                join_ranges(&mut joined, ranges.iter().copied());
+                for (from, to) in joined {
+                    crate::cardclass::moved(crate::cardclass::COMPARED, from, to - from);
+                }
+            }
+        }
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<&crate::picked::Range> =
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
@@ -6908,6 +6982,7 @@ impl Host {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let (mut dirty, card_guards) = crate::shadow::card_dirty(sent_as);
         gathering.end();
+        crate::geomcard::sent(&dirty);
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
@@ -7718,7 +7793,13 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Signal(fence, value) => {
-                    crate::fence::set(fence as crate::object::This, value);
+                    // (`VICTORY_FRAME_END_FENCE`: never lowered, and a
+                    // frame-end one's landing point.)
+                    if crate::frame_end::watched() {
+                        crate::frame_end::landed(fence, value);
+                    } else {
+                        crate::fence::set(fence as crate::object::This, value);
+                    }
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
@@ -8409,7 +8490,13 @@ impl Host {
                         let _write_guard = crate::watch::our_write_guard(at, bytes);
                         what.write(at as *mut u8, bytes);
                     }
-                    Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                    Late::Signal(fence, value) => {
+                        if crate::frame_end::watched() {
+                            crate::frame_end::landed(fence, value);
+                        } else {
+                            crate::fence::set(fence as crate::object::This, value);
+                        }
+                    }
                 }
             }
             if last > 0 {
@@ -8681,6 +8768,20 @@ impl Host {
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else if late_free_present() && sweep_behind() {
+            // Behind the flights (`VICTORY_SWEEP_SETTLE=0`): all it lets go
+            // of waits for them ([`sweep_behind`]). It keeps itself to once
+            // a second; looked at every 100 ms at most.
+            if now_ms() >= SWEPT.load(Ordering::Relaxed) + 100 {
+                let began = std::time::Instant::now();
+                if sweep() {
+                    let us = began.elapsed().as_micros() as u64;
+                    SWEEP_STATS[3].fetch_add(1, Ordering::Relaxed);
+                    SWEEP_STATS[4].fetch_add(us, Ordering::Relaxed);
+                    SWEEP_STATS[5].fetch_max(us, Ordering::Relaxed);
+                }
+                SWEPT.store(now_ms(), Ordering::Relaxed);
+            }
         } else if late_free_present()
             && sweep_settle_ms() > 0
             && now_ms() > SWEPT.load(Ordering::Relaxed) + sweep_settle_ms()
@@ -8688,7 +8789,12 @@ impl Host {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             SWEEP_SETTLES.fetch_add(1, Ordering::Relaxed);
+            let began = std::time::Instant::now();
             self.settle(&mut submitted, WHY_SYNC);
+            let us = began.elapsed().as_micros() as u64;
+            SWEEP_STATS[0].fetch_add(1, Ordering::Relaxed);
+            SWEEP_STATS[1].fetch_add(us, Ordering::Relaxed);
+            SWEEP_STATS[2].fetch_max(us, Ordering::Relaxed);
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -8843,10 +8949,16 @@ impl Host {
         if crate::cardowns::on() {
             card_owned_reads(runs);
         }
+        // `crate::cardclass` (`audit`): steps of ours on the CPU that read
+        // card-owned buffers.
+        if crate::cardclass::counting() && crate::cardclass::audits() {
+            cpu_reads(runs, crate::cardclass::step_reads);
+        }
         // `crate::cardall` (off by default): what these steps read of memory
         // whose shader writes the card keeps comes from the card first, and
-        // is title memory again from here on.
-        if crate::cardall::on() && self.card_all_reads(runs) {
+        // is title memory again from here on. (Not with
+        // `VICTORY_CARD_CLASS=bare`, unsafe, for measurement only.)
+        if crate::cardall::on() && !crate::cardall::unprotected() && self.card_all_reads(runs) {
             // (Title memory changed under the fills made ahead.)
             if let Some(tp) = &mut turn_prep {
                 tp.valid_fills.clear();
@@ -9851,7 +9963,7 @@ impl HostList {
             self.rt_ran(cuts.as_deref());
         }
         self.passes_ran();
-        self.changed_something();
+        self.changed_because(crate::census::why::RESET);
     }
 
     /// The second part of [`HostList::reset`] (and of `park`): what the list
@@ -9895,14 +10007,32 @@ impl HostList {
 
     /// Something changed in this list that bringing a draw's textures and
     /// buffers up to date depends on: a texture's state, a twin, what was
-    /// refreshed.
+    /// refreshed. (Every caller now says where from, through
+    /// [`HostList::changed_because`]; kept for new ones.)
+    #[allow(dead_code)]
     pub(crate) fn changed_something(&self) {
-        self.epoch.store(next_epoch(), Ordering::Relaxed);
+        self.changed_because(crate::census::why::UNNAMED);
+    }
+
+    /// [`HostList::changed_something`], saying where from
+    /// (`crate::census::why`): the bind census (`VICTORY_BIND_CENSUS=1`)
+    /// counts the epoch's moves by it.
+    pub(crate) fn changed_because(&self, why: usize) {
+        if crate::census::on() {
+            crate::census::epoch_moved(why);
+        }
+        self.epoch.moved(why);
     }
 
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Relaxed)
+        self.epoch.all()
+    }
+
+    /// [`HostList::epoch`] without the moves of a texture's first use in the
+    /// list ([`Epochs::hard`]; `VICTORY_EPOCH_SCOPE`, `crate::draw`).
+    pub(crate) fn epoch_hard(&self) -> u64 {
+        self.epoch.hard()
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
@@ -9932,7 +10062,7 @@ impl HostList {
             if let Some(held) = states.get_mut(&at) {
                 let before = std::mem::replace(&mut held.1, legal);
                 if before != legal {
-                    self.changed_something();
+                    self.changed_because(crate::census::why::TRANSITION_HELD);
                 }
                 return (before != legal).then_some((texture, before));
             }
@@ -9952,13 +10082,13 @@ impl HostList {
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
-                self.changed_something();
+                self.changed_because(crate::census::why::TRANSITION_NEW);
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
-                    self.changed_something();
+                    self.changed_because(crate::census::why::TRANSITION_MOVED);
                 }
                 (before != wanted).then_some((texture, before))
             }
@@ -9969,9 +10099,10 @@ impl HostList {
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
-    fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+    /// `why`: the caller, for the bind census (`crate::census::why`).
+    fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32, why: usize) {
         let wanted = legal_for(copy.flags(), wanted);
-        self.changed_something();
+        self.changed_because(why);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -10052,8 +10183,9 @@ impl HostList {
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
         }
-        if was != (u.needs, u.behind, u.writing) || copy || colour {
-            self.changed_something();
+        let changed = was != (u.needs, u.behind, u.writing) || copy;
+        if changed || colour {
+            self.changed_because(if changed { crate::census::why::TWIN_USE } else { crate::census::why::TWIN_USE_COLOUR });
         }
         // The depth plane's twin is drawn into the plane before this use
         // reads it ([`plane_now`]): the pass sets a pipeline and a target of
@@ -10076,11 +10208,11 @@ impl HostList {
                 PLANES_NOW.fetch_add(1, Ordering::Relaxed);
             }
         } else if colour {
-            self.settle(&twin.colour, UNORDERED_ACCESS);
+            self.settle(&twin.colour, UNORDERED_ACCESS, crate::census::why::SETTLE_TWIN_USE);
         }
         // The depth plane's twin is written through unordered access too.
         if colour && let Some(plane) = &twin.plane {
-            self.settle(plane, UNORDERED_ACCESS);
+            self.settle(plane, UNORDERED_ACCESS, crate::census::why::SETTLE_TWIN_USE);
         }
         true
     }
@@ -10106,10 +10238,10 @@ impl HostList {
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let Some(plane) = &twin.plane else { return };
         let _step = self.pass_ours(passes::Ours::Plane);
-        self.settle(depth, DEPTH_WRITE);
-        self.settle(plane, PIXEL_SHADER_RESOURCE);
+        self.settle(depth, DEPTH_WRITE, crate::census::why::SETTLE_PLANE);
+        self.settle(plane, PIXEL_SHADER_RESOURCE, crate::census::why::SETTLE_PLANE);
         record_plane_pass(&self.list, &depth.texture, &plane.texture);
-        self.settle(plane, UNORDERED_ACCESS);
+        self.settle(plane, UNORDERED_ACCESS, crate::census::why::SETTLE_PLANE);
     }
 
     /// Records the copy of a depth texture into its colour twin (`colour`)
@@ -10130,10 +10262,10 @@ impl HostList {
             (&twin.colour, depth)
         };
         let _step = self.pass_ours(passes::Ours::Twins);
-        self.settle(from, COPY_SOURCE);
-        self.settle(to, COPY_DEST);
+        self.settle(from, COPY_SOURCE, crate::census::why::SETTLE_TWIN_COPY);
+        self.settle(to, COPY_DEST, crate::census::why::SETTLE_TWIN_COPY);
         record_twin_copy(&self.list, &depth.texture, twin, colour);
-        self.settle(&twin.colour, UNORDERED_ACCESS);
+        self.settle(&twin.colour, UNORDERED_ACCESS, crate::census::why::SETTLE_TWIN_COPY);
     }
 
     /// Before the list closes: the depth textures whose twins it wrote last
@@ -10165,7 +10297,7 @@ impl HostList {
             // Nothing of the title's is recorded after this: the pass may
             // leave its own pipeline and target set.
             self.pass_plane(depth, twin);
-            self.settle(depth, SHADER_RESOURCE);
+            self.settle(depth, SHADER_RESOURCE, crate::census::why::SETTLE_TO_DEPTH);
         }
     }
 
@@ -10191,7 +10323,7 @@ impl HostList {
         let wanted = std::mem::take(&mut self.deferred().back_wanted);
         let _step = (!wanted.is_empty()).then(|| self.pass_ours(passes::Ours::TextureBacks));
         for target in wanted {
-            self.settle(&target.copy, COPY_SOURCE);
+            self.settle(&target.copy, COPY_SOURCE, crate::census::why::SETTLE_BACK);
             if let Some(back) = crate::texback::record(&self.list, target) {
                 self.deferred().texture_backs.push(back);
             }
@@ -10205,7 +10337,7 @@ impl HostList {
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
-            self.changed_something();
+            self.changed_because(crate::census::why::TWINS_WRITTEN);
         }
     }
 
@@ -10579,7 +10711,7 @@ impl HostList {
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.placed.written(dst as usize, len);
         deferred.title_written();
-        self.changed_something();
+        self.changed_because(crate::census::why::DEFER_COPY);
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -11110,7 +11242,7 @@ impl HostList {
         deferred.placed.gone();
         deferred.title_written();
         drop(deferred);
-        self.changed_something();
+        self.changed_because(crate::census::why::DEFER);
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
@@ -11181,6 +11313,7 @@ impl HostList {
                     }
                     batch.title_written();
                     crate::port::copied(dst, src, len);
+                    crate::cardclass::moved(crate::cardclass::COPIES, src, len);
                     // Renderer port #7: into a heap's records, the rounds
                     // asked earlier did not see it.
                     if crate::descriptor::in_shader_heap(dst, len) {
@@ -11212,6 +11345,7 @@ impl HostList {
                         prep::stat_add(prep::S_FILLS_SKIPPED, 1);
                         continue;
                     }
+                    crate::cardclass::moved(crate::cardclass::COPIES, src, len);
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
@@ -11237,6 +11371,7 @@ impl HostList {
                     }
                     // (The source's bytes are kept for a copy title memory
                     // does not take now, `early::forward`.)
+                    crate::cardclass::moved(crate::cardclass::COPIES, p.src, p.len);
                     let (taken, read) = p.prepare(free, !free && early::forward());
                     if let Some(bytes) = taken {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -11360,6 +11495,45 @@ impl HostList {
 fn next_epoch() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A list's epochs (round 26): `all` moves with every change of the list
+/// that what a draw reads depends on ([`HostList::changed_because`]), `hard`
+/// with all of them but a texture's first use in the list
+/// (`crate::census::why::TRANSITION_NEW`): a texture new to the list goes
+/// into its states at the state asked for, and its barrier is the prelude's
+/// at submission, so nothing another texture or buffer was brought to
+/// changes. That was 1,660 of 2,729 moves a frame, and each one ended every
+/// memo of the list (`crate::draw`'s, `VICTORY_EPOCH_SCOPE` chooses which
+/// epoch they go by). Both start at the same number, no other list's; the
+/// hard one is kept whatever the switch says (a store, no load).
+pub(crate) struct Epochs {
+    all: std::sync::atomic::AtomicU64,
+    hard: std::sync::atomic::AtomicU64,
+}
+
+impl Epochs {
+    pub(crate) fn new() -> Self {
+        let first = next_epoch();
+        Epochs { all: std::sync::atomic::AtomicU64::new(first), hard: std::sync::atomic::AtomicU64::new(first) }
+    }
+
+    /// The list changed, for `why` (`crate::census::why`).
+    pub(crate) fn moved(&self, why: usize) {
+        let next = next_epoch();
+        self.all.store(next, Ordering::Relaxed);
+        if why != crate::census::why::TRANSITION_NEW {
+            self.hard.store(next, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn all(&self) -> u64 {
+        self.all.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn hard(&self) -> u64 {
+        self.hard.load(Ordering::Relaxed)
+    }
 }
 
 /// A table by a copy's address.
@@ -13567,11 +13741,20 @@ impl Meter {
         // The lane's stages, frame by frame (`VICTORY_SUBMIT_STAGES`; off: a load).
         crate::stages::frame();
         // The read guards of `crate::landreads`, `crate::cardowns` and
-        // `crate::cardall` (off by default: nothing).
-        {
+        // `crate::cardall` (off by default: nothing). With
+        // `VICTORY_CARD_CLASS=1` or `bare` this work is done by the meter's
+        // thread ([`meter_lines`]), not by the presenting thread, the lane
+        // (round 29b, after the review of round 29).
+        let guards = || {
             let events = crate::landreads::frame();
             crate::cardowns::frame(&events);
             crate::cardall::frame(&events);
+            crate::cardclass::frame();
+        };
+        if crate::cardclass::drives() {
+            meter_lines(guards);
+        } else {
+            guards();
         }
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
@@ -13630,6 +13813,8 @@ impl Meter {
             crate::landreads::log(frames);
             crate::cardowns::log(frames);
             crate::cardall::log(frames);
+            // Buffer classes (`VICTORY_CARD_CLASS`): every 5 s, nothing without.
+            crate::cardclass::log(frames);
             // What the refreshes copied against what was told
             // (`VICTORY_SYNC_TELL_COUNT` and its kin): every 5 s, nothing without.
             crate::synctell::log(frames);
@@ -14177,6 +14362,8 @@ impl Host {
                 false
             };
             if !composed {
+                // The card's time by pass (`VICTORY_PASS_STAMPS=1`).
+                let presenting = copy.pass_ours(passes::Ours::Present);
                 let mut pre = Vec::with_capacity(2);
                 if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
                     pre.push(transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE));
@@ -14229,6 +14416,7 @@ impl Host {
                         list.CopyResource(&back, texture);
                     }
                 }
+                drop(presenting);
             }
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
@@ -14295,7 +14483,7 @@ impl Host {
                 let at = boxed.map(|(_, at)| at);
                 let (x, y) = at.unwrap_or((0, 0));
                 let (w, h) = if boxed.is_some() { (width, height) } else { buffer_size };
-                let hudless = fg.hudless(self, copy, (width, height), at, buffer_size, format);
+                let hudless = fg.hudless(self, copy, (width, height), at, buffer_size, format, composed.then_some((texture, state)));
                 fg.before_present(frame, (x, y, w, h), hudless, || settle_now(WHY_SYNC))
             });
             match p.framegen.as_mut() {
@@ -14380,6 +14568,12 @@ impl Host {
                 status = p.swap_chain.Present(SYNC_INTERVAL, present_flags(SYNC_INTERVAL, false));
             }
             let presented_in = present_began.map(|t| t.elapsed());
+            // The tick meter's end of a frame (`VICTORY_TICK_METER`,
+            // `VICTORY_ANTILAG2`; off: one relaxed load).
+            crate::tick_meter::presented();
+            // (Round 27, `VICTORY_SHOWN_INTERVALS=1`: what the screen shows,
+            // from the swap chain's statistics; off: one relaxed load.)
+            crate::shown::after_present(&p.swap_chain, status.is_ok());
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 if let Some(fg) = p.framegen.as_mut() {
@@ -14558,7 +14752,7 @@ impl Host {
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let [own, shared] = self.sample_video_memory();
         let (own, shared) = (own?, shared?);
-        Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        Some([crate::vram::budget_for_us(own.Budget), own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
     /// Sample the local and non-local segments independently for the panel.

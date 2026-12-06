@@ -2041,6 +2041,12 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    // (Before any record goes stale: one that reads the count unchanged
+    // read it while the records were still live. `VICTORY_GROUP_MEMO` only.)
+    #[cfg(windows)]
+    if crate::draw::group_memo() != crate::draw::Mode::Off {
+        FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -2058,6 +2064,47 @@ pub(crate) fn forget(resource: usize) {
         // `forget` of that resource skips.
         views.free.push(i);
     }
+}
+
+/// Round 26 (`VICTORY_GROUP_MEMO`, `crate::draw`): how many times [`forget`]
+/// released views, counted only with that switch on. A table entry's record
+/// stays live ([`record_live`]) until its view is released, so while this is
+/// unchanged every record a group's memo found live still is, and the memo
+/// need not ask each one.
+static FORGOTTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`FORGOTTEN`].
+pub(crate) fn forgotten() -> u64 {
+    FORGOTTEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// For the tests of `crate::draw`'s group memo: a view released.
+#[cfg(test)]
+pub(crate) fn forgotten_bump() {
+    FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// For the tests of `crate::draw`'s group memo: the record words of `view`
+/// (`None`: of a view never made, so not live).
+#[cfg(test)]
+pub(crate) fn words_for_test(view: Option<View>) -> [u32; 3] {
+    match view {
+        Some(view) => {
+            let [i, generation] = words_for(view);
+            [VIEW_TAG, i, generation]
+        }
+        None => [VIEW_TAG, u32::MAX - 1, 1],
+    }
+}
+
+/// The view record words `words` name, if they name one (and its resource
+/// is alive): [`view`] of words read once by the caller, who compares them
+/// with what it reads later (`VICTORY_CBV_KEPT`, `crate::draw`).
+pub(crate) fn view_from([tag, i, generation]: [u32; 3]) -> Option<View> {
+    if tag != VIEW_TAG {
+        return None;
+    }
+    view_at(i, generation)
 }
 
 /// The view the record words `i` and `generation` name: the one they hold

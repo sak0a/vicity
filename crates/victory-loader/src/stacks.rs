@@ -19,7 +19,7 @@ use windows_sys::Win32::System::Threading::{
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use crate::crash::{MAX_FRAMES, locate, unwind_checks_enabled, unwind_into};
+use crate::crash::{MAX_FRAMES, locate, unwind_checks_enabled, unwind_into_capped};
 
 /// Reads `VICTORY_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
@@ -131,7 +131,17 @@ pub fn dump_stacks() {
 
 /// The thread's frames and its current and base scheduling priority (0-31).
 pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
-    let mut frames = Vec::with_capacity(MAX_FRAMES);
+    frames_of_capped(thread, MAX_FRAMES)
+}
+
+/// [`frames_of`] with at most `most` frames walked (at least one): a shorter
+/// walk keeps the thread suspended for less time, for a profiler that wants
+/// many samples and only the inner frames (`VICTORY_PROFILE_DEPTH`). The
+/// room for them is made before the thread is suspended, so the walk does
+/// not allocate while the thread may hold the heap.
+pub(crate) fn frames_of_capped(thread: HANDLE, most: usize) -> (Vec<u64>, (i32, i32, usize)) {
+    let most = most.max(1);
+    let mut frames = Vec::with_capacity(most);
     let checks = unwind_checks_enabled();
     let mut info: BasicInfo = BasicInfo {
         exit_status: 0,
@@ -141,6 +151,13 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
         priority: 0,
         base_priority: 0,
     };
+    // One walk at a time in the process: two walkers (the profiler and a
+    // stack dump, or two tests doing either) could each suspend the other
+    // and both stay suspended for good. A walker waiting here may be
+    // suspended by the one walking, which resumes it; the one walking is
+    // never suspended by another. (A lock of no allocation: an SRW lock.)
+    static WALKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _walking = WALKING.lock().unwrap_or_else(|e| e.into_inner());
     // Suspended first: a running thread may exit and free its TEB between
     // the query and the read below.
     // SAFETY: a thread of this process that is not this one.
@@ -173,7 +190,7 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     // the unwinder's own.
     unsafe {
         if GetThreadContext(thread, &mut context.0) != 0 {
-            unwind_into(context.0, low, high, &mut frames, checks);
+            unwind_into_capped(context.0, low, high, &mut frames, checks, most);
         }
         ResumeThread(thread);
     }

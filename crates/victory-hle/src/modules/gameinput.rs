@@ -842,6 +842,13 @@ pub fn mark_gameplay_started() {
     script::mark_play();
 }
 
+/// Whether the scripted input's play clock has started (the title has drawn
+/// its world for a while; false without scripted input): for code of ours
+/// that must not act before the world is in (`victory_loader::bench_route`).
+pub fn play_clock_started() -> bool {
+    script::play_started()
+}
+
 type This = *const Object;
 type Out = *mut *const c_void;
 
@@ -906,6 +913,10 @@ extern "system" fn current_reading(
     // taken here, on the title's thread (one load while none waits).
     #[cfg(windows)]
     victory_gpu::overlay::feed::title_thread_point();
+    // The tick meter counts the readings and their thread
+    // (`VICTORY_TICK_METER`; off: one load).
+    #[cfg(windows)]
+    victory_gpu::antilag::input_read();
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| {

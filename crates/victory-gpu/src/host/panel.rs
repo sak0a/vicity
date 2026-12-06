@@ -170,7 +170,7 @@ impl CpuMeter {
 #[derive(Clone, Copy, Default)]
 struct Counters([u64; COUNTERS]);
 
-const COUNTERS: usize = 7;
+const COUNTERS: usize = 8;
 
 impl Counters {
     fn now() -> Counters {
@@ -188,6 +188,8 @@ impl Counters {
             crate::draw::dropped_now(),
             crate::draw::drawn(),
             record_ns,
+            // The title memory copies' bytes (the line's "copies .. MB").
+            get(&PREPARING[1]),
         ])
     }
 
@@ -211,6 +213,26 @@ fn quantile(history: &VecDeque<(f32, f32)>, since: f32, q: f64) -> Option<f64> {
     times.sort_by(f32::total_cmp);
     let at = ((times.len() as f64 * q) as usize).min(times.len() - 1);
     Some(f64::from(times[at]))
+}
+
+/// The 1 % low: the frame rate of the 99th-percentile frame time
+/// (1000 / p99 ms, [`quantile`]) of the frames since `since`; without any,
+/// that of `ms`.
+fn one_percent_low(history: &VecDeque<(f32, f32)>, since: f32, ms: f64) -> f64 {
+    1e3 / quantile(history, since, 0.99).unwrap_or(ms).max(0.001)
+}
+
+/// The card's memory by what holds it, for the detailed stats: of what the
+/// layer counts (`counted`) those of a MB or more, and what the system says
+/// the process uses (`used`) past all of them; the most first.
+fn held(used: Option<u64>, counted: &[(ui::Held, u64)]) -> Vec<(ui::Held, u64)> {
+    let sum: u64 = counted.iter().map(|p| p.1).sum();
+    let mut out: Vec<(ui::Held, u64)> = counted.iter().copied().filter(|p| p.1 >= 1 << 20).collect();
+    if let Some(rest) = used.map(|u| u.saturating_sub(sum)).filter(|&r| r >= 1 << 20) {
+        out.push((ui::Held::Unnamed, rest));
+    }
+    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out
 }
 
 /// Seconds since this process began.
@@ -375,6 +397,8 @@ pub(super) struct Panel {
     worst: f64,
     before: Counters,
     history: VecDeque<(f32, f32)>,
+    /// The same frames over the detailed stats' longer window.
+    window: overlay::lows::Window,
     cpu: CpuMeter,
     last_size: (u32, u32),
     stats: Stats,
@@ -387,7 +411,9 @@ pub(super) struct Panel {
     failed: bool,
     /// The last frame's meshes, at that scale and for that size.
     primitives: Vec<ClippedPrimitive>,
-    drawn_for: (f32, (u32, u32), bool, bool),
+    /// What they were drawn for: the scale, the size, the menu, the startup
+    /// card and the HUD's state.
+    drawn_for: (f32, (u32, u32), bool, bool, overlay::Hud),
     menu: MenuState,
     actions: Vec<Action>,
     /// The startup card's state, while it is shown (`None` once gone).
@@ -422,8 +448,10 @@ impl Panel {
         if self.startup.as_ref().is_some_and(|s| !s.shown()) {
             self.startup = None;
         }
-        let shown =
-            overlay::menu_open() || overlay::hud_shown() || self.startup.is_some() || rec_mark().is_some();
+        let shown = overlay::menu_open()
+            || overlay::hud() != overlay::Hud::Off
+            || self.startup.is_some()
+            || rec_mark().is_some();
         if !shown {
             self.primitives.clear();
         }
@@ -440,6 +468,7 @@ impl Panel {
             worst: 0.0,
             before: Counters::default(),
             history: VecDeque::new(),
+            window: overlay::lows::Window::default(),
             cpu: CpuMeter::default(),
             last_size: (0, 0),
             stats: Stats::default(),
@@ -449,7 +478,7 @@ impl Panel {
             painter: None,
             failed: false,
             primitives: Vec::new(),
-            drawn_for: (0.0, (0, 0), false, false),
+            drawn_for: (0.0, (0, 0), false, false, overlay::Hud::Off),
             menu: MenuState::default(),
             actions: Vec::new(),
             startup: overlay::startup_card().then(|| StartupState::new(now)),
@@ -471,7 +500,7 @@ impl Panel {
         if line {
             self.line_frames = 0;
         }
-        if !overlay::hud_shown() && !overlay::menu_open() && self.startup.is_none() && rec_mark().is_none() {
+        if overlay::hud() == overlay::Hud::Off && !overlay::menu_open() && self.startup.is_none() && rec_mark().is_none() {
             self.frames = 0;
             return;
         }
@@ -499,6 +528,7 @@ impl Panel {
             while self.history.front().is_some_and(|h| t - h.0 > ui::GRAPH_SECONDS + 1.0) {
                 self.history.pop_front();
             }
+            self.window.push(t, ms as f32);
             self.worst = self.worst.max(ms);
             self.last = now;
         }
@@ -523,7 +553,7 @@ impl Panel {
         let card_ms = (ms - idle).max(0.0);
         let t = self.seconds(now);
         let p90 = quantile(&self.history, t - ui::GRAPH_SECONDS, 0.9).unwrap_or(ms);
-        let p99 = quantile(&self.history, t - ui::GRAPH_SECONDS, 0.99).unwrap_or(ms);
+        let low1 = one_percent_low(&self.history, t - ui::GRAPH_SECONDS, ms);
 
         let [local, shared] = host.sample_video_memory();
         let all_tex = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed);
@@ -544,7 +574,7 @@ impl Panel {
         s.fps = 1e3 / ms.max(0.001);
         s.frame_ms = ms;
         s.p90_ms = p90;
-        s.low1_fps = 1e3 / p99.max(0.001);
+        s.low1_fps = low1;
         s.max_ms = self.worst;
         s.card_ms = card_ms;
         s.card_busy = (card_ms / ms.max(0.001) * 100.0).clamp(0.0, 100.0);
@@ -563,6 +593,34 @@ impl Panel {
         s.vram_reserved = local.map(|v| v.CurrentReservation);
         s.vram_dedicated = dedicated;
         s.vram_shared = shared.map(|v| v.CurrentUsage);
+        s.vram_shared_budget = shared.map(|v| v.Budget);
+        s.copies_mb = c[7] / 1e6;
+        if overlay::hud() == overlay::Hud::Detail {
+            use ui::Held;
+            s.lows = self.window.lows();
+            // The texture blocks' bytes no texture holds, of `tex_bytes` when
+            // it counts the blocks (they hold more than the copies the title
+            // fills).
+            let room = if pool_bytes >= filled_tex { crate::pool::texture_room().min(pool_bytes) } else { 0 };
+            let descriptors: u64 = crate::ledger::parts()
+                .into_iter()
+                .filter(|p| p.local && p.name.starts_with("descriptor heaps"))
+                .map(|p| p.bytes)
+                .sum();
+            let counted = [
+                (Held::Targets, rt_bytes),
+                (Held::Textures, tex_bytes.saturating_sub(room)),
+                (Held::TextureRoom, room),
+                (Held::Copies, buf_bytes),
+                (Held::TitleRt, bvh_bytes),
+                (Held::HardwareRt, crate::hwrt::structure_bytes().unwrap_or(0)),
+                (Held::Descriptors, descriptors),
+            ];
+            s.held = held(local.map(|v| v.CurrentUsage), &counted);
+        } else {
+            s.lows = None;
+            s.held.clear();
+        }
         s.vram_parts = [rt_bytes, tex_bytes, buf_bytes, bvh_bytes];
         s.vram_other = local.map(|v| v.CurrentUsage.saturating_sub(known));
         s.vram_others = local.and_then(|v| {
@@ -572,6 +630,7 @@ impl Panel {
             Some((total, top))
         });
         s.commit = process_private_bytes();
+        s.working_set = overlay::working_set();
         (s.ram_used, s.ram_total, s.commit_used, s.commit_total) = (ram_used, ram_total, commit_used, commit_total);
         s.texture_queue = crate::draw::HEAP_TEXTURES_QUEUE.each_ref().map(load);
         s.texture_uploads = (load(&crate::draw::HEAP_TEXTURES), load(&crate::draw::HEAP_TEXTURE_BYTES));
@@ -635,7 +694,8 @@ impl Panel {
     }
 
     /// Runs egui for this frame (with the menu open, every frame; the HUD
-    /// alone, when its numbers changed) and records its texture changes.
+    /// alone, when its numbers or its state changed) and records its texture
+    /// changes.
     #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
@@ -644,7 +704,7 @@ impl Panel {
         size: (u32, u32),
         pixels_per_point: f32,
         menu: bool,
-        hud: bool,
+        hud: overlay::Hud,
         startup: Option<Startup>,
     ) {
         let ctx = self.ctx.get_or_insert_with(|| {
@@ -677,8 +737,11 @@ impl Panel {
             {
                 ui::startup_card(ctx, startup);
             }
-            if hud {
-                ui::hud(ctx, stats);
+            match hud {
+                overlay::Hud::Panel => ui::hud(ctx, stats),
+                overlay::Hud::Counter => ui::counter(ctx, stats),
+                overlay::Hud::Detail => ui::detail(ctx, stats),
+                overlay::Hud::Off => {}
             }
             if let Some(text) = mark {
                 ui::rec_mark(ctx, text);
@@ -740,7 +803,7 @@ impl Panel {
     ) -> bool {
         let back = target;
         self.last_size = (width, height);
-        let (menu, hud) = (overlay::menu_open(), overlay::hud_shown());
+        let (menu, hud) = (overlay::menu_open(), overlay::hud());
         if !self.showing() {
             return false;
         }
@@ -762,7 +825,7 @@ impl Panel {
             }
         }
         let pixels_per_point = overlay::pixels_per_point(height, crate::live::OVERLAY_SCALE.get());
-        let drawn_for = (pixels_per_point, (width, height), menu, startup);
+        let drawn_for = (pixels_per_point, (width, height), menu, startup, hud);
         // The startup card's bar moves: egui runs for it 15 times a second.
         let animate = self
             .startup
@@ -891,6 +954,36 @@ mod tests {
         assert_eq!(quantile(&history, 0.0, 0.9), Some(91.0));
         assert_eq!(quantile(&history, 90.0, 0.0), Some(91.0));
         assert_eq!(quantile(&history, 200.0, 0.5), None);
+    }
+
+    /// The 1 % low is the rate of the frame time 99 % of the frames are at
+    /// or under: two slow frames of 200 set it, one does not.
+    #[test]
+    fn the_one_percent_low_is_of_the_slowest_frames() {
+        let mut history: VecDeque<(f32, f32)> = (0..200).map(|i| (i as f32 * 0.02, 20.0)).collect();
+        assert_eq!(one_percent_low(&history, 0.0, 20.0), 50.0);
+        history[50].1 = 50.0;
+        assert_eq!(one_percent_low(&history, 0.0, 20.0), 50.0);
+        history[150].1 = 50.0;
+        assert_eq!(one_percent_low(&history, 0.0, 20.0), 20.0);
+        // Frames before `since` do not count; none at all: the mean's rate.
+        assert_eq!(one_percent_low(&history, 3.05, 20.0), 50.0);
+        assert_eq!(one_percent_low(&history, 100.0, 25.0), 40.0);
+    }
+
+    /// The detailed stats' memory rows: the counted ones of a MB or more, the
+    /// most first, and what is in use past all of them (the small ones too).
+    #[test]
+    fn memory_is_held_by_the_counted_and_the_rest() {
+        use ui::Held;
+        const MB: u64 = 1 << 20;
+        let counted = [(Held::Targets, 300 * MB), (Held::Textures, 900 * MB), (Held::Copies, 0), (Held::Descriptors, MB / 2)];
+        let rows = held(Some(2000 * MB), &counted);
+        assert_eq!(rows, [(Held::Textures, 900 * MB), (Held::Unnamed, 2000 * MB - 1200 * MB - MB / 2), (Held::Targets, 300 * MB)]);
+        // Counted past the use (another moment's numbers): no rest.
+        assert_eq!(held(Some(1000 * MB), &counted), [(Held::Textures, 900 * MB), (Held::Targets, 300 * MB)]);
+        // No use known: the counted alone.
+        assert_eq!(held(None, &counted).len(), 2);
     }
 
     #[test]

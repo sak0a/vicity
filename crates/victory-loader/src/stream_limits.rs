@@ -171,6 +171,16 @@ pub fn parse_pool(spec: &str) -> Option<u32> {
     spec.trim().parse::<u32>().ok().filter(|mb| (1_024..=6_236).contains(mb))
 }
 
+/// The switch that sets the pool's limit and its value: `VICTORY_TITLE_TEX_POOL_MB`,
+/// or else `VICTORY_TILE_HEAP_MB`, the name VIctory-xmem gives the same
+/// instruction (48c465c, `movabs r11, 185c00000h` at +0x24796bc, the field at
+/// +0x2e of [`POOL`]). By xmem's account the title asks its streaming page
+/// pool (PC memory here, a 6,236 MB reservation and section in our logs) at
+/// this size too; the giveback census's "sections" says so in a run.
+pub fn pool_spec(var: impl Fn(&str) -> Option<String>) -> Option<(&'static str, String)> {
+    ["VICTORY_TITLE_TEX_POOL_MB", "VICTORY_TILE_HEAP_MB"].into_iter().find_map(|name| var(name).map(|v| (name, v)))
+}
+
 /// The pool's fields for `mb` MB: the limit's halves, and a Series S's limit,
 /// which is never raised.
 pub fn pool_values(mb: u32) -> [u32; 3] {
@@ -297,9 +307,9 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             }
         }
     }
-    if let Ok(spec) = std::env::var("VICTORY_TITLE_TEX_POOL_MB") {
+    if let Some((name, spec)) = pool_spec(|name| std::env::var(name).ok()) {
         match parse_pool(&spec) {
-            None => eprintln!("VIctory: VICTORY_TITLE_TEX_POOL_MB={spec}: expected 1024 to 6236 (MB)"),
+            None => eprintln!("VIctory: {name}={spec}: expected 1024 to 6236 (MB)"),
             Some(6_236) => {}
             Some(mb) => {
                 // SAFETY: as the caller says.
@@ -307,7 +317,10 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
                 log("texture level pool limit", POOL.at, done);
                 if done == Patched::Done {
                     println!("texture streaming: the title holds at most {mb} MB of texture levels (its own 6236)");
-                    tracing::info!(mb, "texture streaming: the title's texture level pool made smaller (VICTORY_TITLE_TEX_POOL_MB)");
+                    tracing::info!(
+                        mb,
+                        "texture streaming: the title's texture level pool made smaller ({name}); see the physical page sections' sizes and the giveback census for its page pool"
+                    );
                 }
             }
         }
@@ -398,6 +411,23 @@ mod tests {
     fn target(window: &Window, at: usize, end: usize) -> i64 {
         let d = i32::from_le_bytes(window.bytes[at..at + 4].try_into().unwrap());
         (window.at + end) as i64 + i64::from(d)
+    }
+
+    /// xmem's name for the same limit is taken when ours is not set; ours
+    /// wins when both are.
+    #[test]
+    fn the_pools_limit_answers_to_both_names() {
+        let env = |set: &'static [(&'static str, &'static str)]| move |name: &str| set.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string());
+        assert_eq!(pool_spec(env(&[])), None);
+        assert_eq!(pool_spec(env(&[("VICTORY_TILE_HEAP_MB", "3977")])), Some(("VICTORY_TILE_HEAP_MB", "3977".into())));
+        assert_eq!(
+            pool_spec(env(&[("VICTORY_TILE_HEAP_MB", "3977"), ("VICTORY_TITLE_TEX_POOL_MB", "5000")])),
+            Some(("VICTORY_TITLE_TEX_POOL_MB", "5000".into()))
+        );
+        // The field xmem patches (+0x24796bc, the movabs's immediate) is ours.
+        assert_eq!(POOL.at + 0x2c, 0x247_96bc);
+        assert_eq!(POOL.fields[0].at, 0x2e);
+        assert_eq!(pool_values(3_977)[..2], [3_977u32 << 20, 0]);
     }
 
     #[test]

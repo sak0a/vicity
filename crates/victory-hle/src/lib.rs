@@ -42,6 +42,14 @@ pub extern "system" fn title_queue_hook(phase: i32, closure: usize) {
 }
 #[cfg(windows)]
 pub use victory_gpu::{frame_phase, hang_report, title_threads};
+/// Buffer classes from the title's creation call (`VICTORY_CARD_CLASS`), for
+/// the loader's detours.
+#[cfg(windows)]
+pub use victory_gpu::cardclass;
+/// AMD Anti-Lag 2 and the tick meter, for the loader's tick hook
+/// (`victory_loader::tick_hook`; `VICTORY_ANTILAG2`, `VICTORY_TICK_METER`).
+#[cfg(windows)]
+pub use victory_gpu::antilag;
 pub use victory_gpu::frames_begun;
 
 pub mod bink;

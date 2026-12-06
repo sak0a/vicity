@@ -1038,6 +1038,11 @@ unsafe fn piece_with(
     count(stat::MISSING, missing);
     crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
     crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    // `VICTORY_CARD_CLASS`: the bytes that changed title memory, by class.
+    if dwords > 0 && crate::cardclass::census() {
+        let first = parts.first().map_or(0, |p| p.0);
+        crate::cardclass::moved_part(crate::cardclass::LANDED, title + first, end.saturating_sub(first), dwords * 4);
+    }
     dwords * 4
 }
 

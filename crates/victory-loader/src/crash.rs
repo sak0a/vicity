@@ -692,13 +692,26 @@ pub(crate) fn unwind_into(
     frames: &mut Vec<u64>,
     checks: bool,
 ) {
+    unwind_into_capped(context, low, high, frames, checks, MAX_FRAMES);
+}
+
+/// [`unwind_into`] pushing no more than `most` frames (the caller makes room
+/// for them first, for the same reason).
+pub(crate) fn unwind_into_capped(
+    context: CONTEXT,
+    low: usize,
+    high: usize,
+    frames: &mut Vec<u64>,
+    checks: bool,
+    most: usize,
+) {
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
     // the stack can land 8 bytes off and fault (seen in a debug build).
     let mut aligned = Aligned16(context);
     let context = &mut aligned.0;
     frames.push(context.Rip);
-    while frames.len() < MAX_FRAMES {
+    while frames.len() < most {
         // Stop where reading the stack would fault inside this handler.
         let rsp = context.Rsp as usize;
         if rsp < low || rsp.checked_add(8).is_none_or(|end| end > high) {

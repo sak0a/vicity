@@ -921,6 +921,22 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     buffer
 }
 
+/// A buffer in the card's memory for a window of streamed geometry at
+/// `start`, `len` bytes (`crate::geomcard`, `VICTORY_GEOMETRY_ON_CARD=1`),
+/// counted as a window's on the card.
+fn geometry_card_for(start: u64, len: u64) -> Option<ID3D12Resource> {
+    if !crate::geomcard::on() || !cards() {
+        return None;
+    }
+    let host = host()?;
+    if !host.card_ready() {
+        return None;
+    }
+    let buffer = crate::geomcard::card_side(start, len, host.video_memory(), || host.uav_buffer(len))?;
+    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    Some(buffer)
+}
+
 /// What went up, by send: its number, and the offsets, in order and joined
 /// (a refresh sends thousands of runs of a few words).
 #[derive(Default)]
@@ -4528,6 +4544,10 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     // slots `keeping` holds their lock until the write below is done.
     let keeping = crate::bvh_sizes::keep_answers(at, title, merged);
     let merged = keeping.bytes().unwrap_or(merged);
+    // `VICTORY_CARD_CLASS`: the bytes that change title memory, by class.
+    if crate::cardclass::census() {
+        crate::cardclass::moved_part(crate::cardclass::LANDED, at, title.len(), crate::cardclass::changed_bytes(title, merged));
+    }
     let _write_guard = crate::watch::our_write_guard(at, title.len());
     crate::watch::landing(at, title.len());
     if !exact_back() {
@@ -6347,6 +6367,8 @@ impl Shadow {
         // `crate::cardowns` and `crate::cardall` (off by default): the listed
         // title ranges, and the ranges the general rule leaves to the card,
         // stay on the card; the rest of the range is declared as ever.
+        // (`crate::cardclass` with `VICTORY_CARD_CLASS=1` drives the general
+        // rule: only the title's card-owned buffers are left on the card.)
         if self.card.is_some() && (crate::cardowns::on() || crate::cardall::on()) {
             // (Declared in this list before: what of it was to be declared
             // is, and declaring it again adds nothing.)
@@ -6643,6 +6665,7 @@ impl Shadow {
     fn compared(&self, from: usize, to: usize) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackCompared, (to - from) as u64);
+        crate::cardclass::moved(crate::cardclass::COMPARED_CPU, self.start as usize + from, to.saturating_sub(from));
         let (bytes, ranges) = if self.window { (2, 5) } else { (3, 6) };
         BACK_CLASS[bytes].fetch_add((to - from) as u64, Ordering::Relaxed);
         BACK_CLASS[ranges].fetch_add(1, Ordering::Relaxed);
@@ -7175,6 +7198,11 @@ impl Shadow {
         };
         let walk_began = walked.then(std::time::Instant::now);
         let copied = self.update_walked(address, len);
+        // `VICTORY_CARD_CLASS`: the bytes copied, by the classes of the range.
+        if copied > 0 && crate::cardclass::census() {
+            let (from, to) = (address.max(self.start as usize), (address + len).min((self.start + self.len) as usize));
+            crate::cardclass::moved_part(crate::cardclass::COPIES, from, to.saturating_sub(from), copied as u64);
+        }
         if let Some(began) = walk_began {
             SOFT_WALK[4].fetch_add(1, Ordering::Relaxed);
             SOFT_WALK[7].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -9195,6 +9223,7 @@ impl Shadow {
         }
         let _mark = crate::landreads::mark(crate::landreads::Who::Landing);
         crate::landreads::fetched_landed(self, gpu.len() as u64, 0);
+        crate::cardclass::moved(crate::cardclass::FETCHED, start + at, gpu.len());
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
@@ -9263,6 +9292,7 @@ impl Shadow {
         }
         let _mark = crate::landreads::mark(crate::landreads::Who::Landing);
         crate::landreads::fetched_landed(self, gpu.len() as u64, 0);
+        crate::cardclass::moved(crate::cardclass::FETCHED, start + at, gpu.len());
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: inside the mapping (checked above). The offsets are in a
         // range declared and not done with, which no refresh writes; what
@@ -9424,6 +9454,7 @@ impl Shadow {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
+            crate::cardclass::moved(crate::cardclass::FETCHED, self.start as usize + lo, hi - lo);
             let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
             let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
             // SAFETY: inside the mapping (checked above), in a range
@@ -10433,6 +10464,19 @@ pub(crate) fn copies_changed() -> u64 {
         .wrapping_add(SCOPED_CHANGES.load(Ordering::SeqCst))
 }
 
+/// The three counts [`copies_changed`] adds, each on its own:
+/// [`BUFFERS_CHANGED`], [`LOOSE_CHANGED`], [`SCOPED_CHANGES`]. They count
+/// every increment of theirs, so the bind census (`crate::census`) tells
+/// how often each moved by the difference between two lines, with nothing
+/// counted where they move.
+pub(crate) fn copies_counts() -> [u64; 3] {
+    [
+        BUFFERS_CHANGED.load(Ordering::Relaxed),
+        LOOSE_CHANGED.load(Ordering::Relaxed),
+        SCOPED_CHANGES.load(Ordering::Relaxed),
+    ]
+}
+
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 4096;
 
@@ -10908,6 +10952,19 @@ pub(crate) fn others_over(copy: &Arc<Shadow>, from: u64, to: u64) -> bool {
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+}
+
+/// The title buffer [`peek`] looks in for `[address, address + len)`: its
+/// first byte, its bytes, and whether it is title memory in place now
+/// (`crate::inplace::copied_into`).
+pub(crate) fn buffer_at(address: u64, len: u64) -> Option<(u64, u64, bool)> {
+    let end = address.checked_add(len.max(1))?;
+    buffers_read()
+        .range(..=(address, usize::MAX))
+        .rev()
+        .take(64)
+        .find(|(_, e)| e.end >= end)
+        .map(|(k, e)| (k.0, e.end - k.0, e.shadow.as_ref().is_some_and(|s| s.place.is_some())))
 }
 
 /// [`find`], with `f` given the copy instead of a new reference to it: on a
@@ -12279,7 +12336,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 let side_made = if cards() && card_side_plain() { None } else { Some(shared()?) };
                 // With room for windows on the card (`window_card_most`): shaders get a
                 // buffer there, and the one just made is the CPU's side.
-                let (buffer, data, card) = match window_card_for(len) {
+                let (buffer, data, card) = match window_card_for(len).or_else(|| geometry_card_for(start, len)) {
                     Some(on_card) => {
                         crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
                         let (staging, plain, data) = match side_made {
@@ -12376,6 +12433,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     if winner.card.is_some() {
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&winner));
+        crate::geomcard::made(&winner);
     }
     if ahead {
         // The range the refresh of this ask would take: what it names, or,

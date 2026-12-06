@@ -38,7 +38,7 @@ use victory_hle::modules::gameinput::controls::{self as ctl, BINDINGS, Controls}
 
 use super::checks::{self, Build, Display};
 use super::choices::{
-    CAPS, Choices, INPLACE_MODES, OUTPUTS, PADS, PREPARES, PROFILES, RT_MODES, SCRIPT_THREADS, THREAD_PROFILES, extra,
+    CAPS, Choices, INPLACE_MODES, OUTPUTS, PADS, PREPARES, PROFILES, RT_MODES, SCRIPT_THREADS, STATS_MODES, THREAD_PROFILES, extra,
     logical_cpus, one_line, threads_for,
 };
 use super::presets::{self, Preset};
@@ -164,6 +164,9 @@ enum What {
     RayTracing,
     Borderless,
     Console,
+    /// The in-game stats: off, the fps counter, the detailed stats or the
+    /// stats panel.
+    Stats,
     // Controls tab: a row of `CONTROL_ROWS`, and the mouse
     Bind(u8),
     // PS5 PAD tab: a row of `PS_ROWS`, and the pad effects
@@ -391,7 +394,7 @@ const fn bind_row(i: usize) -> Widget {
     Widget { what: What::Bind(i as u8), scope: Scope::Tab(Tab::Controls), kind: Kind::Bind, label: CONTROL_ROWS[i].action, help, at: [x, y, 336, 32] }
 }
 
-const WIDGETS: [Widget; 99] = [
+const WIDGETS: [Widget; 100] = [
     // --- Global top bar ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "The preset, what will run, the checks before a start and the last run.", at: [214, 12, 84, 28] },
     Widget { what: What::TabPicture, scope: Scope::Global, kind: Kind::Tab, label: "PICTURE", help: "Upscaling, frame generation, frame cap, ray tracing and display.", at: [300, 12, 100, 28] },
@@ -406,7 +409,7 @@ const WIDGETS: [Widget; 99] = [
     summary(0, "BUILD", "The runtime build that runs the game and prepares its shaders. Click to choose another (Advanced)."),
     summary(1, "RAY TRACING", "Off, the game's own on the processor, or the card's hardware ray tracing. Click to change it (Picture)."),
     summary(2, "PICTURE", "Upscaler, its output size and frame generation. Click to change them (Picture)."),
-    summary(3, "FRAME RATE", "The game's frame cap, the console it believes it runs on, and the window. Click to change them (Picture)."),
+    summary(3, "FRAME RATE", "The game's frame cap, the console it believes it runs on, the window and the in-game stats. Click to change them (Picture)."),
     summary(4, "BEFORE START", "What is done before the game starts, with the same build and settings (Game & Tools)."),
     summary(5, "TEST SETUP", "Input recording, the measurement scripts' coordination folder and the display check (Advanced)."),
     summary(6, "RENDERER", "The renderer switches and the extra settings typed in (Advanced); the PlayStation pad effects (PS5 PAD tab)."),
@@ -422,6 +425,7 @@ const WIDGETS: [Widget; 99] = [
     row(What::RayTracing, Tab::Picture, Kind::Step, "Ray tracing", 376, "The game's own ray-traced light built on the processor (about a third slower), or on the card's ray tracing hardware with the memory switches measured with it (as play-mission.ps1 -Rt hw)."),
     row(What::Borderless, Tab::Picture, Kind::Switch, "Borderless full screen", 416, "The picture over the whole screen, without a window frame."),
     row(What::Console, Tab::Picture, Kind::Step, "Console", 456, "The console the game believes it runs on: it picks its resolution and memory by it."),
+    row(What::Stats, Tab::Picture, Kind::Step, "In-game stats", 496, "A small fps counter, the detailed stats (slow frames, memory) or the full stats panel in the top left corner; F3 cycles them while playing."),
     // --- Controls tab ---
     bind_row(0),
     bind_row(1),
@@ -696,6 +700,7 @@ fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
         What::Inplace => fixed(&INPLACE_MODES, usize::from(c.inplace.min(2))),
         What::Pad => fixed(&PADS.map(|(_, name)| name), usize::from(c.pad).min(PADS.len() - 1)),
         What::RayTracing => fixed(&RT_MODES.map(|(_, name)| name), usize::from(c.rt).min(RT_MODES.len() - 1)),
+        What::Stats => fixed(&STATS_MODES.map(|(_, name)| name), usize::from(c.stats).min(STATS_MODES.len() - 1)),
         What::Prepare => fixed(&PREPARES.map(|(_, name)| name), usize::from(c.prepare).min(PREPARES.len() - 1)),
         What::Threads => {
             let cpus = logical_cpus();
@@ -740,6 +745,7 @@ fn choose(what: What, at: usize, c: &mut Choices) {
         What::Inplace => c.inplace = at.min(2) as u8,
         What::Pad => c.pad = at.min(PADS.len() - 1) as u8,
         What::RayTracing => c.rt = at.min(RT_MODES.len() - 1) as u8,
+        What::Stats => c.stats = at.min(STATS_MODES.len() - 1) as u8,
         What::Prepare => c.prepare = at.min(PREPARES.len() - 1) as u8,
         What::Threads => c.threads = at.min(THREAD_PROFILES.len() - 1),
         What::Cap => {
@@ -858,8 +864,14 @@ fn summary_lines(s: &State) -> [String; 7] {
     let (caps, at) = values(What::Cap, c);
     let cap = caps.get(at).cloned().unwrap_or_default();
     let shown = if fsr_on && c.framegen { format!(" (about twice shown)") } else { String::new() };
+    let stats = match c.stats {
+        1 => "  \u{00b7}  fps counter",
+        2 => "  \u{00b7}  detailed stats",
+        3 => "  \u{00b7}  stats panel",
+        _ => "",
+    };
     let rate = format!(
-        "{cap}{shown}  \u{00b7}  {}  \u{00b7}  {}",
+        "{cap}{shown}  \u{00b7}  {}  \u{00b7}  {}{stats}",
         if c.series_s { "Series S" } else { "Series X" },
         if c.borderless { "borderless" } else { "window" }
     );
@@ -1496,6 +1508,16 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
                 let budget = if s.choices.blas_mb.trim().is_empty() { "The runtime's own".to_owned() } else { format!("{} MB", s.choices.blas_mb.trim()) };
                 meta.push(("GEOMETRY BUDGET", budget, SUBTEXT));
             }
+        }
+        What::Stats => {
+            let (sets, col) = match s.choices.stats {
+                3 => ("VICTORY_PANEL=1", TEAL),
+                2 => ("VICTORY_HUD=detail", TEAL),
+                1 => ("VICTORY_FPS_COUNTER=1", TEAL),
+                _ => ("Nothing", DIM),
+            };
+            meta.push(("SETS", sets.into(), col));
+            meta.push(("IN GAME", "F3: off, counter, detail, panel".into(), SUBTEXT));
         }
         What::SkipIntro => {
             meta.push(("SCOPE", "Startup intro only (4K)".into(), TEAL));
@@ -3890,6 +3912,7 @@ mod tests {
             What::Threads,
             What::Pad,
             What::RayTracing,
+            What::Stats,
             What::Prepare,
         ] {
             let all = values(what, &c).0.len();
@@ -3921,6 +3944,7 @@ mod tests {
         let lines = summary_lines(&s);
         assert!(lines[1].starts_with("Hardware"), "{}", lines[1]);
         assert!(lines[3].starts_with("60 fps"), "{}", lines[3]);
+        assert!(!lines[3].contains("stats") && !lines[3].contains("counter"), "{}", lines[3]);
         assert!(lines[4].starts_with("Warm the pipelines used"), "{}", lines[4]);
         assert!(lines[5].contains(r"inputs recorded to D:\r"), "{}", lines[5]);
         assert_eq!(s.preset().unwrap().unknown, ["bogus"]);

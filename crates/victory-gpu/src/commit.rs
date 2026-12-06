@@ -80,13 +80,45 @@ static LOW_NOW: AtomicBool = AtomicBool::new(false);
 
 /// The commit left, in bytes, from Windows.
 fn commit_left() -> Option<u64> {
+    memory_left().map(|[commit, _]| commit)
+}
+
+/// The commit left and the physical memory available, in bytes.
+fn memory_left() -> Option<[u64; 2]> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
-    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullAvailPageFile)
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some([m.ullAvailPageFile, m.ullAvailPhys])
 }
+
+/// `VICTORY_RAM_LOW_MB=<mb>` (off unless set; 256 or more): while the PC
+/// has less physical memory available than this, the caches keep less as
+/// under [`LOW`] commit (staging blocks, spare scratch chunks and batch
+/// buffers, which are PC memory; empty texture blocks and idle host
+/// textures, which are the card's). The valve itself stays the commit's.
+/// The walking run had 0.4-0.6 GB available at its worst with 30 GB in use.
+fn ram_low_line() -> Option<u64> {
+    static BYTES: OnceLock<Option<u64>> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mb = std::env::var("VICTORY_RAM_LOW_MB").ok()?.trim().parse::<u64>().ok().filter(|&mb| mb >= 256)?;
+        tracing::info!(
+            "memory: under {mb} MB of physical memory available the caches keep less, as under {} MB of commit left (VICTORY_RAM_LOW_MB)",
+            low_line() / MIB
+        );
+        Some(mb * MIB)
+    })
+}
+
+/// Whether the caches keep less: under the commit's low line, or under
+/// the RAM's (`ram`: [`ram_low_line`], if set).
+fn keep_less(commit_left: u64, low: u64, available: u64, ram: Option<u64>) -> bool {
+    commit_left < low || ram.is_some_and(|line| available < line)
+}
+
+/// Samples taken, and those under [`ram_low_line`].
+static RAM_LOW_SAMPLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether the valve is engaged after a sample of `left` bytes, it having
 /// been `was`: under `floor`, and until `floor` + [`AGAIN`].
@@ -104,11 +136,18 @@ pub(crate) fn sample() {
     if !on() {
         return;
     }
-    let Some(left) = commit_left() else {
+    let Some([left, available]) = memory_left() else {
         return;
     };
     HEADROOM.store(left, Relaxed);
-    LOW_NOW.store(left < low_line(), Relaxed);
+    let ram = ram_low_line();
+    if ram.is_some() {
+        RAM_LOW_SAMPLES[0].fetch_add(1, Relaxed);
+        if ram.is_some_and(|line| available < line) {
+            RAM_LOW_SAMPLES[1].fetch_add(1, Relaxed);
+        }
+    }
+    LOW_NOW.store(keep_less(left, low_line(), available, ram), Relaxed);
     let was = PRESSED.load(Relaxed);
     let now = next_pressed(was, left, floor());
     if now != was {
@@ -257,13 +296,59 @@ pub(crate) fn process_line() {
         return;
     };
     let left = commit_left().unwrap_or(0);
+    let card = crate::host::host().and_then(|h| h.video_memory()).map_or(0, |m| m[1]);
+    let ram_low = match ram_low_line() {
+        Some(line) => format!(
+            "; under {} MB of physical memory available (VICTORY_RAM_LOW_MB) at {} of {} samples",
+            line / MIB,
+            RAM_LOW_SAMPLES[1].load(Relaxed),
+            RAM_LOW_SAMPLES[0].load(Relaxed)
+        ),
+        None => String::new(),
+    };
     tracing::info!(
-        "process memory: private commit {} MB, working set {} MB (peak {} MB), system commit left {} MB",
+        "process memory: private commit {} MB, working set {} MB (peak {} MB), system commit left {} MB; {}{ram_low}",
         private / MIB,
         working / MIB,
         peak / MIB,
-        left / MIB
+        left / MIB,
+        split_words(working, private, card, process_split())
     );
+}
+
+/// Of the working set, the private part, and the shared commit (sections:
+/// the title's page pool and its other physical pages), in bytes; Windows
+/// 10 1809 and later.
+fn process_split() -> Option<[u64; 2]> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS_EX2 { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure the call knows by its
+    // size (it starts as `PROCESS_MEMORY_COUNTERS`).
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(), c.cb) } != 0;
+    ok.then_some([c.PrivateWorkingSetSize as u64, c.SharedCommitUsage])
+}
+
+/// The process line's second half: what of the working set is private and
+/// shareable, the shared commit, and how much of the private commit is the
+/// card's own memory (`card`: in use by the system's count), which this
+/// driver charges to it (the module's header): commit less that is what the
+/// PC's memory and page file carry for us.
+fn split_words(working: u64, private: u64, card: u64, split: Option<[u64; 2]>) -> String {
+    let card_part = format!(
+        "of the private commit the card's own memory {} MB, the rest {} MB",
+        card / MIB,
+        private.saturating_sub(card) / MIB
+    );
+    match split {
+        Some([private_ws, shared_commit]) => format!(
+            "working set private {} MB, shareable {} MB (the title's page pool and other sections); shared commit {} MB; {card_part}",
+            private_ws / MIB,
+            working.saturating_sub(private_ws) / MIB,
+            shared_commit / MIB
+        ),
+        None => card_part,
+    }
 }
 
 /// For the memory line: the commit left, the lines, and what the valve did.
@@ -289,6 +374,30 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    /// The caches keep less under the commit's low line, and under the RAM's
+    /// only where it is set.
+    #[test]
+    fn the_caches_keep_less_under_either_line() {
+        let low = 8 * GIB;
+        assert!(keep_less(7 * GIB, low, 10 * GIB, None));
+        assert!(!keep_less(25 * GIB, low, GIB / 2, None), "no RAM line set: available memory is not looked at");
+        assert!(keep_less(25 * GIB, low, GIB / 2, Some(2 * GIB)));
+        assert!(!keep_less(25 * GIB, low, 3 * GIB, Some(2 * GIB)));
+    }
+
+    /// The process line's split: the shareable part of the working set is
+    /// what is not private, and the card's part of the commit is taken out.
+    #[test]
+    fn the_process_line_splits_the_working_set_and_the_commit() {
+        let words = split_words(20_878 * MIB, 34_796 * MIB, 12_935 * MIB, Some([14_300 * MIB, 7_100 * MIB]));
+        assert_eq!(
+            words,
+            "working set private 14300 MB, shareable 6578 MB (the title's page pool and other sections); shared commit 7100 MB; \
+             of the private commit the card's own memory 12935 MB, the rest 21861 MB"
+        );
+        assert_eq!(split_words(GIB, GIB, 2 * GIB, None), "of the private commit the card's own memory 2048 MB, the rest 0 MB");
+    }
 
     #[test]
     fn the_valve_engages_under_the_floor_and_lets_go_above_it_with_room() {

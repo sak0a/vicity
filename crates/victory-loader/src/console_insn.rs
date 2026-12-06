@@ -350,6 +350,14 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
     Some(to.min(end))
 }
 
+/// Whether `code`, at the place of an illegal-instruction fault, begins with what a console-only
+/// instruction is replaced by: a jump to a stub (the `clzero` loops, `extrq` / `insertq`), the
+/// two waits' stand-ins ([`wait_patch`]) or the no-operations `clwb` becomes. None of these
+/// raises that fault itself, so a fault found there is one from before they were put there.
+fn replaced_already(code: &[u8]) -> bool {
+    matches!(code, [0xe9, ..] | [0x90, ..] | [0x0f, 0x1f, 0x00, ..] | [0xf3, 0x90, ..])
+}
+
 /// An illegal instruction at `ctx.Rip`: a console-only one is emulated and stepped over
 /// (`CONTINUE_EXECUTION`); anything else returns 0 (the crash report and the title's handlers
 /// see it).
@@ -378,7 +386,15 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode::decode(code) else {
+        // Two threads met at one place: the other one's fault replaced the instruction (in one
+        // store, [`patch`]) after this thread had faulted on it and before it got here. What
+        // stands there now is ours and runs on this CPU: the thread goes back to it. Taken for
+        // another fault, this ended the run twice in some fifty starts while a world loaded
+        // (`0xc000001d` at the place of an `insertq` replaced a second before, the bytes there
+        // already the jump to its stub; 2026-11-30).
+        return if replaced_already(code) { CONTINUE_EXECUTION } else { 0 };
+    };
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
         && !seen.contains(&std::mem::discriminant(&what))
@@ -538,6 +554,20 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fault_at_a_place_replaced_meanwhile_is_told_from_another() {
+        // The jump to a stub, the waits' stand-ins, clwb's no-operations.
+        assert!(replaced_already(&[0xe9, 0x2a, 0xea, 0x9c, 0xfa, 0x90]));
+        assert!(replaced_already(&wait_patch(ConsoleOnly::Monitorx).unwrap()));
+        assert!(replaced_already(&wait_patch(ConsoleOnly::Mwaitx).unwrap()));
+        assert!(replaced_already(&[0x90, 0x90, 0x90]));
+        // The instructions themselves, and anything else, are not.
+        assert!(!replaced_already(&[0x0f, 0x01, 0xfa]));
+        assert!(!replaced_already(&[0x0f, 0x0b]));
+        assert!(!replaced_already(&[0xf3, 0x0f, 0x1e, 0xfa]));
+        assert!(!replaced_already(&[]));
+    }
 
     #[test]
     fn wait_instructions_are_replaced_inside_sixteen_aligned_bytes() {

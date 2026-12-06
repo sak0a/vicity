@@ -576,9 +576,15 @@ impl Recording {
                 self.began.store(micros_now(), Relaxed);
             }
             let waited = WAITED.get();
+            // (The bind census, `VICTORY_BIND_CENSUS=1`: the chunk's whole
+            // time, every chunk, the denominator of its shares.)
+            let census = crate::census::on().then(crate::census::ticks);
             let translating = crate::stages::open("translating list calls");
             let (calls, closed, work) = translate(back, &chunk, || self.abandoned.load(Acquire));
             drop(translating);
+            if let Some(began) = census {
+                crate::census::chunk_done(began);
+            }
             self.work.fetch_add(work, Relaxed);
             self.waited.fetch_add(WAITED.get().saturating_sub(waited), Relaxed);
             let us = began.elapsed().as_micros() as u64;
@@ -797,6 +803,14 @@ pub(crate) fn line(frames: f64) {
         crate::bigalloc::KEPT_COUNTS[2].load(Relaxed),
         crate::bigalloc::KEPT_COUNTS[3].load(Relaxed)
     );
+    // (After the line above: its memo part takes the tables' counts this
+    // one reports too.)
+    if crate::census::on() {
+        tracing::info!("{}", crate::census::line(frames, crate::draw::census_tables()));
+    } else if crate::draw::round26_audit() || crate::draw::round27_audit() || crate::draw::round28_audit() {
+        // (Round 26's and 27's audits count with the census off.)
+        tracing::info!("{}", crate::census::r26_line(frames));
+    }
 }
 
 #[inline]
@@ -1235,6 +1249,11 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
                 super::reset(list, allocator, w[0] as This);
             }
             CLOSE => {
+                // (Round 27, `VICTORY_SLOT_DEFER=1`: the slots this list's
+                // tables left for later are made before it is closed.)
+                if crate::draw::slot_defer() {
+                    slot_drain(list, crate::draw::SlotDrain::Close);
+                }
                 super::close(list);
                 closed = true;
             }
@@ -1309,7 +1328,20 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
             _ => {}
         }
     }
+    // Round 27 (`VICTORY_SLOT_DEFER=1`): no slot left for later outlives
+    // its chunk: the list's next chunk may go to another thread, whose cache
+    // of made views does not hold them, and the list may be submitted.
+    if crate::draw::slot_defer() {
+        slot_drain(list, crate::draw::SlotDrain::Chunk);
+    }
     (calls, closed, work)
+}
+
+/// Round 27: the slots list `list`'s tables left for later made now
+/// (`crate::draw::State::slot_drain`), on this thread, whose cache of made
+/// views holds them.
+fn slot_drain(list: This, at: crate::draw::SlotDrain) {
+    super::with_state(list, |_, state| state.slot_drain(at));
 }
 
 /// The calls that draw or dispatch ([`translate`]'s count of them).

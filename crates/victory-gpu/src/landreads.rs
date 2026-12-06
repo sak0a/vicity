@@ -73,7 +73,12 @@ pub(crate) fn parse_switch(value: Option<&str>) -> Option<u32> {
 
 fn pages_asked() -> Option<u32> {
     static PAGES: OnceLock<Option<u32>> = OnceLock::new();
-    *PAGES.get_or_init(|| parse_switch(std::env::var("VICTORY_LAND_READS").ok().as_deref()))
+    // (`VICTORY_CARD_CLASS=audit` or `1` asks for it too, as `=1` unless
+    // the switch says more.)
+    *PAGES.get_or_init(|| {
+        parse_switch(std::env::var("VICTORY_LAND_READS").ok().as_deref())
+            .or_else(|| crate::cardclass::audits().then_some(DEFAULT_PAGES))
+    })
 }
 
 /// See the file.
@@ -125,6 +130,10 @@ pub(crate) enum Who {
     /// (`crate::cardall::kernel_access`): never seen by a guard, which it
     /// takes off without a fault, its own access failing.
     Kernel = 6,
+    /// The title's own `memcpy` or `memmove`, bound to ours
+    /// (`crate::port_descriptors`, renderer port 2): a read of the title's,
+    /// placed at the title's call of it (its return address).
+    TitleCopy = 7,
 }
 
 impl Who {
@@ -136,6 +145,7 @@ impl Who {
             4 => Who::Title,
             5 => Who::Library,
             6 => Who::Kernel,
+            7 => Who::TitleCopy,
             _ => return None,
         })
     }
@@ -148,7 +158,14 @@ impl Who {
             Who::Title => "the title's code",
             Who::Library => "a library's code",
             Who::Kernel => "the kernel, for the title (a file, DirectStorage, a socket)",
+            Who::TitleCopy => "the title's memcpy or memmove (ours, renderer port 2), at the title's call of it",
         }
+    }
+
+    /// Whether the title made the access (its code, a library's routine it
+    /// called, its copy bound to ours).
+    pub(crate) fn titles(self) -> bool {
+        matches!(self, Who::Title | Who::Library | Who::TitleCopy)
     }
 }
 
@@ -218,6 +235,12 @@ pub(crate) fn title_image(base: usize) {
     TITLE_IMAGE[0].store(base, Relaxed);
 }
 
+/// `at` as an offset in the title's main image, if it lies there.
+pub(crate) fn title_offset(at: usize) -> Option<usize> {
+    let base = TITLE_IMAGE[0].load(Relaxed);
+    (base != 0 && (base..TITLE_IMAGE[1].load(Relaxed)).contains(&at)).then(|| at - base)
+}
+
 /// `SizeOfImage` of the PE image at `base`.
 ///
 /// # Safety
@@ -260,7 +283,7 @@ fn classify(rip: usize, rsp: usize) -> (Who, usize) {
             // The title's `memcpy` and `memmove` bound to ours
             // (`crate::port_descriptors::import`): its own copy.
             if crate::port_descriptors::wraps(pc) {
-                return Some(Who::Title);
+                return Some(Who::TitleCopy);
             }
             return Some(Who::Ours);
         }
@@ -268,6 +291,14 @@ fn classify(rip: usize, rsp: usize) -> (Who, usize) {
         (a != 0 && (a..b).contains(&pc)).then_some(Who::Title)
     };
     if let Some(who) = of(rip) {
+        // The title's copy bound to ours: where the title called it (the
+        // first return address in the title's image above the instruction;
+        // the copy has unwind data of ours).
+        if who == Who::TitleCopy {
+            let title = (TITLE_IMAGE[0].load(Relaxed), TITLE_IMAGE[1].load(Relaxed));
+            let caller = chain(rip).into_iter().find(|&f| title.0 != 0 && (title.0..title.1).contains(&f));
+            return (who, caller.unwrap_or(rip));
+        }
         return (who, rip);
     }
     // A routine of a library (a copy): what called it, if the return address
@@ -784,6 +815,26 @@ pub(crate) fn fault(at: usize, write: bool, rip: usize, rsp: usize) -> bool {
     if !ACTIVE.load(Relaxed) {
         return false;
     }
+    let began = std::time::Instant::now();
+    let ours = fault_ours(at, write, rip, rsp);
+    if ours {
+        FAULT_COST[0].fetch_add(1, Relaxed);
+        FAULT_COST[1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    }
+    ours
+}
+
+/// Guard faults of ours handled, nanoseconds in [`fault`] (waits for the
+/// card's bytes included), guards set (changes of protection to a guard).
+static FAULT_COST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`FAULT_COST`], taken (`crate::cardclass`'s line of the rule).
+pub(crate) fn fault_cost() -> (u64, u64, u64) {
+    (FAULT_COST[0].swap(0, Relaxed), FAULT_COST[1].swap(0, Relaxed), FAULT_COST[2].swap(0, Relaxed))
+}
+
+/// [`fault`]'s work.
+fn fault_ours(at: usize, write: bool, rip: usize, rsp: usize) -> bool {
     let page = at & !(PAGE - 1);
     let (who, site) = classify(rip, rsp);
     // SAFETY: no preconditions.
@@ -803,7 +854,7 @@ pub(crate) fn fault(at: usize, write: bool, rip: usize, rsp: usize) -> bool {
     // by the title's code (or a library's): the card's bytes come into title
     // memory before the read is made again (waited for here, a while at
     // most). Not for code of ours, which may hold what the fetch needs.
-    if ours && !write && !holding && matches!(who, Who::Title | Who::Library) {
+    if ours && !write && !holding && who.titles() {
         crate::cardall::read_fault(page, who, tid, site);
     }
     ours
@@ -858,6 +909,7 @@ impl Book {
 fn guard(at: usize, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READWRITE, VirtualProtect};
     let mut old = 0;
+    FAULT_COST[2].fetch_add(1, Relaxed);
     // SAFETY: a protection change of title memory; a range not committed
     // is refused.
     if unsafe { VirtualProtect(at as *const _, len, PAGE_READWRITE | PAGE_GUARD, &mut old) } == 0 {
@@ -934,6 +986,7 @@ pub(crate) fn landed_pages(copy: &crate::shadow::Shadow, pages: &[(usize, u32)])
     if arm.is_empty() {
         return;
     }
+    crate::cardclass::armed(&arm);
     ACTIVE.store(true, Relaxed);
     let refused: Vec<usize> = arm.into_iter().filter(|&p| crate::watch::guarded(p, p + PAGE) || !guard(p, PAGE)).collect();
     if !refused.is_empty() {
@@ -1576,13 +1629,13 @@ fn frame_now() -> Vec<Event> {
         let rescan: Vec<(usize, usize)> =
             if frame.is_multiple_of(RESCAN_FRAMES) { b.guarded.iter().map(|g| (g.from, g.to)).collect() } else { Vec::new() };
         // The samples' touches into their copies' lines.
-        for e in events.iter().filter(|e| e.copy != 0 && matches!(e.who, Who::Title | Who::Library) && !e.write) {
+        for e in events.iter().filter(|e| e.copy != 0 && e.who.titles() && !e.write) {
             if let Some(t) = b.tallies.get_mut(&e.copy) {
                 t.pages.insert(e.page);
             }
         }
         // Where code of ours touched samples first, and the title read them.
-        for e in events.iter().filter(|e| e.copy != 0 && (e.who == Who::Ours || !e.write && matches!(e.who, Who::Title | Who::Library))) {
+        for e in events.iter().filter(|e| e.copy != 0 && (e.who == Who::Ours || !e.write && e.who.titles())) {
             *b.sites.entry((e.who, e.rip, e.chain)).or_default() += 1;
         }
         (events, expire, again, rescan)
@@ -1607,6 +1660,9 @@ fn frame_now() -> Vec<Event> {
     for (from, to) in rescan {
         arm_range(from, to);
     }
+    // `VICTORY_CARD_CLASS` (`audit`, `1`): every touch, by the class of
+    // the buffer touched.
+    crate::cardclass::touched(&events);
     let mut ranges: Vec<Event> = events.into_iter().filter(|e| e.copy == 0).collect();
     ranges.shrink_to_fit();
     ranges
@@ -1687,7 +1743,7 @@ pub(crate) fn log(frames: f64) {
     for (who, what) in [(Who::Ours, "first touched by code of ours"), (Who::Title, "read by the title's CPU")] {
         let mut by: Vec<((usize, [usize; CHAIN]), u64)> = sites
             .iter()
-            .filter(|((w, ..), _)| *w == who || who == Who::Title && *w == Who::Library)
+            .filter(|((w, ..), _)| *w == who || who == Who::Title && w.titles())
             .map(|(&(_, site, chain), &n)| ((site, chain), n))
             .collect();
         if by.is_empty() {

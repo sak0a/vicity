@@ -548,6 +548,10 @@ fn land_now(tiled: &Tiled, _mapping: crate::watch::Reading) {
         drop(ticket_guard);
         return stale();
     }
+    // `VICTORY_CARD_CLASS`: fetched back and put whole (a texture: in no
+    // buffer's record).
+    crate::cardclass::moved(crate::cardclass::FETCHED, at, bytes.len());
+    crate::cardclass::moved(crate::cardclass::LANDED, at, bytes.len());
     crate::host::copy_mapped(at as *mut u8, bytes.as_ptr(), bytes.len(), true);
     drop(ticket_guard);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;

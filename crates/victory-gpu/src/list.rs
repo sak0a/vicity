@@ -2185,6 +2185,9 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    // (Timed 1 in 16 with the bind census on, `VICTORY_BIND_CENSUS=1`.)
+    #[cfg(windows)]
+    let _timed = crate::census::timed(crate::census::T_INDIRECT);
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;

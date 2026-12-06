@@ -141,6 +141,29 @@ pub(crate) fn set(this: This, value: u64) {
         !reached
     });
 }
+/// Moves the fence to `value` only if that is above where it stands, and sets
+/// the events that waited for it; else the value it stands at
+/// (`VICTORY_FRAME_END_FENCE`, `crate::frame_end`: a frame-end value told
+/// early is not taken back by a signal of a lower value landing later).
+pub(crate) fn raise(this: This, value: u64) -> Result<(), u64> {
+    let fence = fence(this);
+    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    let was = fence.value.load(Ordering::Acquire);
+    if was >= value {
+        return Err(was);
+    }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::timeline::told("a fence set", this as usize, value);
+    fence.value.store(value, Ordering::Release);
+    waiters.retain(|&(wanted, event)| {
+        let reached = wanted <= value;
+        if reached {
+            set_event(event);
+        }
+        !reached
+    });
+    Ok(())
+}
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
     set(this, value);
@@ -208,6 +231,22 @@ mod tests {
         assert_eq!(unsafe { *(at as *const u64) }, 5);
         // SAFETY: ours.
         unsafe { CloseHandle(event) };
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    /// `raise` never lowers the fence; `set` does as it is told.
+    #[test]
+    fn a_raise_never_lowers() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        assert_eq!(raise(f, 7), Ok(()));
+        assert_eq!(completed(f), 7);
+        assert_eq!(raise(f, 5), Err(7));
+        assert_eq!(raise(f, 7), Err(7));
+        assert_eq!(completed(f), 7);
+        assert_eq!(raise(f, 9), Ok(()));
+        set(f, 3);
+        assert_eq!(completed(f), 3);
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 

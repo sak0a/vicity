@@ -814,6 +814,109 @@ fn rebuild_check() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REBUILD_CHECK").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_TLAS_REUSE_AUDIT=1` (off by default; a measurement only, nothing
+/// is built otherwise): at each TLAS build, whether it is made of what the
+/// last build of the same TLAS was made of: the same instance count and
+/// flags, the same bytes of the title's instances, and the same BLAS map
+/// ([`HwRtManager::as_map_version`] when the build is recorded; the table
+/// itself is filled at submission). Such a build could keep the structure
+/// built before instead of the remap and the build (roadmap S2, "TLAS
+/// reuse"). Instances in memory shaders are declared to write are counted
+/// apart: their bytes on the CPU are not what the card reads. A line every
+/// five seconds with the hardware RT lines.
+fn tlas_reuse_audit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TLAS_REUSE_AUDIT"))
+}
+
+/// What a TLAS build is made of ([`tlas_reuse_audit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TlasMade {
+    count: u32,
+    flags: i32,
+    /// A hash of the instances' bytes in title memory.
+    instances: u64,
+    /// The BLAS map's version.
+    map: u64,
+}
+
+/// How a TLAS build compares with the last of the same TLAS: (the same
+/// instances, count and flags; and the same BLAS map besides).
+fn tlas_same(last: Option<TlasMade>, now: TlasMade) -> (bool, bool) {
+    let Some(last) = last else {
+        return (false, false);
+    };
+    let instances = last.count == now.count && last.flags == now.flags && last.instances == now.instances;
+    (instances, instances && last.map == now.map)
+}
+
+/// A hash of `bytes`, eight at a time (the instances: 64 bytes each).
+fn words_hash(bytes: &[u8]) -> u64 {
+    let mut h = bytes.len() as u64;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    for &b in chunks.remainder() {
+        h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h
+}
+
+/// Per TLAS (the title's address), its last build ([`tlas_reuse_audit`]).
+static TLAS_LAST: Mutex<Option<std::collections::HashMap<u64, TlasMade>>> = Mutex::new(None);
+
+/// Since the last line ([`tlas_reuse_audit`]): TLAS builds looked at; of them
+/// the same instances as the last build of the same TLAS; the same and the
+/// same BLAS map (could keep the last structure); instances in memory
+/// shaders are declared to write; instances not readable; their instances.
+static TLAS_AUDIT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// [`tlas_reuse_audit`]: the build of the TLAS at `dest` from `count`
+/// instances at `at` (`written`: memory shaders are declared to write).
+fn tlas_audit(dest: u64, at: u64, count: u32, flags: i32, map: u64, written: bool) {
+    TLAS_AUDIT[0].fetch_add(1, Ordering::Relaxed);
+    TLAS_AUDIT[5].fetch_add(u64::from(count), Ordering::Relaxed);
+    if written {
+        TLAS_AUDIT[3].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let Some(bytes) = read_title(at, u64::from(count) * 64) else {
+        TLAS_AUDIT[4].fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let now = TlasMade { count, flags, instances: words_hash(&bytes), map };
+    let last = TLAS_LAST.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(dest, now);
+    let (instances, all) = tlas_same(last, now);
+    if instances {
+        TLAS_AUDIT[1].fetch_add(1, Ordering::Relaxed);
+    }
+    if all {
+        TLAS_AUDIT[2].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The audit's line over `frames` frames ([`tlas_reuse_audit`]).
+fn tlas_audit_line(frames: f64) {
+    if !tlas_reuse_audit() {
+        return;
+    }
+    let [built, same, all, written, unread, instances] = TLAS_AUDIT.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let per = |n: u64| n as f64 / frames.max(1.0);
+    tracing::info!(
+        "hardware RT TLAS reuse audit (VICTORY_TLAS_REUSE_AUDIT=1) per frame: {:.2} TLAS builds of {:.0} instances; the same \
+         instances, count and flags as the last build of the same TLAS {:.2}, and the same BLAS map too {:.2} (could keep \
+         the last structure); instances in memory shaders write {:.2}, not readable {:.2}",
+        per(built),
+        per(instances),
+        per(same),
+        per(all),
+        per(written),
+        per(unread),
+    );
+}
+
 /// The bytes of each end of an input an [`InputMark`] holds.
 const MARK_BYTES: u64 = 64;
 
@@ -3426,6 +3529,7 @@ pub(crate) fn report_line(frames: f64) {
             kind(&mgr.inputs),
         );
     }
+    tlas_audit_line(frames);
     report_lines(frames);
 }
 
@@ -4590,6 +4694,13 @@ impl HwRtManager {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             ..Default::default()
         };
+        // The card's time by pass (`VICTORY_PASS_STAMPS=1`): the wave, its
+        // barrier and its postbuild answers.
+        let _wave = list.pass_ours(if wave.iter().all(|r| r.is_refit) {
+            crate::host::passes::Ours::BlasRefits
+        } else {
+            crate::host::passes::Ours::BlasBuilds
+        });
 
         for r in wave.iter() {
             keep_placed(list, &r.dest_as.buffer);
@@ -5355,6 +5466,10 @@ impl HwRtManager {
             return put_back;
         };
         let started = std::time::Instant::now();
+        // The card's time by pass (`VICTORY_PASS_STAMPS=1`): the inputs'
+        // sanitising and the barriers that wait for it; the waves inside it
+        // stamp their own ([`HwRtManager::emit_blas_wave`]).
+        let _sanitising = list.pass_ours(crate::host::passes::Ours::Sanitise);
         let mut stage: Vec<u8> = Vec::new();
         let mut work = Work::default();
         let mut prepared: Vec<PreparedBlas<'_>> = Vec::with_capacity(builds.len().min(64));
@@ -5981,6 +6096,10 @@ impl HwRtManager {
                 };
                 src_shadow.refresh(list, b.instance_descs_va, ibytes);
                 list.keep(&src_shadow.buffer);
+                if tlas_reuse_audit() {
+                    let map = self.as_map_version.load(Ordering::Acquire);
+                    tlas_audit(b.dest_va, b.instance_descs_va, n, flags.0, map, src_shadow.written());
+                }
                 TLAS_CPU[0].fetch_add(copy_started.elapsed().as_micros() as u64, Ordering::Relaxed);
                 let memory_started = std::time::Instant::now();
                 let src_gpu = src_shadow.gpu(b.instance_descs_va);
@@ -6088,6 +6207,8 @@ impl HwRtManager {
                         }),
                     },
                 };
+                // The card's time by pass (`VICTORY_PASS_STAMPS=1`).
+                let remapping = list.pass_ours(crate::host::passes::Ours::TlasRemap);
                 // SAFETY: open list, live buffers kept on list, the title's binding is set again after it (`bound`).
                 unsafe {
                     list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
@@ -6116,6 +6237,7 @@ impl HwRtManager {
                     )]);
                     host_inst_va = dst_inst_buf.GetGPUVirtualAddress();
                 }
+                drop(remapping);
                 *bound = true;
                 dst_inst_used = Some(dst_inst_buf);
             }
@@ -6186,6 +6308,9 @@ impl HwRtManager {
                 w.instances += u64::from(inputs.NumDescs);
             });
 
+            // The card's time by pass (`VICTORY_PASS_STAMPS=1`): the build,
+            // its barrier, its postbuild answers and the counts' copy.
+            let _building = list.pass_ours(crate::host::passes::Ours::TlasBuilds);
             // SAFETY: open list, live resources kept on list.
             unsafe {
                 list4.BuildRaytracingAccelerationStructure(
@@ -7069,6 +7194,18 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     }
 }
 
+/// For the overlay's detailed stats: the card's memory the structures hold
+/// (their blocks and the buffers of their own, as the blocks line says);
+/// `None` unless hardware RT runs.
+pub(crate) fn structure_bytes() -> Option<u64> {
+    if !requested() {
+        return None;
+    }
+    let blocks = &manager()?.structures;
+    let c = |i: usize| blocks.counts().0[i].load(Ordering::Relaxed);
+    Some(c(5) + c(7))
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -7908,6 +8045,22 @@ mod safe_reads_tests {
             failed += usize::from(tx_problem(&words).is_some());
         }
         assert!(failed > 990, "{failed} of 1000 random transforms fail");
+    }
+
+    #[test]
+    fn a_tlas_build_is_the_same_only_with_its_instances_flags_count_and_map() {
+        let a = TlasMade { count: 100, flags: 1, instances: words_hash(&[7u8; 6400]), map: 3 };
+        assert_eq!(tlas_same(None, a), (false, false));
+        assert_eq!(tlas_same(Some(a), a), (true, true));
+        assert_eq!(tlas_same(Some(a), TlasMade { map: 4, ..a }), (true, false));
+        assert_eq!(tlas_same(Some(a), TlasMade { flags: 0, ..a }), (false, false));
+        assert_eq!(tlas_same(Some(a), TlasMade { count: 99, ..a }), (false, false));
+        let mut moved = [7u8; 6400];
+        moved[64 * 50 + 12] = 8;
+        assert_eq!(tlas_same(Some(a), TlasMade { instances: words_hash(&moved), ..a }), (false, false));
+        // The length is in the hash, and so are bytes past the last word.
+        assert_ne!(words_hash(&[0u8; 8]), words_hash(&[0u8; 16]));
+        assert_ne!(words_hash(&[0, 0, 0, 0, 0, 0, 0, 0, 1]), words_hash(&[0, 0, 0, 0, 0, 0, 0, 0, 2]));
     }
 
     #[test]

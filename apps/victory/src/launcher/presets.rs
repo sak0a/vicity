@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use super::choices::{
-    CAPS, Choices, KEYS, OUTPUTS, PADS, PREPARES, PROFILES, RT_MODES, THREAD_PROFILES, extra, lines,
+    CAPS, Choices, KEYS, OUTPUTS, PADS, PREPARES, PROFILES, RT_MODES, STATS_MODES, THREAD_PROFILES, extra, lines,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +108,7 @@ pub(super) fn items(c: &Choices) -> Vec<(&'static str, String)> {
         ("log", on(c.log)),
         ("skip intro", on(c.skip_intro)),
         ("PlayStation pad effects", PADS.get(usize::from(c.pad)).map_or("?", |(_, n)| *n).to_owned()),
+        ("in-game stats", STATS_MODES.get(usize::from(c.stats)).map_or("?", |(_, n)| *n).to_owned()),
         ("before each start", PREPARES.get(usize::from(c.prepare)).map_or("?", |(_, n)| *n).to_owned()),
         ("record inputs", on(c.record)),
         ("recordings folder", or_default(&c.rec_dir, "the default")),
@@ -168,7 +169,7 @@ mod tests {
     #[test]
     fn a_preset_is_its_keys_over_the_defaults() {
         let dir = tempfile::tempdir().unwrap();
-        let text = "name=Walk with hardware RT\nnote=Walk around.\nrt=hardware\ncap=60\nrecord=1\n\
+        let text = "name=Walk with hardware RT\nnote=Walk around.\nrt=hardware\ncap=60\nrecord=1\nstats=counter\n\
                     rec_dir=D:\\victory-runs\\rec\nsomething_new=1\nfsr_profile=nativeaa\n# a comment=x\n";
         let path = dir.path().join("walk-hw.txt");
         std::fs::write(&path, text).unwrap();
@@ -177,7 +178,7 @@ mod tests {
         assert_eq!(p.note, "Walk around.");
         assert_eq!(p.unknown, ["something_new"]);
         let c = &p.choices;
-        assert_eq!((c.rt, c.cap.as_str(), c.record, c.fsr), (2, "16.667", true, 1));
+        assert_eq!((c.rt, c.cap.as_str(), c.record, c.fsr, c.stats), (2, "16.667", true, 1, 1));
         // What it does not name is the default, not what the launcher has.
         let d = Choices::default();
         assert_eq!((c.framegen, c.fast, c.threads, c.prepare, &c.victory), (d.framegen, d.fast, d.threads, d.prepare, &d.victory));
@@ -200,6 +201,11 @@ mod tests {
         let now = Choices { framegen: true, cap: "16.667".into(), exe: r"C:\elsewhere\game.exe".into(), ..base.clone() };
         assert_eq!(differences(&base, &now), ["frame generation: on (preset: off)", "frame cap: 60 fps (preset: 30 fps)"]);
         assert!(differences(&base, &base).is_empty());
+        let counter = Choices { stats: 1, ..base.clone() };
+        assert_eq!(differences(&base, &counter), ["in-game stats: FPS counter (preset: Off)"]);
+        let detail = Choices { stats: 2, ..base.clone() };
+        assert_eq!(differences(&counter, &detail), ["in-game stats: Detailed stats (preset: FPS counter)"]);
+        assert_eq!(parse("stats=detail\n", Path::new("d.txt")).choices.stats, 2);
     }
 
     #[test]
@@ -214,6 +220,7 @@ mod tests {
             rt: 2,
             record: true,
             prepare: 1,
+            stats: 2,
             extra: "VICTORY_A=1\nVICTORY_B=2".into(),
             ..Choices::default()
         };

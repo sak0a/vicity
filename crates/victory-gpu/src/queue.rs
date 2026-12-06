@@ -416,7 +416,13 @@ pub(crate) fn release_held(all: bool) {
                     // for, if anything was.
                     Held::Signal(fence, value) => {
                         if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                            // (With frame-end spacing, behind any value
+                            // held, in order: `crate::frame_end::pacing`.)
+                            if crate::frame_end::pacing() {
+                                crate::frame_end::set(fence, value);
+                            } else {
+                                crate::fence::set(fence as This, value);
+                            }
                         }
                     }
                 }
@@ -480,6 +486,7 @@ pub(crate) fn behind_line(frames: f64) {
     if behind::on() {
         crate::list::thin::line(frames);
         behind::line(frames);
+        crate::frame_end::line(frames);
     }
 }
 

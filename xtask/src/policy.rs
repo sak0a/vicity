@@ -48,6 +48,18 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "bin/fidelityfx-2.4.0/amd_fidelityfx_framegeneration_dx12.dll",
         "AMD's signed FidelityFX SDK 2.4.0 redistributable (MIT), not from the game: FSR frame generation (owner's decision, 2026-11-28)",
     ),
+    (
+        "apps/victory/assets/logo.png",
+        "the Vicity app icon, our own drawing (scripts/vicity-logo.ps1), not from the game: embedded as the launcher's window icon (owner's request, 2026-12-06)",
+    ),
+    (
+        "apps/victory/assets/logo.ico",
+        "the Vicity app icon at 16 to 256 px, our own drawing (scripts/vicity-logo.ps1), not from the game: for the executables (owner's request, 2026-12-06)",
+    ),
+    (
+        "apps/victory/assets/vicity-logo.svg",
+        "the Vicity app icon's vector source, our own drawing, not from the game (owner's request, 2026-12-06)",
+    ),
 ];
 
 /// Signatures of formats that must never be committed.

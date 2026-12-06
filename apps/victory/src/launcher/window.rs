@@ -1,10 +1,12 @@
-//! The launcher's window, drawn by us (GDI+ for artwork, translucent dusk-plum
-//! layers, and vector shapes; GDI for ClearType text). Styled after GTA VI's
-//! native Settings & Pause UI over the Vice City waterfront illustration,
-//! with a persistent bottom dock (status on the left, Start on the right).
+//! The launcher's window, drawn by us (GDI+ for shapes and the picture, GDI
+//! for ClearType text) in Vicity's own look: a night-dark ground over the
+//! waterfront picture, quiet cards, one sunset accent (coral to orange) for
+//! what is chosen and what starts, and short motion (the tab underline
+//! slides, the page fades in, hovers fade, switches slide). A dock along
+//! the bottom holds the status on the left and Start on the right.
 //! Its first tab, Play, is what most starts need: the preset with its note,
 //! what will run, the checks before a start and the last run; Picture,
-//! Controls, Game & Tools and Advanced hold the rest.
+//! Controls, PS5 Pad, Game & Tools and Advanced hold the rest.
 
 use std::ffi::c_void;
 use std::path::Path;
@@ -74,37 +76,45 @@ const BOTTOM_H: i32 = HEIGHT - BOTTOM_Y;
 /// The left edge of the right-hand column (checks, inspector).
 const RIGHT_X: i32 = 734;
 
-// Embedded Vice City waterfront background and GTA VI-styled ReVIctory emblem.
+// The backdrop (an illustrated waterfront at dusk, under a night scrim) and
+// the Vicity app icon (the window's icon; made by scripts/vicity-logo.ps1).
 const BACKGROUND_BYTES: &[u8] = include_bytes!("../../assets/background.jpg");
 const LOGO_BYTES: &[u8] = include_bytes!("../../assets/logo.png");
 
-// GTA VI dusk violet-plum palette (matched to the in-game F1 overlay & GTA VI menus).
-// 0xRRGGBB for GDI text; 0xAARRGGBB for GDI+ alpha-blended fills & gradients.
-const NIGHT_RGB: u32 = 0x161022;
-const FIELD_RGB: u32 = 0x231736;
-const INK: u32 = 0xf6f2fa;
-const SUBTEXT: u32 = 0xd0c4de;
-const DIM: u32 = 0xb0a2c2;
-const FAINT: u32 = 0x8b7ca1;
-const INK_DARK: u32 = 0x181020;
+// Vicity's palette: violet-black night, quiet greys for text, one sunset
+// accent (coral to orange) for what is chosen and what starts.
+// 0xRRGGBB for GDI text; 0xAARRGGBB for GDI+ fills.
+const NIGHT_RGB: u32 = 0x0e0c13;
+const FIELD_RGB: u32 = 0x1b1824;
+const INK: u32 = 0xf5f3f8;
+const SUBTEXT: u32 = 0xc4bed0;
+const DIM: u32 = 0x9890a8;
+const FAINT: u32 = 0x6f6882;
+const INK_DARK: u32 = 0x14101a;
 
-const ROSE: u32 = 0xf68ab2;
-const ROSE_TOGGLE: u32 = 0xf898b6;
-const ROSE_BRIGHT: u32 = 0xff72a8;
-const ROSE_HOT: u32 = 0xff8bbd;
-const ORANGE: u32 = 0xff9e5c;
-const ORANGE_HOT: u32 = 0xffb77d;
-const TEAL: u32 = 0x44daca;
-const AMBER: u32 = 0xffc660;
-const CLOSE_HOT: u32 = 0xd9385e;
+const ACCENT: u32 = 0xff5c7c;
+const ACCENT_SOFT: u32 = 0xff9bb0;
+const ACCENT_HOT: u32 = 0xff7a93;
+const ORANGE: u32 = 0xff9a3c;
+const ORANGE_HOT: u32 = 0xffb468;
+const GOOD: u32 = 0x5edbab;
+const AMBER: u32 = 0xffbd5c;
+const DANGER: u32 = 0xe5484d;
 
-const TOP_BAR_ARGB: u32 = 0xd8171124;
-const BOTTOM_BAR_ARGB: u32 = 0xe8140d20;
-const SHELL_TOP_ARGB: u32 = 0xe02c1840;
-const SHELL_BOT_ARGB: u32 = 0xde642c60;
-const HAIRLINE_ARGB: u32 = 0x2cffffff;
-const HAIRLINE_SOFT_ARGB: u32 = 0x1effffff;
-const BORDER_CRISP_ARGB: u32 = 0x44ffffff;
+const TOP_BAR_ARGB: u32 = 0x5c08070c;
+const BOTTOM_BAR_ARGB: u32 = 0x9e08070c;
+const CARD_ARGB: u32 = 0x0dffffff;
+const CARD_EDGE_ARGB: u32 = 0x17ffffff;
+const HAIRLINE_ARGB: u32 = 0x17ffffff;
+const HAIRLINE_SOFT_ARGB: u32 = 0x0fffffff;
+/// The corners of cards and rows.
+const RADIUS: i32 = 10;
+
+// Motion: how long the tab underline slides and the page fades in, and how
+// long a hover or a switch's knob takes (ms); the timer of its frames.
+const SLIDE_MS: f32 = 260.0;
+const HOVER_MS: f32 = 140.0;
+const ANIM_TIMER: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
@@ -210,9 +220,9 @@ enum What {
 enum Kind {
     Tab,
     WinBtn,
-    /// A GTA VI flat row with `< Value >` stepping.
+    /// A row with `< Value >` stepping.
     Step,
-    /// A GTA VI flat row with a rose-pink pill switch.
+    /// A row with a switch.
     Switch,
     Button,
     BottomLink,
@@ -396,12 +406,12 @@ const fn bind_row(i: usize) -> Widget {
 
 const WIDGETS: [Widget; 100] = [
     // --- Global top bar ---
-    Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "The preset, what will run, the checks before a start and the last run.", at: [214, 12, 84, 28] },
-    Widget { what: What::TabPicture, scope: Scope::Global, kind: Kind::Tab, label: "PICTURE", help: "Upscaling, frame generation, frame cap, ray tracing and display.", at: [300, 12, 100, 28] },
-    Widget { what: What::TabControls, scope: Scope::Global, kind: Kind::Tab, label: "CONTROLS", help: "Keyboard and mouse: which keys press which button of the game's pad, mouse look and its speed.", at: [402, 12, 108, 28] },
-    Widget { what: What::TabPlayStation, scope: Scope::Global, kind: Kind::Tab, label: "PS5 PAD", help: "A DualSense or DualShock 4: what each button does, and the PS5 build's adaptive triggers, light bar and haptics.", at: [512, 12, 96, 28] },
-    Widget { what: What::TabTools, scope: Scope::Global, kind: Kind::Tab, label: "GAME & TOOLS", help: "Where the game is, what is done before each start, shaders and pipelines, folders.", at: [610, 12, 128, 28] },
-    Widget { what: What::TabAdvanced, scope: Scope::Global, kind: Kind::Tab, label: "ADVANCED", help: "Renderer switches, the runtime build, the test setup, extra settings and saving presets.", at: [740, 12, 108, 28] },
+    Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "Play", help: "The preset, what will run, the checks before a start and the last run.", at: [214, 12, 84, 28] },
+    Widget { what: What::TabPicture, scope: Scope::Global, kind: Kind::Tab, label: "Picture", help: "Upscaling, frame generation, frame cap, ray tracing and display.", at: [300, 12, 100, 28] },
+    Widget { what: What::TabControls, scope: Scope::Global, kind: Kind::Tab, label: "Controls", help: "Keyboard and mouse: which keys press which button of the game's pad, mouse look and its speed.", at: [402, 12, 108, 28] },
+    Widget { what: What::TabPlayStation, scope: Scope::Global, kind: Kind::Tab, label: "PS5 Pad", help: "A DualSense or DualShock 4: what each button does, and the PS5 build's adaptive triggers, light bar and haptics.", at: [512, 12, 96, 28] },
+    Widget { what: What::TabTools, scope: Scope::Global, kind: Kind::Tab, label: "Game & Tools", help: "Where the game is, what is done before each start, shaders and pipelines, folders.", at: [610, 12, 128, 28] },
+    Widget { what: What::TabAdvanced, scope: Scope::Global, kind: Kind::Tab, label: "Advanced", help: "Renderer switches, the runtime build, the test setup, extra settings and saving presets.", at: [740, 12, 108, 28] },
     Widget { what: What::Minimize, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2014}", help: "Minimize launcher.", at: [1068, 12, 34, 28] },
     Widget { what: What::Close, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2715}", help: "Save settings and close launcher.", at: [1106, 12, 34, 28] },
     // --- Play tab ---
@@ -413,8 +423,8 @@ const WIDGETS: [Widget; 100] = [
     summary(4, "BEFORE START", "What is done before the game starts, with the same build and settings (Game & Tools)."),
     summary(5, "TEST SETUP", "Input recording, the measurement scripts' coordination folder and the display check (Advanced)."),
     summary(6, "RENDERER", "The renderer switches and the extra settings typed in (Advanced); the PlayStation pad effects (PS5 PAD tab)."),
-    button(What::OpenLog, Scope::Tab(Tab::Play), "OPEN LOG", [734, 340, 150, 28], "Shows the last run's log in Explorer."),
-    button(What::StartAnyway, Scope::Tab(Tab::Play), "START ANYWAY\u{2026}", [748, 504, 348, 32], "Starts although the display check refused, after one more question. A run presenting across adapters froze this PC once."),
+    button(What::OpenLog, Scope::Tab(Tab::Play), "Open log", [742, 340, 132, 30], "Shows the last run's log in Explorer."),
+    button(What::StartAnyway, Scope::Tab(Tab::Play), "Start anyway\u{2026}", [742, 502, 360, 32], "Starts although the display check refused, after one more question. A run presenting across adapters froze this PC once."),
     // --- Picture tab ---
     row(What::Fsr, Tab::Picture, Kind::Step, "Upscaler", 96, "AMD's PC upscaler in place of the game's own. Lower profiles free up the graphics card, not the processor."),
     row(What::FsrVersion, Tab::Picture, Kind::Step, "FSR version", 136, "FSR 4 where the graphics card has it, or FSR 3.1. Can also be changed in game (F1)."),
@@ -448,7 +458,7 @@ const WIDGETS: [Widget; 100] = [
     Widget { what: What::MouseSens, scope: Scope::Tab(Tab::Controls), kind: Kind::Step, label: "Mouse sensitivity", help: "How far a move of the mouse turns the camera. The game's own look sensitivity (its settings) applies on top.", at: [30, 472, 336, 36] },
     Widget { what: What::InvertY, scope: Scope::Tab(Tab::Controls), kind: Kind::Switch, label: "Invert mouse Y", help: "Moving the mouse forward looks down.", at: [382, 472, 190, 36] },
     Widget { what: What::MouseLook, scope: Scope::Tab(Tab::Controls), kind: Kind::Switch, label: "Mouse look", help: "A click in the game's window gives it the mouse to look around with (the cursor hides); Esc, F1 or leaving the window gives it back. Off: the mouse only presses its buttons.", at: [580, 472, 190, 36] },
-    button(What::ResetControls, Scope::Tab(Tab::Controls), "RESET CONTROLS", [786, 472, 336, 36], "Every key and mouse setting back to its default: the game's pad layout on foot, the PC way."),
+    button(What::ResetControls, Scope::Tab(Tab::Controls), "Reset controls", [786, 472, 336, 36], "Every key and mouse setting back to its default: the game's pad layout on foot, the PC way."),
     // --- PS5 PAD tab ---
     ps_row(0),
     ps_row(1),
@@ -471,16 +481,16 @@ const WIDGETS: [Widget; 100] = [
     Widget { what: What::Pad, scope: Scope::Tab(Tab::PlayStation), kind: Kind::Step, label: "Pad effects", help: "DualSense: the PS5 build's adaptive triggers, light bar, haptics (over USB only) and rumble. DualShock 4: its light bar. Off: the pad still works (buttons, sticks, rumble).", at: [30, 472, 470, 36] },
     // --- Game & Tools tab ---
     Widget { what: What::Field(EXE), scope: Scope::Tab(Tab::Tools), kind: Kind::Field, label: "", help: "Where the game is (game_scarlett_master.exe). Found by itself if this program is in the game's folder.", at: [42, 96, 518, 36] },
-    button(What::Browse, Scope::Tab(Tab::Tools), "BROWSE", [572, 96, 110, 36], "Where the game is. Found by itself if this program is in the game's folder."),
+    button(What::Browse, Scope::Tab(Tab::Tools), "Browse\u{2026}", [572, 96, 110, 36], "Where the game is. Found by itself if this program is in the game's folder."),
     row(What::Prepare, Tab::Tools, Kind::Step, "Before each start", 176, "Warms the pipelines earlier runs drew with (seconds when nothing is new; the driver keeps a cache per kind of session, and a cold one drops draws for minutes), or translates shaders first. With the runtime build and the settings of the run."),
     row(What::SkipIntro, Tab::Tools, Kind::Switch, "Skip starting intro", 216, "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally."),
     row(What::Record, Tab::Tools, Kind::Switch, "Record inputs", 256, "Writes everything the pad, keyboard and mouse give the game to drive-<time>.txt in the recordings folder (Advanced), so the same route can be played back for measurements."),
-    button(What::Shaders, Scope::Tab(Tab::Tools), "TRANSLATE", [42, 336, 204, 36], "Translates the game's shaders ahead of time, with the runtime build. Once after each update; may take a while."),
-    button(What::Warm, Scope::Tab(Tab::Tools), "WARM USED", [260, 336, 204, 36], "Compiles what you have met so far, with the runtime build and these settings, so it does not stutter next time."),
-    button(What::WarmAll, Scope::Tab(Tab::Tools), "WARM ALL", [478, 336, 204, 36], "Compiles everything ever recorded. Long the first time; goes on where it was stopped."),
-    button(What::ToolsLogs, Scope::Tab(Tab::Tools), "OPEN LOGS", [42, 422, 204, 36], "Opens the folder where run logs and launcher output are kept."),
-    button(What::OpenRec, Scope::Tab(Tab::Tools), "OPEN RECORDINGS", [260, 422, 204, 36], "Opens the folder input recordings go to."),
-    button(What::OpenPresets, Scope::Tab(Tab::Tools), "OPEN PRESETS", [478, 422, 204, 36], "Opens the presets folder (%LOCALAPPDATA%\\revictory\\presets): one key=value text file a preset."),
+    button(What::Shaders, Scope::Tab(Tab::Tools), "Translate", [42, 336, 204, 36], "Translates the game's shaders ahead of time, with the runtime build. Once after each update; may take a while."),
+    button(What::Warm, Scope::Tab(Tab::Tools), "Warm used", [260, 336, 204, 36], "Compiles what you have met so far, with the runtime build and these settings, so it does not stutter next time."),
+    button(What::WarmAll, Scope::Tab(Tab::Tools), "Warm all", [478, 336, 204, 36], "Compiles everything ever recorded. Long the first time; goes on where it was stopped."),
+    button(What::ToolsLogs, Scope::Tab(Tab::Tools), "Open logs", [42, 422, 204, 36], "Opens the folder where run logs and launcher output are kept."),
+    button(What::OpenRec, Scope::Tab(Tab::Tools), "Open recordings", [260, 422, 204, 36], "Opens the folder input recordings go to."),
+    button(What::OpenPresets, Scope::Tab(Tab::Tools), "Open presets", [478, 422, 204, 36], "Opens the presets folder (%LOCALAPPDATA%\\revictory\\presets): one key=value text file a preset."),
     // --- Advanced tab ---
     adv_row(What::Fast, Kind::Switch, "Fast renderer", 96, "The renderer settings measured to save time. Recommended."),
     adv_row(What::Stream, Kind::Switch, "Larger streaming limits", 136, "The game's streaming limits raised from the console's. Recommended."),
@@ -489,8 +499,8 @@ const WIDGETS: [Widget; 100] = [
     adv_row(What::Inplace, Kind::Step, "In-place memory", 256, "Exposes title RAM directly to the GPU (ID3D12Device13) instead of shadow-copying it. Pins up to 4 GiB of RAM up front; no shader rebuild needed."),
     adv_row(What::Threads, Kind::Step, "Worker threads", 296, "Command-list translator (thin) and host-copy refresh (wide) threads. Auto scales to your CPU core count; As play.ps1 keeps its 12 list threads and the runtime's own copy threads."),
     adv_row(What::Log, Kind::Switch, "Write a log", 336, "A log of each run in the logs folder, named as play.ps1 names its own."),
-    button(What::Safe, Scope::Tab(Tab::Advanced), "SAFE SETTINGS", [42, 384, 254, 32], "Turns the newer, faster ways off: the first thing to try when something is wrong."),
-    button(What::Defaults, Scope::Tab(Tab::Advanced), "RESTORE DEFAULTS", [308, 384, 254, 32], "Everything as it is recommended. The game's place stays."),
+    button(What::Safe, Scope::Tab(Tab::Advanced), "Safe settings", [42, 384, 254, 32], "Turns the newer, faster ways off: the first thing to try when something is wrong."),
+    button(What::Defaults, Scope::Tab(Tab::Advanced), "Restore defaults", [308, 384, 254, 32], "Everything as it is recommended. The game's place stays."),
     Widget { what: What::Field(EXTRA), scope: Scope::Tab(Tab::Advanced), kind: Kind::Field, label: "", help: "Any other settings, one NAME=value a line (or ; between them), over everything else. Only VICTORY_ names are used.", at: [42, 458, 520, 86] },
     adv_right(What::Field(VICTORY), Kind::Field, "Runs the game", 96, "Which victory*.exe runs the game, its shader translation and its pipeline warm-up: this launcher, one found next to it or the game (newest first), or a path typed or pasted."),
     adv_right(What::Field(BLAS), Kind::Field, "Geometry budget (MB)", 200, "With hardware ray tracing: the memory for its geometry (VICTORY_HW_RT_BLAS_MB). Empty: the runtime's own (about 1460 MB)."),
@@ -499,18 +509,16 @@ const WIDGETS: [Widget; 100] = [
     adv_right(What::Field(COORD), Kind::Field, "Coordination folder", 360, "The measurement scripts' folder (D:\\victory-runs): no start while build-ok is there; a batch is told to stop (stop) and its run waited for; user-playing is held while the game runs. Empty: none of it."),
     adv_right(What::Field(REC_DIR), Kind::Field, "Recordings folder", 400, "Where Record inputs writes drive-<time>.txt. Empty: %LOCALAPPDATA%\\revictory\\rec."),
     Widget { what: What::Field(PRESET_NAME), scope: Scope::Tab(Tab::Advanced), kind: Kind::Field, label: "Name", help: "The name of a new preset of what is chosen now (with the note of the preset chosen, if one is).", at: [590, 480, 380, 36] },
-    button(What::SavePreset, Scope::Tab(Tab::Advanced), "SAVE", [982, 480, 128, 36], "Saves what is chosen now as a preset in the presets folder and chooses it."),
+    button(What::SavePreset, Scope::Tab(Tab::Advanced), "Save", [982, 480, 128, 36], "Saves what is chosen now as a preset in the presets folder and chooses it."),
     // --- Global bottom bar ---
     Widget { what: What::StatusArea, scope: Scope::Global, kind: Kind::BottomLink, label: "System status", help: "Click to open the Play tab (or locate the game executable).", at: [28, 572, 850, 64] },
-    button(What::Play, Scope::Global, "START", [896, 578, 228, 52], "Starts the game with what the Play tab shows. Enter does the same. This window comes back when it ends."),
+    button(What::Play, Scope::Global, "Start", [896, 578, 228, 52], "Starts the game with what the Play tab shows. Enter does the same. This window comes back when it ends."),
 ];
 
 /// Decoded GDI+ bitmaps kept for the process's life.
 struct Assets {
     background: usize,
     logo: usize,
-    logo_w: u32,
-    logo_h: u32,
 }
 
 static ASSETS: OnceLock<Assets> = OnceLock::new();
@@ -542,8 +550,8 @@ fn decode_bitmap(bytes: &[u8]) -> (usize, u32, u32) {
 fn assets() -> &'static Assets {
     ASSETS.get_or_init(|| {
         let (background, _, _) = decode_bitmap(BACKGROUND_BYTES);
-        let (logo, logo_w, logo_h) = decode_bitmap(LOGO_BYTES);
-        Assets { background, logo, logo_w, logo_h }
+        let (logo, _, _) = decode_bitmap(LOGO_BYTES);
+        Assets { background, logo }
     })
 }
 
@@ -571,7 +579,7 @@ struct State {
     tab: Tab,
     hot: Option<usize>,
     /// Last focused/hovered setting on the active settings tab (drives both the
-    /// GTA VI white selection bar and the right-hand contextual inspector).
+    /// row lit and the right-hand inspector).
     selected: Option<usize>,
     /// The selection was moved with the keyboard: it is ringed.
     keyboard: bool,
@@ -589,6 +597,34 @@ struct State {
     /// Why the last start did not happen.
     refusal: Option<Refusal>,
     last_run: Option<LastRun>,
+    /// Motion: when the tab shown changed, and the tab before (the
+    /// underline slides from it, the page fades in).
+    tab_since: Option<Instant>,
+    tab_from: Option<Tab>,
+    /// When `hot` last changed (its highlight fades in).
+    hot_since: Option<Instant>,
+    /// A switch just flipped, and when (its knob slides).
+    flip: Option<(What, Instant)>,
+}
+
+/// How far (0 to 1) a motion started at `since` and lasting `ms` has gone.
+fn progress_of(since: Option<Instant>, ms: f32) -> f32 {
+    since.map_or(1.0, |t| (t.elapsed().as_secs_f32() * 1000.0 / ms).min(1.0))
+}
+
+fn ease_out(t: f32) -> f32 {
+    let t = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - t * t * t
+}
+
+fn lerp(a: i32, b: i32, k: f32) -> i32 {
+    a + ((b - a) as f32 * k).round() as i32
+}
+
+/// `argb` with its alpha scaled by `k` (for fades).
+fn fade(argb: u32, k: f32) -> u32 {
+    let a = ((argb >> 24) as f32 * k.clamp(0.0, 1.0)).round() as u32;
+    a << 24 | argb & 0x00ff_ffff
 }
 
 impl State {
@@ -613,7 +649,32 @@ impl State {
             markers: Markers::default(),
             refusal: None,
             last_run: None,
+            tab_since: None,
+            tab_from: None,
+            hot_since: None,
+            flip: None,
         }
+    }
+
+    fn tab_k(&self) -> f32 {
+        progress_of(self.tab_since, SLIDE_MS)
+    }
+
+    fn hot_k(&self) -> f32 {
+        progress_of(self.hot_since, HOVER_MS)
+    }
+
+    /// How far the knob of switch `what` has slid since it flipped.
+    fn flip_k(&self, what: What) -> f32 {
+        match self.flip {
+            Some((w, since)) if w == what => progress_of(Some(since), HOVER_MS * 1.4),
+            _ => 1.0,
+        }
+    }
+
+    /// Whether something still moves (the window wants more frames).
+    fn moving(&self) -> bool {
+        self.tab_k() < 1.0 || self.hot_k() < 1.0 || self.flip.is_some_and(|(w, _)| self.flip_k(w) < 1.0)
     }
 
     fn preset(&self) -> Option<&Preset> {
@@ -814,13 +875,13 @@ fn cache_summary(health: CacheHealth) -> (String, u32) {
                 ),
                 AMBER,
             ),
-            (false, false) => ("Up to date".into(), TEAL),
+            (false, false) => ("Up to date".into(), GOOD),
         },
         CacheHealth::Warm(c) => {
             if c.used_total > 0 {
-                (format!("Up to date  \u{00b7}  {} used pipelines warm", fmt_num(c.used_total)), TEAL)
+                (format!("Up to date  \u{00b7}  {} used pipelines warm", fmt_num(c.used_total)), GOOD)
             } else {
-                (format!("Shaders up to date ({})", fmt_num(c.shaders_count)), TEAL)
+                (format!("Shaders up to date ({})", fmt_num(c.shaders_count)), GOOD)
             }
         }
     }
@@ -1005,36 +1066,66 @@ impl Canvas {
         });
     }
 
-    fn gradient_diag_argb(&self, at: [i32; 4], tl: u32, br: u32) {
+    fn gradient_v_argb(&self, at: [i32; 4], top: u32, bottom: u32) {
         let [x, y, w, h] = at.map(|v| px(v) as f32);
-        let (from, to) = (PointF { X: x, Y: y }, PointF { X: x + w, Y: y + h });
+        let (from, to) = (PointF { X: x, Y: y - 0.5 }, PointF { X: x, Y: y + h + 0.5 });
         let mut brush = null_mut();
         // SAFETY: a brush of ours on a live canvas.
         unsafe {
-            GdipCreateLineBrush(&from, &to, tl, br, WrapModeTileFlipXY, &mut brush);
+            GdipCreateLineBrush(&from, &to, top, bottom, WrapModeTileFlipXY, &mut brush);
             GdipFillRectangle(self.graphics, brush.cast(), x, y, w, h);
             GdipDeleteBrush(brush.cast());
         }
     }
 
-    /// Signature GTA VI 4-stop white-to-lavender horizontal highlight bar.
-    fn selection_bar(&self, at: [i32; 4]) {
-        let [x, y, w, h] = at.map(|v| px(v) as f32);
-        let (from, to) = (PointF { X: x - 0.5, Y: y }, PointF { X: x + w + 0.5, Y: y });
-        let stops: [u32; 4] = [0xfcffffff, 0xf8ffffff, 0xa8eee0f2, 0x7cdec6e4];
-        let pos: [f32; 4] = [0.0, 0.56, 0.78, 1.0];
-        let mut brush = null_mut();
-        // SAFETY: valid 4-stop preset blend on a live GDI+ linear gradient brush.
+    /// A rounded box filled from its top left `tl` to its bottom right `br`.
+    fn gradient_round_diag(&self, at: [i32; 4], radius: i32, tl: u32, br: u32) {
+        self.path(at, radius, |path| {
+            let [x, y, w, h] = at.map(|v| px(v) as f32);
+            let (from, to) = (PointF { X: x - 0.5, Y: y - 0.5 }, PointF { X: x + w + 0.5, Y: y + h + 0.5 });
+            let mut brush = null_mut();
+            // SAFETY: a brush of ours on a live canvas.
+            unsafe {
+                GdipCreateLineBrush(&from, &to, tl, br, WrapModeTileFlipXY, &mut brush);
+                GdipFillPath(self.graphics, brush.cast(), path);
+                GdipDeleteBrush(brush.cast());
+            }
+        });
+    }
+
+    /// A stroke through `pts` (logical, fractions allowed), with round ends
+    /// and joins.
+    fn polyline(&self, pts: &[(f32, f32)], width: f32, argb: u32) {
+        let scale = DPI.load(Ordering::Relaxed) as f32 / 96.0;
+        let poly: Vec<PointF> = pts.iter().map(|&(x, y)| PointF { X: x * scale, Y: y * scale }).collect();
+        let mut pen = null_mut();
+        // SAFETY: a pen of ours on a live canvas, `poly.len()` points.
         unsafe {
-            GdipCreateLineBrush(&from, &to, stops[0], stops[3], WrapModeTileFlipXY, &mut brush);
-            GdipSetLinePresetBlend(brush, stops.as_ptr(), pos.as_ptr(), stops.len() as i32);
-            GdipFillRectangle(self.graphics, brush.cast(), x, y, w, h);
-            GdipDeleteBrush(brush.cast());
+            GdipCreatePen1(argb, width * scale, UnitPixel, &mut pen);
+            GdipSetPenStartCap(pen, LineCapRound);
+            GdipSetPenEndCap(pen, LineCapRound);
+            GdipSetPenLineJoin(pen, LineJoinRound);
+            GdipDrawLines(self.graphics, pen, poly.as_ptr(), poly.len() as i32);
+            GdipDeletePen(pen);
         }
-        self.stroke_round_argb(at, 0, 1.0, 0x70ffffff);
     }
 
-    /// Soft radial dusk-plum backdrop glow behind the logo on the Play tab.
+    /// A small chevron, `‹` or `›`, round (cx, cy).
+    fn chevron(&self, cx: i32, cy: i32, left: bool, argb: u32) {
+        let (x, y) = (cx as f32, cy as f32);
+        let d = if left { 2.2 } else { -2.2 };
+        self.polyline(&[(x + d, y - 4.5), (x - d, y), (x + d, y + 4.5)], 1.6, argb);
+    }
+
+    /// Soft light round a rounded box: widening rings of `argb`.
+    fn glow(&self, at: [i32; 4], radius: i32, argb: u32) {
+        let [x, y, w, h] = at;
+        for (grow, k) in [(10, 0.22), (6, 0.4), (3, 0.65)] {
+            self.round_argb([x - grow, y - grow + 2, w + 2 * grow, h + 2 * grow], radius + grow, fade(argb, k));
+        }
+    }
+
+    /// A soft round glow of `center_argb`, fading out to its edge.
     fn radial_glow(&self, cx: i32, cy: i32, rx: i32, ry: i32, center_argb: u32) {
         let (cx, cy, rx, ry) = (px(cx) as f32, px(cy) as f32, px(rx) as f32, px(ry) as f32);
         let mut path = null_mut();
@@ -1045,7 +1136,7 @@ impl Canvas {
             GdipAddPathEllipse(path, cx - rx, cy - ry, rx * 2.0, ry * 2.0);
             if GdipCreatePathGradientFromPath(path, &mut brush) == Ok && !brush.is_null() {
                 GdipSetPathGradientCenterColor(brush, center_argb);
-                let surround = [0x00180e28u32];
+                let surround = [center_argb & 0x00ff_ffff];
                 let mut count = 1i32;
                 GdipSetPathGradientSurroundColorsWithCount(brush, surround.as_ptr(), &mut count);
                 GdipFillPath(self.graphics, brush.cast(), path);
@@ -1102,39 +1193,47 @@ impl Canvas {
     }
 
     fn triangle_argb(&self, pts: [(f32, f32); 3], argb: u32) {
+        self.polygon_argb(&pts, argb);
+    }
+
+    fn polygon_argb(&self, pts: &[(f32, f32)], argb: u32) {
         let scale = DPI.load(Ordering::Relaxed) as f32 / 96.0;
-        let poly = pts.map(|(x, y)| PointF { X: x * scale, Y: y * scale });
+        let poly: Vec<PointF> = pts.iter().map(|&(x, y)| PointF { X: x * scale, Y: y * scale }).collect();
         let mut brush = null_mut();
-        // SAFETY: 3-point polygon on a live canvas.
+        // SAFETY: a polygon of `poly.len()` points on a live canvas.
         unsafe {
             GdipCreateSolidFill(argb, &mut brush);
-            GdipFillPolygon(self.graphics, brush.cast(), poly.as_ptr(), 3, FillModeAlternate);
+            GdipFillPolygon(self.graphics, brush.cast(), poly.as_ptr(), poly.len() as i32, FillModeAlternate);
             GdipDeleteBrush(brush.cast());
         }
     }
 
-    /// Draws the signature GTA VI hollow rose-pink `VI` monogram in the top-left.
-    fn draw_vi_monogram(&self, x: f32, y: f32, h: f32, argb: u32) {
-        let s = DPI.load(Ordering::Relaxed) as f32 / 96.0;
-        let p = |dx: f32, dy: f32| PointF { X: (x + dx * h) * s, Y: (y + dy * h) * s };
-        let v_pts = [
-            p(0.00, 0.00),
-            p(0.28, 0.00),
-            p(0.47, 0.56),
-            p(0.66, 0.00),
-            p(0.94, 0.00),
-            p(0.56, 1.00),
-            p(0.38, 1.00),
-        ];
-        let i_pts = [p(1.04, 0.00), p(1.30, 0.00), p(1.30, 1.00), p(1.04, 1.00)];
-        let mut pen = null_mut();
-        // SAFETY: vector polygon outlines drawn and released here.
-        unsafe {
-            GdipCreatePen1(argb, 1.35 * s, UnitPixel, &mut pen);
-            GdipDrawPolygon(self.graphics, pen, v_pts.as_ptr(), v_pts.len() as i32);
-            GdipDrawPolygon(self.graphics, pen, i_pts.as_ptr(), i_pts.len() as i32);
-            GdipDeletePen(pen);
-        }
+    /// The Vicity monogram, filled, `h` tall from its top left (x, y): a V
+    /// split down its middle by a seam, and an I (1.41 h wide in all).
+    fn monogram(&self, x: f32, y: f32, h: f32, argb: u32) {
+        let p = |dx: f32, dy: f32| (x + dx * h, y + dy * h);
+        self.polygon_argb(&[p(0.0, 0.0), p(0.316, 0.0), p(0.486, 0.349), p(0.486, 1.0)], argb);
+        self.polygon_argb(&[p(1.028, 0.0), p(0.712, 0.0), p(0.542, 0.349), p(0.542, 1.0)], argb);
+        self.polygon_argb(&[p(1.127, 0.0), p(1.406, 0.0), p(1.406, 1.0), p(1.127, 1.0)], argb);
+    }
+
+    /// The app icon, `size` square at (x, y): the monogram on a sunset tile.
+    fn tile(&self, x: i32, y: i32, size: i32) {
+        let at = [x, y, size, size];
+        let radius = (size as f32 * 0.27).round() as i32;
+        self.gradient_round_diag(at, radius, 0xff00_0000 | 0xff4d7e, 0xff00_0000 | ORANGE);
+        // A light from the top.
+        self.path(at, radius, |path| {
+            // SAFETY: a clip of ours, reset at once after one fill.
+            unsafe {
+                GdipSetClipPath(self.graphics, path, CombineModeReplace);
+                self.gradient_v_argb([x, y, size, size * 55 / 100], 0x30ffffff, 0x00ffffff);
+                GdipResetClip(self.graphics);
+            }
+        });
+        self.stroke_round_argb(at, radius, 1.0, 0x30ffffff);
+        let s = size as f32;
+        self.monogram(x as f32 + s * 0.174, y as f32 + s * 0.268, s * 0.4637, 0xff00_0000 | INK_DARK);
     }
 
     fn image(&self, bitmap: usize, at: [i32; 4]) {
@@ -1195,16 +1294,27 @@ fn tab_of(what: What) -> Option<Tab> {
     }
 }
 
+/// Where the underline of `tab` goes: under its label, as wide as it.
+fn underline_of(c: &Canvas, tab: Tab) -> (i32, i32) {
+    let Some(w) = WIDGETS.iter().find(|w| tab_of(w.what) == Some(tab)) else { return (0, 0) };
+    let tw = c.text_width(w.label, 13, 700);
+    (w.at[0] + (w.at[2] - tw) / 2, tw)
+}
+
 fn draw_top_bar(c: &Canvas, s: &State) {
     c.fill_rect_argb([0, 0, WIDTH, TOP_H], TOP_BAR_ARGB);
     c.line_argb(0, TOP_H, WIDTH, TOP_H, 1.0, HAIRLINE_ARGB);
 
-    // Top-left signature hollow rose-pink VI monogram + wordmark.
-    c.draw_vi_monogram(22.0, 15.0, 22.0, 0xee00_0000 | ROSE);
-    c.text("ReVIctory", [62, 12, 78, 28], 15, 700, INK, LINE);
-    c.text(concat!("v", env!("CARGO_PKG_VERSION")), [140, 14, 60, 26], 11, 400, FAINT, LINE);
+    // The app icon, the name and the version.
+    c.tile(20, 13, 26);
+    c.text("Vicity", [56, 12, 70, 28], 16, 700, INK, LINE);
+    let name_w = c.text_width("Vicity", 16, 700);
+    let version = concat!("v", env!("CARGO_PKG_VERSION"));
+    let chip = [56 + name_w + 8, 18, c.text_width(version, 10, 600) + 14, 17];
+    c.round_argb(chip, 8, 0x14ffffff);
+    c.text(version, chip, 10, 600, DIM, LINE | DT_CENTER);
 
-    // Top-bar widgets (GTA VI tab strip and window controls).
+    let hot_k = ease_out(s.hot_k());
     for (n, w) in WIDGETS.iter().enumerate() {
         if w.scope != Scope::Global || w.at[1] >= TOP_H {
             continue;
@@ -1213,48 +1323,144 @@ fn draw_top_bar(c: &Canvas, s: &State) {
         match w.kind {
             Kind::Tab => {
                 let selected = tab_of(w.what) == Some(s.tab);
-                if selected {
-                    c.round_argb(w.at, 2, 0xffffffff);
-                    c.text(w.label, w.at, 12, 700, INK_DARK, LINE | DT_CENTER);
-                } else {
-                    c.fill_rect_argb(w.at, if hot { 0x34ffffff } else { 0x16ffffff });
-                    c.text(w.label, w.at, 12, 600, if hot { 0xffffff } else { SUBTEXT }, LINE | DT_CENTER);
+                if hot && !selected {
+                    c.round_argb([w.at[0] + 4, w.at[1], w.at[2] - 8, w.at[3]], 8, fade(0x12ffffff, hot_k));
                 }
+                let col = if selected { INK } else if hot { 0xe4dfec } else { DIM };
+                c.text(w.label, w.at, 13, if selected { 700 } else { 600 }, col, LINE | DT_CENTER);
             }
             Kind::WinBtn => {
-                let bg = if !hot {
-                    0x00000000
-                } else if w.what == What::Close {
-                    0xe800_0000 | CLOSE_HOT
-                } else {
-                    0x28ffffff
-                };
-                if bg != 0 {
-                    c.round_argb(w.at, 3, bg);
+                if hot {
+                    let fill = if w.what == What::Close { 0xff00_0000 | DANGER } else { 0x1affffff };
+                    c.round_argb(w.at, 8, fade(fill, hot_k));
                 }
-                c.text(w.label, w.at, 13, 600, if hot { 0xffffff } else { SUBTEXT }, LINE | DT_CENTER);
+                let col = 0xff00_0000 | if hot { INK } else { SUBTEXT };
+                let (mx, my) = ((w.at[0] * 2 + w.at[2]) as f32 / 2.0, (w.at[1] * 2 + w.at[3]) as f32 / 2.0);
+                if w.what == What::Close {
+                    c.polyline(&[(mx - 4.5, my - 4.5), (mx + 4.5, my + 4.5)], 1.4, col);
+                    c.polyline(&[(mx - 4.5, my + 4.5), (mx + 4.5, my - 4.5)], 1.4, col);
+                } else {
+                    c.polyline(&[(mx - 5.5, my), (mx + 5.5, my)], 1.4, col);
+                }
             }
             _ => {}
         }
     }
+
+    // The tab shown is underlined in the accent; the line slides over from
+    // the last tab.
+    let (tx, tw) = underline_of(c, s.tab);
+    let (x, w) = match s.tab_from {
+        Some(from) if s.tab_k() < 1.0 => {
+            let (fx, fw) = underline_of(c, from);
+            let k = ease_out(s.tab_k());
+            (lerp(fx, tx, k), lerp(fw, tw, k))
+        }
+        _ => (tx, tw),
+    };
+    c.gradient_h_argb([x, TOP_H - 3, w, 3], 2, 0xff00_0000 | ACCENT, 0xff00_0000 | ORANGE);
 }
 
-/// A section heading.
+/// A section heading: small capitals, quiet.
 fn heading(c: &Canvas, text: &str, x: i32, y: i32, w: i32) {
-    c.text(text, [x, y, w, 22], 13, 700, INK, LINE);
+    c.text(text, [x, y, w, 22], 11, 700, DIM, LINE);
+}
+
+/// A card: the quiet raised surface a group sits on.
+fn card(c: &Canvas, at: [i32; 4]) {
+    c.round_argb(at, RADIUS, CARD_ARGB);
+    c.stroke_round_argb(at, RADIUS, 1.0, CARD_EDGE_ARGB);
 }
 
 /// The keyboard's ring round a widget it moved to.
 fn focus_ring(c: &Canvas, s: &State, n: usize) {
     if s.keyboard && s.selected == Some(n) {
         let [x, y, w, h] = WIDGETS[n].at;
-        c.stroke_round_argb([x - 3, y - 3, w + 6, h + 6], 5, 1.5, 0xe000_0000 | ROSE_BRIGHT);
+        c.stroke_round_argb([x - 3, y - 3, w + 6, h + 6], RADIUS, 1.6, 0xe000_0000 | ACCENT);
     }
 }
 
-fn draw_play(c: &Canvas, s: &State, a: &Assets) {
-    c.gradient_diag_argb([0, TOP_H, WIDTH, BOTTOM_Y - TOP_H], SHELL_TOP_ARGB, SHELL_BOT_ARGB);
-    c.line_argb(708, TOP_H + 22, 708, BOTTOM_Y - 24, 1.0, HAIRLINE_ARGB);
+/// A plain button: `on` (usable), its hover (how far faded in), and whether
+/// it asks to be pressed (amber).
+fn draw_button(c: &Canvas, at: [i32; 4], label: &str, on: bool, hover: Option<f32>, warn: bool) {
+    let (fill, border, fg) = if !on {
+        (0x08ffffff, HAIRLINE_SOFT_ARGB, FAINT)
+    } else if warn {
+        (0x1f00_0000 | AMBER, 0x8000_0000 | AMBER, AMBER)
+    } else {
+        (0x12ffffff, 0x24ffffff, INK)
+    };
+    c.round_argb(at, 8, fill);
+    c.stroke_round_argb(at, 8, 1.0, border);
+    if let Some(k) = hover.filter(|_| on) {
+        c.round_argb(at, 8, fade(0x16ffffff, k));
+        c.stroke_round_argb(at, 8, 1.0, fade(0x40ffffff, k));
+    }
+    c.text(label, at, 12, 600, fg, LINE | DT_CENTER);
+}
+
+/// A switch's track and knob at `track` (38 x 20); `k` how far the knob
+/// has slid since the last flip.
+fn draw_toggle(c: &Canvas, track: [i32; 4], set: bool, on: bool, k: f32) {
+    let k = ease_out(k);
+    // How far toward "on" the knob is.
+    let at = if set { k } else { 1.0 - k };
+    let dim = if on { 1.0 } else { 0.4 };
+    c.round_argb(track, 10, fade(0x1fffffff, dim));
+    c.stroke_round_argb(track, 10, 1.0, fade(0x2cffffff, dim));
+    if at > 0.0 {
+        c.path(track, 10, |path| {
+            let [x, y, w, _] = track.map(|v| px(v) as f32);
+            let (from, to) = (PointF { X: x - 0.5, Y: y }, PointF { X: x + w + 0.5, Y: y });
+            let mut brush = null_mut();
+            // SAFETY: a brush of ours on a live canvas.
+            unsafe {
+                GdipCreateLineBrush(&from, &to, fade(0xff00_0000 | ACCENT, at * dim), fade(0xff00_0000 | ORANGE, at * dim), WrapModeTileFlipXY, &mut brush);
+                GdipFillPath(c.graphics, brush.cast(), path);
+                GdipDeleteBrush(brush.cast());
+            }
+        });
+    }
+    let (left, right) = (track[0] + 10, track[0] + track[2] - 10);
+    let kx = lerp(left, right, at);
+    let ky = track[1] + track[3] / 2;
+    c.circle_argb(kx, ky + 1, 8, 0x38000000);
+    c.circle_argb(kx, ky, 7, fade(0xffffffff, if on { 1.0 } else { 0.6 }));
+}
+
+/// A stepper's place among its values: dots for a few, "3 / 12" for many,
+/// ending at `right`.
+fn draw_steps(c: &Canvas, at: usize, len: usize, right: i32, cy: i32, lit: bool) {
+    if len <= 6 {
+        let mut x = right - 8 * (len as i32 - 1);
+        for i in 0..len {
+            if i == at {
+                c.circle_argb(x, cy, 3, 0xff00_0000 | ACCENT);
+            } else {
+                c.circle_argb(x, cy, 2, if lit { 0x60ffffff } else { 0x40ffffff });
+            }
+            x += 8;
+        }
+    } else {
+        c.text(&format!("{} / {len}", at + 1), [right - 44, cy - 10, 48, 20], 11, 600, FAINT, LINE | DT_RIGHT);
+    }
+}
+
+/// The two arrows of a stepper or the preset selector, at the right end
+/// of `at` (where a click on the left one steps back).
+fn draw_arrows(c: &Canvas, at: [i32; 4], argb: u32, boxed: bool) {
+    let [x, y, w, h] = at;
+    let cy = y + h / 2;
+    if boxed {
+        c.round_argb([x + w - 51, cy - 12, 22, 24], 6, 0x10ffffff);
+        c.round_argb([x + w - 27, cy - 12, 22, 24], 6, 0x10ffffff);
+    }
+    c.chevron(x + w - 40, cy, true, argb);
+    c.chevron(x + w - 16, cy, false, argb);
+}
+
+fn draw_play(c: &Canvas, s: &State) {
+    let hot_k = ease_out(s.hot_k());
 
     // Left: the preset, its note, and what will run.
     heading(c, "PRESET", 42, 70, 300);
@@ -1264,7 +1470,7 @@ fn draw_play(c: &Canvas, s: &State, a: &Assets) {
         1 => "1 in %LOCALAPPDATA%\\revictory\\presets".to_owned(),
         n => format!("{n} in %LOCALAPPDATA%\\revictory\\presets"),
     };
-    c.text(&found, [300, 70, 382, 22], 11, 400, DIM, LINE | DT_RIGHT);
+    c.text(&found, [300, 70, 382, 22], 11, 400, FAINT, LINE | DT_RIGHT);
     let changes = s.changes();
     let preset = s.preset();
     let note = match preset {
@@ -1273,7 +1479,7 @@ fn draw_play(c: &Canvas, s: &State, a: &Assets) {
         None => "Your own settings, as chosen on the other tabs. They are kept when you start or close the launcher.".to_owned(),
     };
     let wrapped = DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS;
-    c.text(&note, [54, 146, 616, 52], 13, if preset.is_some() { 600 } else { 400 }, if preset.is_some() { INK } else { SUBTEXT }, wrapped);
+    c.text(&note, [46, 148, 632, 50], 13, 400, if preset.is_some() { SUBTEXT } else { DIM }, wrapped);
     let mut warn = Vec::new();
     if !changes.is_empty() {
         warn.push(format!("Changed here (the preset's file stays as it is): {}.", changes.join("; ")));
@@ -1282,10 +1488,11 @@ fn draw_play(c: &Canvas, s: &State, a: &Assets) {
         warn.push(format!("Not understood in its file (left out): {}.", p.unknown.join(", ")));
     }
     if !warn.is_empty() {
-        c.text(&warn.join(" "), [54, 200, 616, 44], 12, 600, AMBER, wrapped);
+        c.text(&warn.join(" "), [46, 200, 632, 44], 12, 600, AMBER, wrapped);
     }
     heading(c, "WHAT WILL RUN", 42, 252, 300);
-    c.text("Click a line to change it", [300, 252, 382, 22], 11, 400, DIM, LINE | DT_RIGHT);
+    c.text("Click a line to change it", [300, 252, 382, 22], 11, 400, FAINT, LINE | DT_RIGHT);
+    card(c, [34, 274, 656, 32 * 7 + 8]);
     let lines = summary_lines(s);
 
     for (n, w) in WIDGETS.iter().enumerate() {
@@ -1298,39 +1505,50 @@ fn draw_play(c: &Canvas, s: &State, a: &Assets) {
         match w.kind {
             Kind::Preset => {
                 let lit = hot || (s.keyboard && s.selected == Some(n));
-                c.round_argb(w.at, 4, 0xff00_0000 | FIELD_RGB);
-                c.stroke_round_argb(w.at, 4, if lit { 1.5 } else { 1.0 }, if lit { 0xd000_0000 | ROSE_BRIGHT } else { BORDER_CRISP_ARGB });
-                c.fill_rect_argb([x + 1, y + 6, 3, h - 12], 0xff00_0000 | if preset.is_some() { ROSE_BRIGHT } else { DIM });
+                c.round_argb(w.at, RADIUS, 0x12ffffff);
+                c.stroke_round_argb(w.at, RADIUS, 1.0, 0x26ffffff);
+                if lit {
+                    c.stroke_round_argb(w.at, RADIUS, 1.5, fade(0xc000_0000 | ACCENT, if hot { hot_k } else { 1.0 }));
+                }
+                // A sunset dot: a preset is chosen (grey: my own settings).
+                let (cx, cy) = (x + 20, y + h / 2);
+                if preset.is_some() {
+                    c.circle_argb(cx, cy, 8, 0x3000_0000 | ACCENT);
+                    c.circle_argb(cx, cy, 4, 0xff00_0000 | ACCENT);
+                } else {
+                    c.circle_argb(cx, cy, 4, 0xff00_0000 | FAINT);
+                }
                 let (name, col) = match preset {
                     Some(p) => (p.name.clone(), INK),
-                    None => ("(none: my own settings)".to_owned(), SUBTEXT),
+                    None => ("My own settings".to_owned(), SUBTEXT),
                 };
-                let name_w = c.text_width(&name, 16, 700).min(wide - 230);
-                c.text(&name, [x + 16, y, name_w + 4, h], 16, 700, col, LINE);
+                let name_w = c.text_width(&name, 16, 700).min(wide - 240);
+                c.text(&name, [x + 38, y, name_w + 4, h], 16, 700, col, LINE);
                 if !changes.is_empty() {
-                    let chip = [x + 16 + name_w + 14, y + 12, 74, 20];
-                    c.round_argb(chip, 3, 0x2800_0000 | AMBER);
-                    c.stroke_round_argb(chip, 3, 1.0, 0x9000_0000 | AMBER);
-                    c.text("CHANGED", chip, 10, 700, AMBER, LINE | DT_CENTER);
+                    let chip = [x + 38 + name_w + 14, y + 12, c.text_width("Changed", 11, 700) + 20, 20];
+                    c.round_argb(chip, 10, 0x2400_0000 | AMBER);
+                    c.text("Changed", chip, 11, 700, AMBER, LINE | DT_CENTER);
                 }
                 let at = s.preset.map_or(0, |i| i + 1);
-                c.text(&format!("{} / {}", at + 1, count + 1), [x + wide - 110, y, 56, h], 12, 400, DIM, LINE | DT_RIGHT);
-                let arrow = if on { INK } else { FAINT };
-                c.text("\u{2039}", [x + wide - 48, y - 2, 20, h], 19, 600, arrow, LINE | DT_CENTER);
-                c.text("\u{203a}", [x + wide - 26, y - 2, 20, h], 19, 600, arrow, LINE | DT_CENTER);
+                c.text(&format!("{} / {}", at + 1, count + 1), [x + wide - 122, y, 60, h], 12, 600, FAINT, LINE | DT_RIGHT);
+                draw_arrows(c, w.at, 0xff00_0000 | if on { INK } else { FAINT }, true);
+                focus_ring(c, s, n);
             }
             Kind::Summary => {
-                if hot {
-                    c.round_argb(w.at, 3, 0x16ffffff);
-                }
-                c.line_argb(x, y + h, x + wide, y + h, 1.0, HAIRLINE_SOFT_ARGB);
-                c.text(w.label, [x + 12, y, 138, h], 11, 700, DIM, LINE);
                 let i = match w.what {
                     What::Sum(i) => usize::from(i),
                     _ => 0,
                 };
+                if i + 1 < lines.len() {
+                    c.line_argb(x + 10, y + h + 1, x + wide - 10, y + h + 1, 1.0, HAIRLINE_SOFT_ARGB);
+                }
+                if hot {
+                    c.round_argb([x - 2, y, wide + 4, h], 7, fade(0x12ffffff, hot_k));
+                    c.chevron(x + wide - 14, y + h / 2, false, fade(0xff00_0000 | SUBTEXT, hot_k));
+                }
+                c.text(w.label, [x + 12, y, 138, h], 11, 700, DIM, LINE);
                 let missing = i == 0 && lines[0].contains("NOT FOUND") || i == 5 && !s.choices.display_check;
-                c.text(&lines[i], [x + 152, y, wide - 164, h], 13, 600, if missing { AMBER } else { INK }, LINE);
+                c.text(&lines[i], [x + 152, y, wide - 176, h], 13, 600, if missing { AMBER } else { INK }, LINE);
                 focus_ring(c, s, n);
             }
             Kind::Button if w.what == What::StartAnyway => {}
@@ -1338,10 +1556,7 @@ fn draw_play(c: &Canvas, s: &State, a: &Assets) {
                 if !on {
                     continue;
                 }
-                let (fill, border, fg) = if hot { (0xffffffff, 0xffffffff, INK_DARK) } else { (0x1effffff, BORDER_CRISP_ARGB, INK) };
-                c.round_argb(w.at, 3, fill);
-                c.stroke_round_argb(w.at, 3, 1.0, border);
-                c.text(w.label, w.at, 11, 700, fg, LINE | DT_CENTER);
+                draw_button(c, w.at, w.label, on, hot.then_some(hot_k), false);
                 focus_ring(c, s, n);
             }
             _ => {}
@@ -1354,20 +1569,20 @@ fn draw_play(c: &Canvas, s: &State, a: &Assets) {
     heading(c, "CHECKS BEFORE START", x, 70, w);
     let display = match (&s.display, s.choices.display_check) {
         (_, false) => ("check off".to_owned(), DIM),
-        (Some(d), true) => (d.short(), if d.fine() { TEAL } else { AMBER }),
+        (Some(d), true) => (d.short(), if d.fine() { GOOD } else { AMBER }),
         (None, true) => ("looking...".to_owned(), SUBTEXT),
     };
     let build = match s.markers.build {
         None => ("no coordination folder".to_owned(), DIM),
         Some(true) => ("a build is running".to_owned(), AMBER),
-        Some(false) => ("none running".to_owned(), TEAL),
+        Some(false) => ("none running".to_owned(), GOOD),
     };
     let runs = if !s.markers.games.is_empty() {
         (format!("{} runs: Start waits", s.markers.games.join(", ")), AMBER)
     } else if s.markers.batch == Some(true) {
         ("batch marked running".to_owned(), AMBER)
     } else {
-        ("none".to_owned(), TEAL)
+        ("none".to_owned(), GOOD)
     };
     let shaders = match s.cache {
         CacheHealth::Checking => ("checking...".to_owned(), SUBTEXT),
@@ -1375,23 +1590,29 @@ fn draw_play(c: &Canvas, s: &State, a: &Assets) {
         CacheHealth::Cold => ("cache empty".to_owned(), AMBER),
         CacheHealth::NeedsWork(k) if !k.shaders_fresh => ("shaders out of date".to_owned(), AMBER),
         CacheHealth::NeedsWork(k) => (format!("{} pipelines to warm", fmt_num(k.used_missing)), AMBER),
-        CacheHealth::Warm(_) => ("up to date".to_owned(), TEAL),
+        CacheHealth::Warm(_) => ("up to date".to_owned(), GOOD),
     };
     let game = if Path::new(&s.choices.exe).is_file() {
-        (file_name(Path::new(&s.choices.exe)), TEAL)
+        (file_name(Path::new(&s.choices.exe)), GOOD)
     } else {
         ("not chosen (Game & Tools)".to_owned(), AMBER)
     };
+    card(c, [x - 8, 92, w + 16, 5 * 28 + 8]);
     for (i, (label, (value, col))) in
         [("DISPLAY", display), ("BUILD", build), ("MEASUREMENT", runs), ("SHADER CACHE", shaders), ("GAME", game)].into_iter().enumerate()
     {
         let y = 96 + 28 * i as i32;
-        c.circle_argb(x + 5, y + 13, 4, 0xff00_0000 | col);
-        c.text(label, [x + 16, y, 112, 26], 11, 700, DIM, LINE);
-        c.text(&value, [x + 128, y, w - 128, 26], 12, 600, col, LINE | DT_RIGHT);
+        if i > 0 {
+            c.line_argb(x + 2, y, x + w - 2, y, 1.0, HAIRLINE_SOFT_ARGB);
+        }
+        c.circle_argb(x + 8, y + 14, 7, 0x2800_0000 | col);
+        c.circle_argb(x + 8, y + 14, 3, 0xff00_0000 | col);
+        c.text(label, [x + 22, y + 1, 106, 26], 11, 700, DIM, LINE);
+        c.text(&value, [x + 128, y + 1, w - 134, 26], 12, 600, col, LINE | DT_RIGHT);
     }
 
     heading(c, "LAST RUN", x, 252, w);
+    card(c, [x - 8, 274, w + 16, 108]);
     match &s.last_run {
         Some(r) => {
             let how = match r.code {
@@ -1401,14 +1622,14 @@ fn draw_play(c: &Canvas, s: &State, a: &Assets) {
                 code => format!("ended with {code:#010X}"),
             };
             let fps = r.median_fps.map_or_else(String::new, |f| format!("  \u{00b7}  median {f:.1} fps"));
-            c.text(&format!("{}{fps}  \u{00b7}  {how}", fmt_elapsed(r.secs)), [x, 278, w, 22], 13, 600, if r.code == 0 { INK } else { AMBER }, LINE);
+            c.text(&format!("{}{fps}  \u{00b7}  {how}", fmt_elapsed(r.secs)), [x + 8, 282, w - 16, 22], 13, 600, if r.code == 0 { INK } else { AMBER }, LINE);
             let log = r.log.as_ref().map_or_else(|| "No log (Write a log is off).".to_owned(), |l| l.display().to_string());
-            c.text(&log, [x, 300, w, 36], 11, 400, FAINT, DT_WORDBREAK | DT_EDITCONTROL);
+            c.text(&log, [x + 8, 304, w - 16, 34], 11, 400, FAINT, DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
         }
         None => {
             c.text(
                 "No run since the launcher was opened. After one: how long it ran, its median frame rate and its log.",
-                [x, 278, w, 52],
+                [x + 8, 284, w - 16, 52],
                 12,
                 400,
                 DIM,
@@ -1419,55 +1640,54 @@ fn draw_play(c: &Canvas, s: &State, a: &Assets) {
 
     match &s.refusal {
         Some(r) => {
-            let panel = [x, 368, w, 176];
-            c.round_argb(panel, 4, 0x2600_0000 | AMBER);
-            c.stroke_round_argb(panel, 4, 1.0, 0xb000_0000 | AMBER);
-            c.text("NOT STARTED", [x + 16, 378, w - 32, 20], 12, 700, AMBER, LINE);
-            c.text(&r.text, [x + 16, 400, w - 32, 100], 12, 400, INK, DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+            let panel = [x - 8, 394, w + 16, 150];
+            c.round_argb(panel, RADIUS, 0x1c00_0000 | AMBER);
+            c.stroke_round_argb(panel, RADIUS, 1.0, 0x9000_0000 | AMBER);
+            c.circle_argb(x + 8, 414, 7, 0x3000_0000 | AMBER);
+            c.circle_argb(x + 8, 414, 3, 0xff00_0000 | AMBER);
+            c.text("NOT STARTED", [x + 22, 404, w - 30, 20], 11, 700, AMBER, LINE);
+            c.text(&r.text, [x + 8, 428, w - 16, 70], 12, 400, INK, DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
             if let Some(n) = WIDGETS.iter().position(|w| w.what == What::StartAnyway)
                 && usable(What::StartAnyway, s)
             {
                 let b = &WIDGETS[n];
                 let hot = s.hot == Some(n);
-                c.round_argb(b.at, 3, if hot { 0xff00_0000 | AMBER } else { 0x1800_0000 | AMBER });
-                c.stroke_round_argb(b.at, 3, 1.0, 0xd000_0000 | AMBER);
-                c.text(b.label, b.at, 11, 700, if hot { INK_DARK } else { AMBER }, LINE | DT_CENTER);
+                draw_button(c, b.at, b.label, true, hot.then_some(hot_k), true);
                 focus_ring(c, s, n);
             }
         }
-        None if a.logo != 0 && a.logo_w > 0 => {
-            let lw = 232;
-            let lh = (a.logo_h as f64 * lw as f64 / a.logo_w as f64).round() as i32;
-            c.radial_glow(x + w / 2, 460, 180, 80, 0x5a8a3c8c);
-            c.image(a.logo, [x + (w - lw) / 2, 376 + (168 - lh) / 2, lw, lh]);
+        None => {
+            // The app's mark, softly lit.
+            let cx = x + w / 2;
+            c.radial_glow(cx, 432, 150, 70, 0x38ff5c7c);
+            c.tile(cx - 30, 404, 60);
+            c.text("Vicity", [x, 470, w, 26], 18, 700, INK, LINE | DT_CENTER);
+            c.text(
+                concat!("Xbox Series compatibility layer  \u{00b7}  v", env!("CARGO_PKG_VERSION")),
+                [x, 496, w, 20],
+                11,
+                400,
+                FAINT,
+                LINE | DT_CENTER,
+            );
         }
-        None => {}
     }
 }
 
 fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
-    // Vertical GTA VI divider rule between left list and right inspector.
-    c.line_argb(708, TOP_H + 22, 708, BOTTOM_Y - 24, 1.0, HAIRLINE_ARGB);
-
     let x = RIGHT_X;
     let w = WIDTH - x - 42;
-    let y = TOP_H + 24;
+    let y = TOP_H + 22;
 
     let Some(wgt) = active_idx.and_then(|i| WIDGETS.get(i)) else {
         return;
     };
 
-    // Uppercase setting heading + signature fading rose-pink rule (exact match to GTA VI Settings).
+    // The setting's name with a short accent rule, then what it does.
     let title = if wgt.label.is_empty() { "Game executable" } else { wgt.label };
-    c.text(&title.to_ascii_uppercase(), [x, y, w, 26], 16, 700, INK, LINE);
-    c.gradient_h_argb([x, y + 30, w, 2], 0, 0xff00_0000 | ROSE_TOGGLE, ROSE_TOGGLE);
-
-    // Description body.
-    c.text(wgt.help, [x, y + 44, w, 120], 13, 400, SUBTEXT, DT_WORDBREAK);
-
-    // Contextual metadata block underneath a subtle hairline.
-    let my = y + 178;
-    c.line_argb(x, my, x + w, my, 1.0, HAIRLINE_ARGB);
+    c.text(title, [x, y, w, 28], 18, 700, INK, LINE);
+    c.gradient_h_argb([x, y + 34, 32, 3], 1, 0xff00_0000 | ACCENT, 0xff00_0000 | ORANGE);
+    c.text(wgt.help, [x, y + 48, w, 118], 13, 400, SUBTEXT, DT_WORDBREAK);
 
     let mut meta: Vec<(&str, String, u32)> = Vec::new();
     match wgt.what {
@@ -1475,11 +1695,11 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
             if s.choices.series_s {
                 meta.push(("REQUIRES", "Xbox Series X mode".into(), AMBER));
             } else {
-                meta.push(("IN-GAME SYNC", "Shared with F1 menu".into(), ROSE));
+                meta.push(("IN-GAME", "Also in the F1 menu".into(), ACCENT_SOFT));
             }
         }
         What::Cap => {
-            meta.push(("IN-GAME SYNC", "Shared with F1 menu".into(), ROSE));
+            meta.push(("IN-GAME", "Also in the F1 menu".into(), ACCENT_SOFT));
         }
         What::FramegenVersion => {
             if s.choices.series_s {
@@ -1494,13 +1714,13 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
             } else if s.choices.fsr == 0 {
                 meta.push(("REQUIRES", "The FSR upscaler".into(), SUBTEXT));
             } else {
-                meta.push(("SWAP CHAIN", OUTPUTS.get(s.choices.output).map_or(OUTPUTS[0].0, |(k, _)| *k).into(), TEAL));
+                meta.push(("SWAP CHAIN", OUTPUTS.get(s.choices.output).map_or(OUTPUTS[0].0, |(k, _)| *k).into(), GOOD));
             }
         }
         What::RayTracing => {
             let (sets, col) = match s.choices.rt {
-                2 => ("VICTORY_HW_RT + 5 companions", TEAL),
-                1 => ("VICTORY_BVH_BUILDER=1", TEAL),
+                2 => ("VICTORY_HW_RT + 5 companions", GOOD),
+                1 => ("VICTORY_BVH_BUILDER=1", GOOD),
                 _ => ("Nothing", DIM),
             };
             meta.push(("SETS", sets.into(), col));
@@ -1511,16 +1731,16 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
         }
         What::Stats => {
             let (sets, col) = match s.choices.stats {
-                3 => ("VICTORY_PANEL=1", TEAL),
-                2 => ("VICTORY_HUD=detail", TEAL),
-                1 => ("VICTORY_FPS_COUNTER=1", TEAL),
+                3 => ("VICTORY_PANEL=1", GOOD),
+                2 => ("VICTORY_HUD=detail", GOOD),
+                1 => ("VICTORY_FPS_COUNTER=1", GOOD),
                 _ => ("Nothing", DIM),
             };
             meta.push(("SETS", sets.into(), col));
             meta.push(("IN GAME", "F3: off, counter, detail, panel".into(), SUBTEXT));
         }
         What::SkipIntro => {
-            meta.push(("SCOPE", "Startup intro only (4K)".into(), TEAL));
+            meta.push(("SCOPE", "Startup intro only (4K)".into(), GOOD));
             meta.push(("CUTSCENES", "Preserved".into(), SUBTEXT));
         }
         What::Record => {
@@ -1529,7 +1749,7 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
         }
         What::Prepare | What::Field(EXE) | What::Browse | What::Shaders | What::Warm | What::WarmAll | What::ToolsLogs | What::OpenRec | What::OpenPresets => {
             let found = Path::new(&s.choices.exe).is_file();
-            meta.push(("GAME BINARY", if found { "Located".into() } else { "Not selected".into() }, if found { TEAL } else { AMBER }));
+            meta.push(("GAME BINARY", if found { "Located".into() } else { "Not selected".into() }, if found { GOOD } else { AMBER }));
             if let Some(b) = s.build() {
                 meta.push(("RUNTIME BUILD", file_name(&b.path), if b.path.is_file() { SUBTEXT } else { AMBER }));
             }
@@ -1546,7 +1766,7 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
                 }
                 CacheHealth::NeedsWork(c) | CacheHealth::Warm(c) => {
                     let (sh_lbl, sh_col) = if c.shaders_fresh {
-                        (format!("Up to date ({})", fmt_num(c.shaders_count)), TEAL)
+                        (format!("Up to date ({})", fmt_num(c.shaders_count)), GOOD)
                     } else if c.shaders_any {
                         ("Rebuild needed".into(), AMBER)
                     } else {
@@ -1558,7 +1778,7 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
                     } else if c.used_missing > 0 {
                         (format!("{} to warm / {}", fmt_num(c.used_missing), fmt_num(c.used_total)), AMBER)
                     } else {
-                        (format!("{} / {} warm", fmt_num(c.used_total), fmt_num(c.used_total)), TEAL)
+                        (format!("{} / {} warm", fmt_num(c.used_total), fmt_num(c.used_total)), GOOD)
                     };
                     meta.push(("USED PIPELINES", pl_lbl, pl_col));
                 }
@@ -1575,22 +1795,28 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
     } else if wgt.kind == Kind::Switch {
         let mut copy = s.choices.clone();
         let on = switch_of(wgt.what, &mut copy).is_some_and(|b| *b);
-        meta.push(("STATE", if on { "Enabled".into() } else { "Disabled".into() }, if on { ROSE } else { DIM }));
+        meta.push(("STATE", if on { "On".into() } else { "Off".into() }, if on { ACCENT_SOFT } else { DIM }));
     }
 
-    let mut ry = my + 14;
-    for (k, v, col) in meta {
-        c.text(k, [x, ry, 130, 22], 11, 600, DIM, LINE);
-        c.text(&v, [x + 130, ry, w - 130, 22], 12, 600, col, LINE | DT_RIGHT);
-        ry += 26;
+    if !meta.is_empty() {
+        let my = y + 174;
+        card(c, [x - 8, my, w + 16, 8 + 28 * meta.len() as i32]);
+        let mut ry = my + 4;
+        for (i, (k, v, col)) in meta.into_iter().enumerate() {
+            if i > 0 {
+                c.line_argb(x + 2, ry, x + w - 2, ry, 1.0, HAIRLINE_SOFT_ARGB);
+            }
+            c.text(k, [x + 4, ry, 130, 28], 11, 700, DIM, LINE);
+            c.text(&v, [x + 134, ry, w - 138, 28], 12, 600, col, LINE | DT_RIGHT);
+            ry += 28;
+        }
     }
 
-    // Compact hint footer in the inspector, tailored per tab.
     let footer_hint = match s.tab {
         Tab::Picture | Tab::Tools => "Click a row to toggle or step; right-click a stepper to step back. Tab and Space work too.  \u{00b7}  Enter starts.",
         Tab::Play | Tab::Controls | Tab::PlayStation | Tab::Advanced => "",
     };
-    c.text(footer_hint, [x, BOTTOM_Y - 56, w, 34], 11, 400, FAINT, DT_WORDBREAK);
+    c.text(footer_hint, [x, BOTTOM_Y - 52, w, 34], 11, 400, FAINT, DT_WORDBREAK);
 }
 
 /// Where a field's frame is: right of its label, or the whole widget when
@@ -1605,10 +1831,10 @@ fn edit_rect(id: i32) -> [i32; 4] {
     let Some(w) = WIDGETS.iter().find(|w| w.what == What::Field(id)) else { return [0, 0, 0, 0] };
     let [x, y, wide, h] = field_frame(w);
     match id {
-        EXTRA => [x + 8, y + 6, wide - 16, h - 12],
+        EXTRA => [x + 10, y + 8, wide - 20, h - 16],
         // (A combo box is as tall as its list when open.)
         VICTORY => [x, y, wide, 340],
-        _ => [x + 10, y + (h - 18) / 2, wide - 20, 18],
+        _ => [x + 12, y + (h - 18) / 2, wide - 24, 18],
     }
 }
 
@@ -1656,26 +1882,55 @@ fn draw_field(c: &Canvas, s: &State, n: usize) {
         c.text(w.label, [x + 12, y, 164, h], 13, 600, if hot { 0xffffff } else { INK }, LINE);
     }
     let frame = field_frame(w);
-    c.round_argb(frame, 3, 0xff00_0000 | FIELD_RGB);
-    c.stroke_round_argb(frame, 3, 1.0, if hot { 0x80ffffff } else { BORDER_CRISP_ARGB });
+    // (Opaque: the native control paints its own ground in this colour.)
+    c.round_argb(frame, 8, 0xff00_0000 | FIELD_RGB);
+    c.stroke_round_argb(frame, 8, 1.0, if hot { 0x50ffffff } else { 0x22ffffff });
     let [ex, ey, ew, eh] = edit_rect(id);
     let text = field_text(id, s);
     let (shown, col) = if text.is_empty() { (cue(id).to_owned(), FAINT) } else { (text, INK) };
     if id == EXTRA {
         c.text(&shown, [ex + 2, ey, ew, eh], 13, 400, col, DT_WORDBREAK | DT_EDITCONTROL);
     } else if id == VICTORY {
-        c.text(&shown, [frame[0] + 8, frame[1], frame[2] - 40, frame[3]], 13, 400, col, LINE);
-        c.text("\u{25be}", [frame[0] + frame[2] - 28, frame[1], 20, frame[3]], 12, 400, SUBTEXT, LINE | DT_CENTER);
+        c.text(&shown, [frame[0] + 10, frame[1], frame[2] - 42, frame[3]], 13, 400, col, LINE);
+        let (ax, ay) = ((frame[0] + frame[2] - 18) as f32, (frame[1] + frame[3] / 2) as f32);
+        c.polyline(&[(ax - 4.0, ay - 2.0), (ax, ay + 2.0), (ax + 4.0, ay - 2.0)], 1.5, 0xff00_0000 | SUBTEXT);
     } else {
         c.text(&shown, [ex + 2, ey - 4, ew, eh + 8], if id == EXE { 14 } else { 13 }, 400, col, LINE);
     }
     focus_ring(c, s, n);
 }
 
-fn draw_settings_stage(c: &Canvas, s: &State) {
-    // Translucent dusk violet-to-plum GTA VI glass wash over the waterfront art.
-    c.gradient_diag_argb([0, TOP_H, WIDTH, BOTTOM_Y - TOP_H], SHELL_TOP_ARGB, SHELL_BOT_ARGB);
+/// Whether a widget sits on a card with the rows round it: a stepper, a
+/// switch, or a field with its label across a whole column.
+fn carded(w: &Widget) -> bool {
+    matches!(w.kind, Kind::Step | Kind::Switch) || (w.kind == Kind::Field && !w.label.is_empty() && w.at[2] >= 500)
+}
 
+/// Whether the next widget is the next row of the same card.
+fn row_follows(n: usize) -> bool {
+    let (a, Some(b)) = (&WIDGETS[n], WIDGETS.get(n + 1)) else { return false };
+    carded(b) && b.scope == a.scope && b.at[0] == a.at[0] && b.at[2] == a.at[2] && b.at[1] == a.at[1] + 40
+}
+
+/// The cards of a settings tab: one under each run of rows 40 apart.
+fn cards(tab: Tab) -> Vec<[i32; 4]> {
+    let mut out: Vec<[i32; 4]> = Vec::new();
+    let mut open = false;
+    for (n, w) in WIDGETS.iter().enumerate() {
+        if w.scope != Scope::Tab(tab) || !carded(w) {
+            continue;
+        }
+        let [x, y, wide, h] = w.at;
+        match out.last_mut() {
+            Some(card) if open => card[3] = y + h + 4 - card[1],
+            _ => out.push([x - 8, y - 4, wide + 16, h + 8]),
+        }
+        open = row_follows(n);
+    }
+    out
+}
+
+fn draw_settings_stage(c: &Canvas, s: &State) {
     // Section headings per tab.
     match s.tab {
         Tab::Picture => {
@@ -1693,27 +1948,30 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
         Tab::Advanced => {
             heading(c, "RENDERER & STREAMING", 42, 70, 520);
             heading(c, "EXTRA SETTINGS", 42, 432, 260);
-            c.text("one NAME=value a line, over all others", [262, 432, 300, 22], 11, 400, DIM, LINE | DT_RIGHT);
+            c.text("one NAME=value a line, over all others", [262, 432, 300, 22], 11, 400, FAINT, LINE | DT_RIGHT);
             heading(c, "RUNTIME BUILD", 590, 70, 520);
             let runs = s.build().map_or_else(String::new, |b| {
                 let missing = if b.path.is_file() { "" } else { "  (not found)" };
                 format!("Runs {}{missing}", b.path.display())
             });
-            c.text(&runs, [602, 134, 508, 20], 11, 400, if runs.ends_with("(not found)") { AMBER } else { DIM }, LINE | DT_PATH_ELLIPSIS);
+            c.text(&runs, [598, 142, 512, 20], 11, 400, if runs.ends_with("(not found)") { AMBER } else { FAINT }, LINE | DT_PATH_ELLIPSIS);
             heading(c, "HARDWARE RAY TRACING & DISPLAY", 590, 174, 520);
             heading(c, "TEST SETUP", 590, 334, 520);
             heading(c, "SAVE AS PRESET", 590, 454, 520);
-            c.line_argb(576, TOP_H + 22, 576, BOTTOM_Y - 24, 1.0, HAIRLINE_ARGB);
         }
         Tab::Play | Tab::Controls | Tab::PlayStation => return,
     }
+    for at in cards(s.tab) {
+        card(c, at);
+    }
 
-    // Determine which widget is highlighted (hovered tab widget, else remembered selection).
+    // The row lit: the one hovered, else the one chosen last.
     let active_idx = s
         .hot
         .filter(|&i| WIDGETS[i].scope == Scope::Tab(s.tab))
         .or_else(|| s.selected.filter(|&i| WIDGETS[i].scope == Scope::Tab(s.tab)))
         .or_else(|| first_inspectable(s.tab));
+    let hot_k = ease_out(s.hot_k());
 
     let mut choices = s.choices.clone();
     for (n, w) in WIDGETS.iter().enumerate() {
@@ -1725,92 +1983,35 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
         let hot = on && s.hot == Some(n);
         let [x, y, wide, h] = w.at;
 
+        if carded(w) && row_follows(n) {
+            c.line_argb(x + 8, y + h + 2, x + wide - 8, y + h + 2, 1.0, HAIRLINE_SOFT_ARGB);
+        }
+        if highlighted && matches!(w.kind, Kind::Step | Kind::Switch) {
+            let k = if s.hot == Some(n) { hot_k } else { 1.0 };
+            c.round_argb([x - 4, y, wide + 8, h], 8, fade(0x14ffffff, k));
+            c.round_argb([x - 4, y + 9, 3, h - 18], 1, fade(0xff00_0000 | ACCENT, k));
+        }
+        let text_col = if !on { FAINT } else { INK };
+
         match w.kind {
             Kind::Step => {
-                if highlighted {
-                    c.selection_bar(w.at);
-                } else {
-                    c.line_argb(x, y + h, x + wide, y + h, 1.0, HAIRLINE_ARGB);
-                }
-                let label_col = if !on {
-                    if highlighted { 0x6c5e78 } else { FAINT }
-                } else if highlighted {
-                    INK_DARK
-                } else {
-                    INK
-                };
-                c.text(w.label, [x + 12, y, 210, h], 14, if highlighted { 600 } else { 400 }, label_col, LINE);
-
+                c.text(w.label, [x + 12, y, 210, h], 14, if highlighted { 600 } else { 400 }, text_col, LINE);
                 let (all, at) = values(w.what, &s.choices);
                 let value = all.get(at).map_or("", String::as_str);
-                let count = format!("{} / {}", at + 1, all.len().max(1));
-
-                let val_col = if !on {
-                    if highlighted { 0x6c5e78 } else { FAINT }
-                } else if highlighted {
-                    INK_DARK
-                } else {
-                    INK
-                };
-                let idx_col = if highlighted { 0x4b3b5a } else { DIM };
-                c.text(value, [x + 216, y, wide - 318, h], 13, 600, val_col, LINE | DT_RIGHT);
-                c.text(&count, [x + wide - 96, y, 42, h], 12, 400, idx_col, LINE | DT_RIGHT);
-                c.text("\u{2039}", [x + wide - 48, y - 2, 20, h], 19, 600, val_col, LINE | DT_CENTER);
-                c.text("\u{203a}", [x + wide - 26, y - 2, 20, h], 19, 600, val_col, LINE | DT_CENTER);
+                c.text(value, [x + 216, y, wide - 334, h], 13, 600, text_col, LINE | DT_RIGHT);
+                draw_steps(c, at, all.len().max(1), x + wide - 64, y + h / 2, highlighted);
+                let arrow = if !on { FAINT } else if highlighted { INK } else { SUBTEXT };
+                draw_arrows(c, w.at, 0xff00_0000 | arrow, false);
             }
             Kind::Switch => {
-                if highlighted {
-                    c.selection_bar(w.at);
-                } else {
-                    c.line_argb(x, y + h, x + wide, y + h, 1.0, HAIRLINE_ARGB);
-                }
                 let set = switch_of(w.what, &mut choices).is_some_and(|b| *b);
-                let label_col = if !on {
-                    if highlighted { 0x6c5e78 } else { FAINT }
-                } else if highlighted {
-                    INK_DARK
-                } else {
-                    INK
-                };
-                c.text(w.label, [x + 12, y, wide - 80, h], 14, if highlighted { 600 } else { 400 }, label_col, LINE);
-
-                // Authentic GTA VI pill toggle (rose-pink track when ON, translucent track when OFF).
-                let track = [x + wide - 48, y + (h - 18) / 2, 36, 18];
-                let track_fill = if set && on {
-                    0xff00_0000 | ROSE_TOGGLE
-                } else if highlighted {
-                    0x583c2648
-                } else {
-                    0x2effffff
-                };
-                let track_border = if set && on {
-                    0x902e1426
-                } else if highlighted {
-                    0x902e1c38
-                } else {
-                    0x70ffffff
-                };
-                c.round_argb(track, 9, track_fill);
-                c.stroke_round_argb(track, 9, 1.0, track_border);
-                let knob_cx = if set { track[0] + track[2] - 9 } else { track[0] + 9 };
-                c.circle_argb(knob_cx, track[1] + 9, 6, if on { 0xffffffff } else { 0xff8b7ca1 });
+                c.text(w.label, [x + 12, y, wide - 80, h], 14, if highlighted { 600 } else { 400 }, text_col, LINE);
+                draw_toggle(c, [x + wide - 50, y + (h - 20) / 2, 38, 20], set, on, s.flip_k(w.what));
             }
             Kind::Button => {
-                let needs_action = on
-                    && ((w.what == What::Shaders && s.cache.needs_shaders())
-                        || (w.what == What::Warm && s.cache.needs_warm()));
-                let (fill, border, fg) = if !on {
-                    (0x14ffffff, HAIRLINE_SOFT_ARGB, FAINT)
-                } else if hot {
-                    (0xffffffff, 0xffffffff, INK_DARK)
-                } else if needs_action {
-                    (0x2800_0000 | AMBER, 0xaa00_0000 | AMBER, AMBER)
-                } else {
-                    (0x1effffff, BORDER_CRISP_ARGB, INK)
-                };
-                c.round_argb(w.at, 3, fill);
-                c.stroke_round_argb(w.at, 3, 1.0, border);
-                c.text(w.label, w.at, 12, 700, fg, LINE | DT_CENTER);
+                let warn = on
+                    && ((w.what == What::Shaders && s.cache.needs_shaders()) || (w.what == What::Warm && s.cache.needs_warm()));
+                draw_button(c, w.at, w.label, on, hot.then_some(hot_k), warn);
                 focus_ring(c, s, n);
             }
             Kind::Field => draw_field(c, s, n),
@@ -1856,24 +2057,26 @@ fn row_edge(r: usize) -> (i32, i32) {
     (if r < 9 { x + w } else { x }, y + h / 2)
 }
 
+/// The colour of something lit on the drawn pads.
+const LIT: u32 = 0xff00_0000 | ACCENT;
+
 /// An original outline of a pad (no artwork of anyone's): body and grips,
 /// bumpers and triggers, sticks, D-pad, four face buttons, View and Menu;
-/// leader lines from the rows, the row in use (`lit`) in rose.
+/// leader lines from the rows, the row in use (`lit`) in the accent.
 fn draw_pad(c: &Canvas, lit: Option<usize>) {
     let (cx, cy) = PAD_CENTER;
     let at = |(dx, dy): (i32, i32)| (cx + dx, cy + dy);
     let part = lit.and_then(|r| CONTROL_ROWS.get(r)).map(|row| row.part);
     let glow = |p: Part| part == Some(p);
-    const LIT: u32 = 0xff00_0000 | ROSE_BRIGHT;
     // Triggers, then bumpers, behind the body.
     for (side, trigger_part, bumper_part) in [(-1, Part::LeftTrigger, Part::LeftBumper), (1, Part::RightTrigger, Part::RightBumper)] {
         let trigger = [cx + side * 136 - 32, cy - 150, 64, 34];
-        c.round_argb(trigger, 12, if glow(trigger_part) { 0xff4a2448 } else { 0xff2a1c3c });
-        let (width, edge) = if glow(trigger_part) { (2.0, LIT) } else { (1.0, 0x66ffffff) };
+        c.round_argb(trigger, 12, if glow(trigger_part) { 0xff3d1f2c } else { 0xff24212c });
+        let (width, edge) = if glow(trigger_part) { (2.0, LIT) } else { (1.0, 0x50ffffff) };
         c.stroke_round_argb(trigger, 12, width, edge);
         let bumper = [cx + side * 132 - 46, cy - 120, 92, 24];
-        c.round_argb(bumper, 10, if glow(bumper_part) { 0xff55294f } else { 0xff352548 });
-        let (width, edge) = if glow(bumper_part) { (2.0, LIT) } else { (1.0, 0x80ffffff) };
+        c.round_argb(bumper, 10, if glow(bumper_part) { 0xff45222f } else { 0xff2c2936 });
+        let (width, edge) = if glow(bumper_part) { (2.0, LIT) } else { (1.0, 0x60ffffff) };
         c.stroke_round_argb(bumper, 10, width, edge);
     }
     const BODY: [(i32, i32); 26] = [
@@ -1882,10 +2085,10 @@ fn draw_pad(c: &Canvas, lit: Option<usize>) {
         (-184, 124), (-196, 92), (-192, 40), (-184, -16), (-172, -60), (-152, -88), (-118, -100), (-70, -94),
     ];
     let body = BODY.map(|(dx, dy)| ((cx + dx) as f32, (cy + dy) as f32));
-    c.curve_argb(&body, 0xf6402a5a, 0xf6221530, 0xa0ffffff);
+    c.curve_argb(&body, 0xf62e2b38, 0xf617151d, 0x70ffffff);
     // A faint inner rim.
     let inner = BODY.map(|(dx, dy)| ((cx as f32) + dx as f32 * 0.93, (cy as f32) + dy as f32 * 0.9 - 2.0));
-    c.curve_argb(&inner, 0x14ffffff, 0x00ffffff, 0x18ffffff);
+    c.curve_argb(&inner, 0x10ffffff, 0x00ffffff, 0x14ffffff);
 
     // Leader lines, under the parts they end at; the lit one last, on top,
     // with a dot where it ends.
@@ -1893,55 +2096,55 @@ fn draw_pad(c: &Canvas, lit: Option<usize>) {
     order.extend(lit.filter(|&r| r < CONTROL_ROWS.len()));
     for r in order {
         let mut from = row_edge(r);
-        let (width, argb) = if lit == Some(r) { (1.6, LIT) } else { (1.0, 0x48ffffff) };
+        let (width, argb) = if lit == Some(r) { (1.6, LIT) } else { (1.0, 0x3cffffff) };
         for (i, &point) in CONTROL_ROWS[r].route.iter().enumerate() {
             // The first point is level with the row.
             let to = if i == 0 { (cx + point.0, from.1) } else { at(point) };
             c.line_argb(from.0, from.1, to.0, to.1, width, argb);
             from = to;
         }
-        let dot = if lit == Some(r) { 0xff00_0000 | ROSE_BRIGHT } else { 0x90ffffff };
+        let dot = if lit == Some(r) { LIT } else { 0x80ffffff };
         c.circle_argb(from.0, from.1, 2, dot);
     }
 
     // Sticks.
     for ((dx, dy), p) in [((-108, -38), Part::LeftStick), ((58, 18), Part::RightStick)] {
         let (x, y) = at((dx, dy));
-        c.circle_argb(x, y, 25, 0xff160e22);
-        let (width, edge) = if glow(p) { (2.0, LIT) } else { (1.0, 0x70ffffff) };
+        c.circle_argb(x, y, 25, 0xff111016);
+        let (width, edge) = if glow(p) { (2.0, LIT) } else { (1.0, 0x5cffffff) };
         c.ring_argb(x, y, 25, width, edge);
-        c.circle_argb(x, y, 16, if glow(p) { 0xff57304f } else { 0xff3d2b55 });
-        c.ring_argb(x, y, 16, 1.0, 0x50ffffff);
-        c.ring_argb(x, y, 10, 1.0, 0x24ffffff);
+        c.circle_argb(x, y, 16, if glow(p) { 0xff4a2534 } else { 0xff2f2c39 });
+        c.ring_argb(x, y, 16, 1.0, 0x44ffffff);
+        c.ring_argb(x, y, 10, 1.0, 0x1effffff);
     }
     // D-pad: the arm in use lit.
     let (x, y) = at((-58, 18));
     c.circle_argb(x, y, 27, 0x50000000);
-    c.round_argb([x - 24, y - 8, 48, 16], 3, 0xff4a3862);
-    c.round_argb([x - 8, y - 24, 16, 48], 3, 0xff4a3862);
+    c.round_argb([x - 24, y - 8, 48, 16], 3, 0xff383542);
+    c.round_argb([x - 8, y - 24, 16, 48], 3, 0xff383542);
     let (xf, yf) = (x as f32, y as f32);
     for ((dx, dy), p) in [((0, -1), Part::PadUp), ((0, 1), Part::PadDown), ((-1, 0), Part::PadLeft), ((1, 0), Part::PadRight)] {
         if glow(p) {
-            c.round_argb([x + dx * 16 - 8, y + dy * 16 - 8, 16, 16], 3, 0xff00_0000 | ROSE_BRIGHT);
+            c.round_argb([x + dx * 16 - 8, y + dy * 16 - 8, 16, 16], 3, LIT);
         }
         let (dx, dy) = (dx as f32, dy as f32);
         let (tx, ty) = (xf + dx * 17.0, yf + dy * 17.0);
         let (px_, py_) = (dy, -dx);
         let tip = (tx + dx * 4.0, ty + dy * 4.0);
-        let arrow = if glow(p) { 0xffffffff } else { 0xa0ffffff };
+        let arrow = if glow(p) { 0xffffffff } else { 0x9cffffff };
         c.triangle_argb([tip, (tx + px_ * 4.0, ty + py_ * 4.0), (tx - px_ * 4.0, ty - py_ * 4.0)], arrow);
     }
     // Face buttons, each in a colour of ours.
     for (label, (dx, dy), rgb, p) in [
         ("Y", (108, -54), AMBER, Part::FaceY),
-        ("X", (84, -30), ORANGE, Part::FaceX),
-        ("B", (132, -30), ROSE_BRIGHT, Part::FaceB),
-        ("A", (108, -6), TEAL, Part::FaceA),
+        ("X", (84, -30), 0x7fa8ff, Part::FaceX),
+        ("B", (132, -30), ACCENT, Part::FaceB),
+        ("A", (108, -6), GOOD, Part::FaceA),
     ] {
         let (x, y) = at((dx, dy));
-        c.circle_argb(x, y, 11, 0xff1c1228);
-        c.circle_argb(x, y, 11, if glow(p) { 0x7000_0000 | rgb } else { 0x3000_0000 | rgb });
-        c.ring_argb(x, y, 11, 1.4, 0xd000_0000 | rgb);
+        c.circle_argb(x, y, 11, 0xff17151d);
+        c.circle_argb(x, y, 11, if glow(p) { 0x7000_0000 | rgb } else { 0x2600_0000 | rgb });
+        c.ring_argb(x, y, 11, 1.4, 0xc800_0000 | rgb);
         if glow(p) {
             c.ring_argb(x, y, 15, 2.0, LIT);
         }
@@ -1951,13 +2154,13 @@ fn draw_pad(c: &Canvas, lit: Option<usize>) {
     for (dx, p) in [(-28, Part::View), (28, Part::Menu)] {
         let (x, y) = at((dx, -56));
         let key = [x - 9, y - 6, 18, 12];
-        c.round_argb(key, 5, if glow(p) { 0xff00_0000 | ROSE_BRIGHT } else { 0xff2a1c3c });
-        c.stroke_round_argb(key, 5, 1.0, if glow(p) { LIT } else { 0x80ffffff });
+        c.round_argb(key, 5, if glow(p) { LIT } else { 0xff24212c });
+        c.stroke_round_argb(key, 5, 1.0, if glow(p) { LIT } else { 0x60ffffff });
     }
     let (x, y) = at((0, -78));
-    c.circle_argb(x, y, 13, 0xff1c1228);
-    c.ring_argb(x, y, 13, 1.4, 0xc000_0000 | ROSE);
-    c.draw_vi_monogram(x as f32 - 6.5, y as f32 - 5.0, 10.0, 0xee00_0000 | ROSE);
+    c.circle_argb(x, y, 13, 0xff15131b);
+    c.ring_argb(x, y, 13, 1.4, 0xb000_0000 | ACCENT);
+    c.monogram(x as f32 - 5.6, y as f32 - 4.0, 8.0, 0xff00_0000 | ACCENT_SOFT);
 }
 
 fn capture_prompt(k: &Capture) -> String {
@@ -1971,10 +2174,37 @@ fn capture_prompt(k: &Capture) -> String {
     format!("{what}: {how}  \u{00b7}  Esc cancels  \u{00b7}  Delete keeps only the first key")
 }
 
+/// A row of the Controls or PS5 PAD tab: its ground, by how it is in use.
+fn draw_bind_ground(c: &Canvas, at: [i32; 4], hover: Option<f32>, capturing: bool) {
+    let (fill, border) = if capturing { (0x2600_0000 | ACCENT, 0xc000_0000 | ACCENT) } else { (0x0dffffff, 0x16ffffff) };
+    c.round_argb(at, 8, fill);
+    c.stroke_round_argb(at, 8, 1.0, border);
+    if let Some(k) = hover.filter(|_| !capturing) {
+        c.round_argb(at, 8, fade(0x10ffffff, k));
+        c.stroke_round_argb(at, 8, 1.0, fade(0x38ffffff, k));
+    }
+}
+
+/// The pad input's name in a small tinted chip at the left of a row.
+fn draw_tag(c: &Canvas, at: [i32; 4], strong: bool) -> [i32; 4] {
+    let [x, y, _, h] = at;
+    let chip = [x + 6, y + 6, 58, h - 12];
+    c.round_argb(chip, 6, if strong { 0x4400_0000 | ACCENT } else { 0x2200_0000 | ACCENT });
+    chip
+}
+
+/// A setting row of the Controls or PS5 PAD tab, on its own small card.
+fn draw_setting_ground(c: &Canvas, at: [i32; 4], hover: Option<f32>) {
+    c.round_argb(at, RADIUS, CARD_ARGB);
+    c.stroke_round_argb(at, RADIUS, 1.0, CARD_EDGE_ARGB);
+    if let Some(k) = hover {
+        c.round_argb(at, RADIUS, fade(0x10ffffff, k));
+    }
+}
+
 fn draw_controls_stage(c: &Canvas, s: &State) {
-    c.gradient_diag_argb([0, TOP_H, WIDTH, BOTTOM_Y - TOP_H], SHELL_TOP_ARGB, SHELL_BOT_ARGB);
-    c.text("KEYBOARD & MOUSE", [30, 64, 400, 22], 13, 700, INK, LINE);
-    c.text("The game's pad on the keyboard and mouse, beside any controller.", [430, 64, 692, 22], 11, 400, DIM, LINE | DT_RIGHT);
+    heading(c, "KEYBOARD & MOUSE", 30, 64, 400);
+    c.text("The game's pad on the keyboard and mouse, beside any controller.", [430, 64, 692, 22], 11, 400, FAINT, LINE | DT_RIGHT);
 
     let capture_row = s.capture.map(|k| k.row);
     let hot_row = s.hot.and_then(|n| match WIDGETS[n].what {
@@ -1982,25 +2212,23 @@ fn draw_controls_stage(c: &Canvas, s: &State) {
         _ => None,
     });
     draw_pad(c, capture_row.or(hot_row));
+    let hot_k = ease_out(s.hot_k());
 
     for (n, w) in WIDGETS.iter().enumerate() {
         if w.scope != Scope::Tab(Tab::Controls) {
             continue;
         }
         let hot = s.hot == Some(n);
+        let hover = hot.then_some(hot_k);
         let [x, y, wide, h] = w.at;
         match w.what {
             What::Bind(r) => {
                 let r = usize::from(r);
                 let row = &CONTROL_ROWS[r];
                 let capturing = capture_row == Some(r);
-                let fill = if capturing { 0x3800_0000 | ROSE } else if hot { 0x2affffff } else { 0x14ffffff };
-                let border = if capturing { 0xd000_0000 | ROSE_BRIGHT } else if hot { 0x66ffffff } else { HAIRLINE_SOFT_ARGB };
-                c.round_argb(w.at, 3, fill);
-                c.stroke_round_argb(w.at, 3, 1.0, border);
-                let chip = [x + 6, y + 6, 58, h - 12];
-                c.round_argb(chip, 3, 0x2800_0000 | ROSE);
-                c.text(row.tag, chip, 10, 700, ROSE_TOGGLE, LINE | DT_CENTER);
+                draw_bind_ground(c, w.at, hover, capturing);
+                let chip = draw_tag(c, w.at, capturing || hot);
+                c.text(row.tag, chip, 10, 700, ACCENT_SOFT, LINE | DT_CENTER);
                 c.text(row.action, [x + 72, y, 130, h], 13, 600, INK, LINE);
                 let label_end = x + 72 + c.text_width(row.action, 13, 600) + 10;
                 let right = x + wide - 6;
@@ -2011,7 +2239,7 @@ fn draw_controls_stage(c: &Canvas, s: &State) {
                     } else {
                         "PRESS A KEY".into()
                     };
-                    c.text(&prompt, [label_end, y, right - label_end, h], 11, 700, ROSE_BRIGHT, LINE | DT_RIGHT);
+                    c.text(&prompt, [label_end, y, right - label_end, h], 11, 700, ACCENT_SOFT, LINE | DT_RIGHT);
                     continue;
                 }
                 let names = row_keys(row, &s.controls);
@@ -2019,49 +2247,22 @@ fn draw_controls_stage(c: &Canvas, s: &State) {
                     c.text("UNBOUND", [label_end, y, right - label_end, h], 11, 700, AMBER, LINE | DT_RIGHT);
                     continue;
                 }
-                // Key caps from the right, as many as fit.
-                let mut cx = right;
-                let widths: Vec<i32> = names.iter().map(|n| (c.text_width(n, 11, 700) + 14).max(24)).collect();
-                for (name, cw) in names.iter().zip(&widths).rev() {
-                    if cx - cw < label_end {
-                        break;
-                    }
-                    cx -= cw;
-                    let cap = [cx, y + 5, *cw, h - 10];
-                    let mouse = name.ends_with("MB") || name.starts_with("MB");
-                    c.round_argb(cap, 4, if mouse { 0x2a00_0000 | ROSE } else { 0x2cffffff });
-                    c.stroke_round_argb(cap, 4, 1.0, if mouse { 0x9000_0000 | ROSE } else { 0x70ffffff });
-                    c.line_argb(cap[0] + 3, cap[1] + cap[3] - 1, cap[0] + cap[2] - 3, cap[1] + cap[3] - 1, 1.0, 0x30ffffff);
-                    c.text(name, cap, 11, 700, INK, LINE | DT_CENTER);
-                    cx -= 5;
-                }
+                draw_key_caps(c, &names, label_end, right, y, h, INK);
             }
             What::MouseSens => {
-                c.round_argb(w.at, 3, if hot { 0x2affffff } else { 0x14ffffff });
-                c.stroke_round_argb(w.at, 3, 1.0, if hot { 0x66ffffff } else { HAIRLINE_SOFT_ARGB });
-                c.text(w.label, [x + 12, y, 180, h], 13, 600, INK, LINE);
+                draw_setting_ground(c, w.at, hover);
+                c.text(w.label, [x + 14, y, 180, h], 13, 600, INK, LINE);
                 let value = format!("{:.2}", s.controls.mouse_sens);
-                c.text(&value, [x + wide - 120, y, 66, h], 13, 700, INK, LINE | DT_RIGHT);
-                c.text("\u{2039}", [x + wide - 48, y - 2, 20, h], 19, 600, INK, LINE | DT_CENTER);
-                c.text("\u{203a}", [x + wide - 26, y - 2, 20, h], 19, 600, INK, LINE | DT_CENTER);
+                c.text(&value, [x + wide - 124, y, 66, h], 13, 700, INK, LINE | DT_RIGHT);
+                draw_arrows(c, w.at, 0xff00_0000 | if hot { INK } else { SUBTEXT }, false);
             }
             What::InvertY | What::MouseLook => {
                 let set = if w.what == What::InvertY { s.controls.invert_y } else { s.controls.mouse_look };
-                c.round_argb(w.at, 3, if hot { 0x2affffff } else { 0x14ffffff });
-                c.stroke_round_argb(w.at, 3, 1.0, if hot { 0x66ffffff } else { HAIRLINE_SOFT_ARGB });
-                c.text(w.label, [x + 12, y, wide - 70, h], 13, 600, INK, LINE);
-                let track = [x + wide - 48, y + (h - 18) / 2, 36, 18];
-                c.round_argb(track, 9, if set { 0xff00_0000 | ROSE_TOGGLE } else { 0x2effffff });
-                c.stroke_round_argb(track, 9, 1.0, if set { 0x902e1426 } else { 0x70ffffff });
-                let knob_cx = if set { track[0] + track[2] - 9 } else { track[0] + 9 };
-                c.circle_argb(knob_cx, track[1] + 9, 6, 0xffffffff);
+                draw_setting_ground(c, w.at, hover);
+                c.text(w.label, [x + 14, y, wide - 70, h], 13, 600, INK, LINE);
+                draw_toggle(c, [x + wide - 50, y + (h - 20) / 2, 38, 20], set, true, s.flip_k(w.what));
             }
-            What::ResetControls => {
-                let (fill, border, fg) = if hot { (0xffffffff, 0xffffffff, INK_DARK) } else { (0x1effffff, BORDER_CRISP_ARGB, INK) };
-                c.round_argb(w.at, 3, fill);
-                c.stroke_round_argb(w.at, 3, 1.0, border);
-                c.text(w.label, w.at, 12, 700, fg, LINE | DT_CENTER);
-            }
+            What::ResetControls => draw_button(c, w.at, w.label, true, hover, false),
             _ => {}
         }
     }
@@ -2069,8 +2270,8 @@ fn draw_controls_stage(c: &Canvas, s: &State) {
     // What to do now, or what the last change did.
     let band = [30, 428, 1092, 32];
     if let Some(k) = &s.capture {
-        c.round_argb(band, 3, 0x3000_0000 | ROSE);
-        c.stroke_round_argb(band, 3, 1.0, 0x9000_0000 | ROSE_BRIGHT);
+        c.round_argb(band, 8, 0x2400_0000 | ACCENT);
+        c.stroke_round_argb(band, 8, 1.0, 0x8c00_0000 | ACCENT);
         let mut text = capture_prompt(k);
         if !s.controls_note.is_empty() {
             text = format!("{text}  \u{00b7}  {}", s.controls_note);
@@ -2086,7 +2287,8 @@ fn draw_controls_stage(c: &Canvas, s: &State) {
             LINE,
         );
     } else {
-        c.text(&s.controls_note, [44, 428, 1064, 32], 12, 600, TEAL, LINE);
+        c.circle_argb(48, 444, 3, 0xff00_0000 | GOOD);
+        c.text(&s.controls_note, [58, 428, 1050, 32], 12, 600, GOOD, LINE);
     }
     c.text(
         "Kept in %LOCALAPPDATA%\\revictory\\controls.txt (lines of your own stay)  \u{00b7}  The game reads it when it starts",
@@ -2101,28 +2303,22 @@ fn draw_controls_stage(c: &Canvas, s: &State) {
 /// A PlayStation face button's symbol around `(x, y)`, `r` from its middle.
 fn draw_symbol(c: &Canvas, symbol: Symbol, x: i32, y: i32, r: i32, width: f32, argb: u32) {
     let (xf, yf, rf) = (x as f32, y as f32, r as f32);
-    let line = |a: (f32, f32), b: (f32, f32)| c.line_argb(a.0.round() as i32, a.1.round() as i32, b.0.round() as i32, b.1.round() as i32, width, argb);
     match symbol {
         Symbol::Triangle => {
             let top = (xf, yf - rf);
             let left = (xf - rf * 0.95, yf + rf * 0.7);
             let right = (xf + rf * 0.95, yf + rf * 0.7);
-            line(top, left);
-            line(left, right);
-            line(right, top);
+            c.polyline(&[top, left, right, top], width, argb);
         }
         Symbol::Circle => c.ring_argb(x, y, r, width, argb),
         Symbol::Cross => {
             let d = rf * 0.85;
-            line((xf - d, yf - d), (xf + d, yf + d));
-            line((xf - d, yf + d), (xf + d, yf - d));
+            c.polyline(&[(xf - d, yf - d), (xf + d, yf + d)], width, argb);
+            c.polyline(&[(xf - d, yf + d), (xf + d, yf - d)], width, argb);
         }
         Symbol::Square => {
             let d = rf * 0.8;
-            line((xf - d, yf - d), (xf + d, yf - d));
-            line((xf + d, yf - d), (xf + d, yf + d));
-            line((xf + d, yf + d), (xf - d, yf + d));
-            line((xf - d, yf + d), (xf - d, yf - d));
+            c.polyline(&[(xf - d, yf - d), (xf + d, yf - d), (xf + d, yf + d), (xf - d, yf + d), (xf - d, yf - d)], width, argb);
         }
     }
 }
@@ -2138,23 +2334,22 @@ fn ps_row_edge(r: usize) -> (i32, i32) {
 /// bar beside it (`light`, its colour), Create and Options, the D-pad's
 /// four keys, the four symbol buttons, both sticks low in the middle with the
 /// PS and mute buttons between them, L1/L2 and R1/R2; leader lines from the
-/// rows, the row in use (`lit`) in rose.
+/// rows, the row in use (`lit`) in the accent.
 fn draw_dualsense(c: &Canvas, lit: Option<usize>, light: u32) {
     let (cx, cy) = PAD_CENTER;
     let at = |(dx, dy): (i32, i32)| (cx + dx, cy + dy);
     let part = lit.and_then(|r| PS_ROWS.get(r)).map(|row| row.part);
     let glow = |p: Part| part == Some(p);
-    const LIT: u32 = 0xff00_0000 | ROSE_BRIGHT;
     const KEY: u32 = 0xff2b2834;
     const KEY_EDGE: u32 = 0x60000000;
     // L2/R2, then L1/R1, behind the shell.
     for (side, trigger_part, bumper_part) in [(-1, Part::LeftTrigger, Part::LeftBumper), (1, Part::RightTrigger, Part::RightBumper)] {
         let trigger = [if side < 0 { cx - 166 } else { cx + 100 }, cy - 152, 66, 34];
-        c.round_argb(trigger, 12, if glow(trigger_part) { 0xff4a2448 } else { 0xff2d2a36 });
+        c.round_argb(trigger, 12, if glow(trigger_part) { 0xff3d1f2c } else { 0xff2d2a36 });
         let (width, edge) = if glow(trigger_part) { (2.0, LIT) } else { (1.0, 0x66ffffff) };
         c.stroke_round_argb(trigger, 12, width, edge);
         let bumper = [if side < 0 { cx - 172 } else { cx + 80 }, cy - 118, 92, 20];
-        c.round_argb(bumper, 8, if glow(bumper_part) { 0xff55294f } else { 0xff3a3644 });
+        c.round_argb(bumper, 8, if glow(bumper_part) { 0xff45222f } else { 0xff3a3644 });
         let (width, edge) = if glow(bumper_part) { (2.0, LIT) } else { (1.0, 0x80ffffff) };
         c.stroke_round_argb(bumper, 8, width, edge);
     }
@@ -2165,7 +2360,7 @@ fn draw_dualsense(c: &Canvas, lit: Option<usize>, light: u32) {
         (-190, 114), (-196, 76), (-192, 16), (-184, -38), (-172, -76), (-150, -98), (-112, -104), (-60, -98),
     ];
     let shell = SHELL.map(|(dx, dy)| ((cx + dx) as f32, (cy + dy) as f32));
-    c.curve_argb(&shell, 0xfff1eef6, 0xffc9c3d6, 0xd0ffffff);
+    c.curve_argb(&shell, 0xffeeebf3, 0xffc5c0d0, 0xd0ffffff);
     // The dark middle the sticks sit in.
     const MIDDLE: [(i32, i32); 14] = [
         (-96, -40), (-50, -32), (0, -30), (50, -32), (96, -40), (112, -8), (104, 30), (84, 54), (48, 62), (0, 64),
@@ -2190,13 +2385,13 @@ fn draw_dualsense(c: &Canvas, lit: Option<usize>, light: u32) {
     order.extend(lit.filter(|&r| r < PS_ROWS.len()));
     for r in order {
         let mut from = ps_row_edge(r);
-        let (width, argb) = if lit == Some(r) { (1.6, LIT) } else { (1.0, 0xc0968ab0) };
+        let (width, argb) = if lit == Some(r) { (1.6, LIT) } else { (1.0, 0xb08e88a0) };
         for (i, &point) in PS_ROWS[r].route.iter().enumerate() {
             let to = if i == 0 { (cx + point.0, from.1) } else { at(point) };
             c.line_argb(from.0, from.1, to.0, to.1, width, argb);
             from = to;
         }
-        c.circle_argb(from.0, from.1, 2, if lit == Some(r) { LIT } else { 0xff968ab0 });
+        c.circle_argb(from.0, from.1, 2, if lit == Some(r) { LIT } else { 0xff8e88a0 });
     }
 
     // Create and Options beside the touchpad.
@@ -2219,13 +2414,13 @@ fn draw_dualsense(c: &Canvas, lit: Option<usize>, light: u32) {
     }
     // The symbol buttons, each symbol in a colour of ours.
     for (symbol, (dx, dy), rgb, p) in [
-        (Symbol::Triangle, (130, -62), TEAL, Part::FaceY),
-        (Symbol::Circle, (152, -40), ROSE_BRIGHT, Part::FaceB),
+        (Symbol::Triangle, (130, -62), GOOD, Part::FaceY),
+        (Symbol::Circle, (152, -40), ACCENT, Part::FaceB),
         (Symbol::Cross, (130, -18), 0x7fa8ff, Part::FaceA),
         (Symbol::Square, (108, -40), 0xe58ae0, Part::FaceX),
     ] {
         let (x, y) = at((dx, dy));
-        c.circle_argb(x, y, 11, if glow(p) { 0xff4a2448 } else { KEY });
+        c.circle_argb(x, y, 11, if glow(p) { 0xff3d1f2c } else { KEY });
         c.ring_argb(x, y, 11, 1.0, KEY_EDGE);
         if glow(p) {
             c.ring_argb(x, y, 15, 2.0, LIT);
@@ -2238,7 +2433,7 @@ fn draw_dualsense(c: &Canvas, lit: Option<usize>, light: u32) {
         c.circle_argb(x, y, 22, 0xff0c0a10);
         let (width, edge) = if glow(p) { (2.0, LIT) } else { (1.0, 0x70ffffff) };
         c.ring_argb(x, y, 22, width, edge);
-        c.circle_argb(x, y, 14, if glow(p) { 0xff57304f } else { 0xff2b2834 });
+        c.circle_argb(x, y, 14, if glow(p) { 0xff4a2534 } else { 0xff2b2834 });
         c.ring_argb(x, y, 14, 1.0, 0x50ffffff);
         c.ring_argb(x, y, 9, 1.0, 0x24ffffff);
     }
@@ -2246,12 +2441,12 @@ fn draw_dualsense(c: &Canvas, lit: Option<usize>, light: u32) {
     let (x, y) = at((0, 26));
     c.circle_argb(x, y, 10, 0xff1a1722);
     c.ring_argb(x, y, 10, 1.0, 0x60ffffff);
-    c.draw_vi_monogram(x as f32 - 5.0, y as f32 - 4.0, 8.0, 0xcc00_0000 | ROSE);
+    c.monogram(x as f32 - 4.9, y as f32 - 3.5, 7.0, 0xff00_0000 | ACCENT_SOFT);
     c.round_argb([x - 7, y + 18, 14, 5], 2, 0xff3a3644);
 }
 
-/// Small key caps from `right` leftward, as many as fit after `left`.
-fn draw_key_caps(c: &Canvas, names: &[String], left: i32, right: i32, y: i32, h: i32) {
+/// Key caps from `right` leftward, as many as fit after `left`.
+fn draw_key_caps(c: &Canvas, names: &[String], left: i32, right: i32, y: i32, h: i32, ink: u32) {
     let mut cx = right;
     for name in names.iter().rev() {
         let cw = (c.text_width(name, 11, 700) + 14).max(24);
@@ -2261,22 +2456,22 @@ fn draw_key_caps(c: &Canvas, names: &[String], left: i32, right: i32, y: i32, h:
         cx -= cw;
         let cap = [cx, y + 5, cw, h - 10];
         let mouse = name.ends_with("MB") || name.starts_with("MB");
-        c.round_argb(cap, 4, if mouse { 0x2a00_0000 | ROSE } else { 0x22ffffff });
-        c.stroke_round_argb(cap, 4, 1.0, if mouse { 0x9000_0000 | ROSE } else { 0x58ffffff });
-        c.text(name, cap, 11, 700, SUBTEXT, LINE | DT_CENTER);
+        c.round_argb(cap, 6, if mouse { 0x2600_0000 | ACCENT } else { 0x1cffffff });
+        c.stroke_round_argb(cap, 6, 1.0, if mouse { 0x8000_0000 | ACCENT } else { 0x34ffffff });
+        c.line_argb(cap[0] + 4, cap[1] + cap[3] - 1, cap[0] + cap[2] - 4, cap[1] + cap[3] - 1, 1.0, 0x24ffffff);
+        c.text(name, cap, 11, 700, ink, LINE | DT_CENTER);
         cx -= 5;
     }
 }
 
 fn draw_playstation_stage(c: &Canvas, s: &State) {
-    c.gradient_diag_argb([0, TOP_H, WIDTH, BOTTOM_Y - TOP_H], SHELL_TOP_ARGB, SHELL_BOT_ARGB);
-    c.text("PLAYSTATION PAD", [30, 64, 400, 22], 13, 700, INK, LINE);
+    heading(c, "PLAYSTATION PAD", 30, 64, 400);
     c.text(
         "DualSense, DualSense Edge or DualShock 4, USB or Bluetooth: no Steam Input needed  \u{00b7}  keys: the keyboard's for the same",
         [380, 64, 742, 22],
         11,
         400,
-        DIM,
+        FAINT,
         LINE | DT_RIGHT,
     );
 
@@ -2290,24 +2485,24 @@ fn draw_playstation_stage(c: &Canvas, s: &State) {
         _ => 0xff5a5f7a,
     };
     draw_dualsense(c, hot_row, light);
+    let hot_k = ease_out(s.hot_k());
 
     for (n, w) in WIDGETS.iter().enumerate() {
         if w.scope != Scope::Tab(Tab::PlayStation) {
             continue;
         }
         let hot = s.hot == Some(n);
+        let hover = hot.then_some(hot_k);
         let [x, y, wide, h] = w.at;
         match w.what {
             What::PsRow(r) => {
                 let row = &PS_ROWS[usize::from(r)];
                 let control = &CONTROL_ROWS[row.control];
-                c.round_argb(w.at, 3, if hot { 0x2affffff } else { 0x14ffffff });
-                c.stroke_round_argb(w.at, 3, 1.0, if hot { 0x66ffffff } else { HAIRLINE_SOFT_ARGB });
-                let chip = [x + 6, y + 6, 58, h - 12];
-                c.round_argb(chip, 3, 0x2800_0000 | ROSE);
+                draw_bind_ground(c, w.at, hover, false);
+                let chip = draw_tag(c, w.at, hot);
                 match row.symbol {
-                    Some(symbol) => draw_symbol(c, symbol, chip[0] + chip[2] / 2, chip[1] + chip[3] / 2, 6, 1.6, 0xff00_0000 | ROSE_TOGGLE),
-                    None => c.text(row.tag, chip, 10, 700, ROSE_TOGGLE, LINE | DT_CENTER),
+                    Some(symbol) => draw_symbol(c, symbol, chip[0] + chip[2] / 2, chip[1] + chip[3] / 2, 6, 1.6, 0xff00_0000 | ACCENT_SOFT),
+                    None => c.text(row.tag, chip, 10, 700, ACCENT_SOFT, LINE | DT_CENTER),
                 }
                 c.text(control.action, [x + 72, y, 130, h], 13, 600, INK, LINE);
                 let label_end = x + 72 + c.text_width(control.action, 13, 600) + 10;
@@ -2315,19 +2510,17 @@ fn draw_playstation_stage(c: &Canvas, s: &State) {
                 if names.is_empty() {
                     c.text("NO KEY", [label_end, y, x + wide - 6 - label_end, h], 11, 700, FAINT, LINE | DT_RIGHT);
                 } else {
-                    draw_key_caps(c, &names, label_end, x + wide - 6, y, h);
+                    draw_key_caps(c, &names, label_end, x + wide - 6, y, h, SUBTEXT);
                 }
                 focus_ring(c, s, n);
             }
             What::Pad => {
-                c.round_argb(w.at, 3, if hot { 0x2affffff } else { 0x14ffffff });
-                c.stroke_round_argb(w.at, 3, 1.0, if hot { 0x66ffffff } else { HAIRLINE_SOFT_ARGB });
-                c.text(w.label, [x + 12, y, 180, h], 13, 600, INK, LINE);
+                draw_setting_ground(c, w.at, hover);
+                c.text(w.label, [x + 14, y, 180, h], 13, 600, INK, LINE);
                 let (all, at) = values(What::Pad, &s.choices);
                 let value = all.get(at).map_or("", String::as_str);
-                c.text(value, [x + wide - 220, y, 166, h], 13, 700, if s.choices.pad == 0 { DIM } else { INK }, LINE | DT_RIGHT);
-                c.text("\u{2039}", [x + wide - 48, y - 2, 20, h], 19, 600, INK, LINE | DT_CENTER);
-                c.text("\u{203a}", [x + wide - 26, y - 2, 20, h], 19, 600, INK, LINE | DT_CENTER);
+                c.text(value, [x + wide - 230, y, 166, h], 13, 700, if s.choices.pad == 0 { DIM } else { INK }, LINE | DT_RIGHT);
+                draw_arrows(c, w.at, 0xff00_0000 | if hot { INK } else { SUBTEXT }, false);
                 focus_ring(c, s, n);
             }
             _ => {}
@@ -2342,11 +2535,10 @@ fn draw_playstation_stage(c: &Canvas, s: &State) {
     };
     let mut ex = 516;
     for (name, on) in effects {
-        let cw = c.text_width(name, 10, 700) + 20;
-        let chip = [ex, 478, cw, 24];
-        c.round_argb(chip, 3, if on { 0x2400_0000 | TEAL } else { 0x10ffffff });
-        c.stroke_round_argb(chip, 3, 1.0, if on { 0x9000_0000 | TEAL } else { HAIRLINE_SOFT_ARGB });
-        c.text(name, chip, 10, 700, if on { TEAL } else { FAINT }, LINE | DT_CENTER);
+        let cw = c.text_width(name, 10, 700) + 22;
+        let chip = [ex, 479, cw, 22];
+        c.round_argb(chip, 11, if on { 0x2200_0000 | GOOD } else { 0x0cffffff });
+        c.text(name, chip, 10, 700, if on { GOOD } else { FAINT }, LINE | DT_CENTER);
         ex += cw + 8;
     }
 
@@ -2368,51 +2560,41 @@ fn draw_playstation_stage(c: &Canvas, s: &State) {
     );
 }
 
-
 fn draw_bottom_bar(c: &Canvas, s: &State) {
     c.fill_rect_argb([0, BOTTOM_Y, WIDTH, BOTTOM_H], BOTTOM_BAR_ARGB);
     c.line_argb(0, BOTTOM_Y, WIDTH, BOTTOM_Y, 1.0, HAIRLINE_ARGB);
-    // Subtle GTA VI rose-pink shimmer accent fading across the left half of the dock edge.
-    c.gradient_h_argb([0, BOTTOM_Y + 1, 460, 2], 0, 0x9000_0000 | ROSE_TOGGLE, ROSE_TOGGLE);
 
-    // Left: live system & launcher status strip (status headline + compact status chips + telemetry line).
+    // Left: what state the launcher is in, a few chips, and one line of
+    // detail (hover help, the job, the last message, or what will run).
     let exe_ok = Path::new(&s.choices.exe).is_file();
     let busy = BUSY.load(Ordering::Acquire);
     let is_error = s.status.starts_with("Ended with") || s.status.starts_with("Not started");
     let (dot_col, state_label, state_col) = if busy {
-        (ROSE_BRIGHT, "WORKING", ROSE_BRIGHT)
+        (ACCENT, "Working", ACCENT_SOFT)
     } else if !exe_ok {
-        (AMBER, "GAME MISSING", AMBER)
+        (AMBER, "Game missing", AMBER)
     } else if is_error {
-        (AMBER, "NOT STARTED", AMBER)
+        (AMBER, "Not started", AMBER)
     } else {
-        (TEAL, "READY TO PLAY", INK)
+        (GOOD, "Ready to play", INK)
     };
+    let hot_k = ease_out(s.hot_k());
 
     if let Some((n, area)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::StatusArea) {
         if let Some(p) = &s.progress {
-            // Live embedded progress bar for shader translation & pipeline warming.
             let x = area.at[0] + 6;
             let w = area.at[2] - 16;
             let row1_y = area.at[1] + 2;
-            c.circle_argb(x + 4, row1_y + 10, 4, 0xff00_0000 | ROSE_BRIGHT);
-            let heading = if p.steps > 1 {
-                format!("STEP {}/{}  \u{00b7}  {}", p.step, p.steps, p.title.to_ascii_uppercase())
-            } else {
-                p.title.to_ascii_uppercase()
-            };
-            c.text(&heading, [x + 16, row1_y, w - 116, 20], 12, 700, INK, LINE);
-            let pct_text = if p.total > 0 {
-                format!("{}%", (p.done.min(p.total) * 100) / p.total)
-            } else {
-                "WORKING".to_owned()
-            };
-            let pct_col = if p.total > 0 && p.done >= p.total { TEAL } else { ROSE_BRIGHT };
-            c.text(&pct_text, [x + w - 96, row1_y, 96, 20], 12, 700, pct_col, LINE | DT_RIGHT);
+            c.circle_argb(x + 4, row1_y + 10, 7, 0x3000_0000 | ACCENT);
+            c.circle_argb(x + 4, row1_y + 10, 3, 0xff00_0000 | ACCENT);
+            let heading = if p.steps > 1 { format!("Step {} of {}  \u{00b7}  {}", p.step, p.steps, p.title) } else { p.title.clone() };
+            c.text(&heading, [x + 16, row1_y, w - 116, 20], 13, 700, INK, LINE);
+            let done = p.total > 0 && p.done >= p.total;
+            let pct_text = if p.total > 0 { format!("{}%", (p.done.min(p.total) * 100) / p.total) } else { "Working".to_owned() };
+            c.text(&pct_text, [x + w - 96, row1_y, 96, 20], 13, 700, if done { GOOD } else { ACCENT_SOFT }, LINE | DT_RIGHT);
 
-            let bar = [x, area.at[1] + 27, w, 10];
-            c.round_argb(bar, 5, 0x24ffffff);
-            c.stroke_round_argb(bar, 5, 1.0, 0x40ffffff);
+            let bar = [x, area.at[1] + 28, w, 8];
+            c.round_argb(bar, 4, 0x1cffffff);
             let fill_w = if p.total > 0 {
                 let ratio = p.done.min(p.total) as f64 / p.total as f64;
                 ((w as f64) * ratio).round() as i32
@@ -2420,63 +2602,61 @@ fn draw_bottom_bar(c: &Canvas, s: &State) {
                 (w / 4).max(40)
             };
             if fill_w > 0 {
-                let fill = [bar[0], bar[1], fill_w.clamp(10, w), bar[3]];
-                if p.total > 0 && p.done >= p.total {
-                    c.round_argb(fill, 5, 0xff00_0000 | TEAL);
+                let fill = [bar[0], bar[1], fill_w.clamp(8, w), bar[3]];
+                if done {
+                    c.round_argb(fill, 4, 0xff00_0000 | GOOD);
                 } else {
-                    c.gradient_h_argb(fill, 5, 0xff00_0000 | ROSE_BRIGHT, 0xff00_0000 | ORANGE);
+                    c.round_argb([fill[0], fill[1] - 3, fill[2], fill[3] + 6], 7, 0x1800_0000 | ORANGE);
+                    c.gradient_h_argb(fill, 4, 0xff00_0000 | ACCENT, 0xff00_0000 | ORANGE);
                 }
             }
             c.text(&p.detail, [x, area.at[1] + 42, w, 20], 12, 400, SUBTEXT, LINE);
         } else {
             let hot = s.hot == Some(n);
             if hot {
-                c.round_argb(area.at, 4, 0x14ffffff);
+                c.round_argb(area.at, RADIUS, fade(0x0effffff, hot_k));
             }
             let row1_y = area.at[1] + 5;
-            c.circle_argb(area.at[0] + 10, row1_y + 11, 4, 0xff00_0000 | dot_col);
-            c.text(state_label, [area.at[0] + 22, row1_y, 122, 22], 12, 700, state_col, LINE);
+            c.circle_argb(area.at[0] + 12, row1_y + 11, 7, 0x2c00_0000 | dot_col);
+            c.circle_argb(area.at[0] + 12, row1_y + 11, 3, 0xff00_0000 | dot_col);
+            c.text(state_label, [area.at[0] + 26, row1_y, 122, 22], 14, 700, state_col, LINE);
 
-            // Compact status badges along row 1.
-            let mut cx = area.at[0] + 148;
+            // Status chips along the first line.
+            let mut cx = area.at[0] + 26 + c.text_width(state_label, 14, 700) + 16;
             let cache_badge = match s.cache {
-                CacheHealth::Checking => ("CHECKING...", SUBTEXT, 86),
-                CacheHealth::Unknown => ("CACHE ?", DIM, 70),
-                CacheHealth::Cold => ("CACHE COLD", AMBER, 86),
-                CacheHealth::NeedsWork(_) => ("REBUILD CACHE", AMBER, 104),
-                CacheHealth::Warm(_) => ("CACHE WARM", TEAL, 88),
+                CacheHealth::Checking => ("Checking", SUBTEXT),
+                CacheHealth::Unknown => ("Cache ?", DIM),
+                CacheHealth::Cold => ("Cache cold", AMBER),
+                CacheHealth::NeedsWork(_) => ("Rebuild cache", AMBER),
+                CacheHealth::Warm(_) => ("Cache warm", GOOD),
             };
             let display_badge = match (&s.display, s.choices.display_check) {
-                (_, false) => ("DISPLAY UNCHECKED", AMBER, 128),
-                (Some(d), true) if d.fine() => ("DISPLAY OK", TEAL, 84),
-                (Some(_), true) => ("DISPLAY REFUSES", AMBER, 116),
-                (None, true) => ("DISPLAY ?", SUBTEXT, 76),
+                (_, false) => ("Display unchecked", AMBER),
+                (Some(d), true) if d.fine() => ("Display OK", GOOD),
+                (Some(_), true) => ("Display refuses", AMBER),
+                (None, true) => ("Display ?", SUBTEXT),
             };
-            let badges: [(&str, u32, i32); 4] = [
+            let badges: [(&str, u32); 4] = [
                 cache_badge,
                 display_badge,
-                if s.choices.safe() { ("SAFE MODE", AMBER, 80) } else { ("FAST MODE", TEAL, 80) },
+                if s.choices.safe() { ("Safe mode", AMBER) } else { ("Fast mode", GOOD) },
                 if s.choices.prepare != 0 {
-                    ("PREPARES", ROSE, 76)
+                    ("Prepares", ACCENT_SOFT)
                 } else if s.choices.log {
-                    ("LOGS ON", SUBTEXT, 68)
+                    ("Logs on", SUBTEXT)
                 } else {
-                    ("LOGS OFF", FAINT, 72)
+                    ("Logs off", FAINT)
                 },
             ];
-            for (label, col, bw) in badges {
+            for (label, col) in badges {
+                let bw = c.text_width(label, 11, 600) + 20;
                 let chip = [cx, row1_y + 1, bw, 20];
-                c.round_argb(chip, 3, 0x2200_0000 | col);
-                c.stroke_round_argb(chip, 3, 1.0, 0x5500_0000 | col);
-                c.text(label, chip, 10, 700, col, LINE | DT_CENTER);
-                cx += bw + 8;
+                c.round_argb(chip, 10, 0x1a00_0000 | col);
+                c.text(label, chip, 11, 600, col, LINE | DT_CENTER);
+                cx += bw + 6;
             }
 
-            // Row 2: hover help, active job / post-run message, or which
-            // preset and build will run.
-            let has_live_msg = !s.status.is_empty()
-                && s.status != "Ready."
-                && !s.status.starts_with("Choose the game");
+            let has_live_msg = !s.status.is_empty() && s.status != "Ready." && !s.status.starts_with("Choose the game");
             let hovered_help = s
                 .hot
                 .map(|idx| &WIDGETS[idx])
@@ -2489,11 +2669,11 @@ fn draw_bottom_bar(c: &Canvas, s: &State) {
             let (detail, detail_col): (String, u32) = if let Some(help) = hovered_help {
                 (help.to_owned(), DIM)
             } else if busy {
-                (s.status.clone(), ROSE)
+                (s.status.clone(), ACCENT_SOFT)
             } else if is_error {
                 (s.status.clone(), AMBER)
             } else if has_live_msg {
-                (s.status.clone(), TEAL)
+                (s.status.clone(), GOOD)
             } else if !exe_ok {
                 (format!("Click here to locate {TITLE} and enable launch."), AMBER)
             } else {
@@ -2505,63 +2685,117 @@ fn draw_bottom_bar(c: &Canvas, s: &State) {
                 let build = s.build().map_or_else(String::new, |b| format!("  \u{00b7}  runs {}", file_name(&b.path)));
                 (format!("{what}{build}  \u{00b7}  Enter starts"), SUBTEXT)
             };
-            c.text(&detail, [area.at[0] + 6, area.at[1] + 34, area.at[2] - 12, 22], 12, 400, detail_col, LINE);
+            c.text(&detail, [area.at[0] + 8, area.at[1] + 34, area.at[2] - 16, 22], 12, 400, detail_col, LINE);
         }
     }
 
-    // Far-right hero START button (or CANCEL while a build/warm job runs).
+    // Far right: Start (Cancel while something is prepared).
     if let Some((n, w)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::Play) {
         let has_progress = s.progress.is_some();
         let on = usable(w.what, s);
         let hot = on && s.hot == Some(n);
+        let k = if hot { hot_k } else { 0.0 };
         if has_progress {
-            let (fill, border, fg) = if hot {
-                (0xff00_0000 | CLOSE_HOT, 0xffffffff, INK)
-            } else {
-                (0x3000_0000 | CLOSE_HOT, 0xcc00_0000 | ROSE_BRIGHT, ROSE_BRIGHT)
-            };
-            c.round_argb(w.at, 4, fill);
-            c.stroke_round_argb(w.at, 4, 1.0, border);
-            c.text("CANCEL", w.at, 17, 700, fg, LINE | DT_CENTER);
+            c.round_argb(w.at, 12, 0x2600_0000 | DANGER);
+            c.stroke_round_argb(w.at, 12, 1.0, 0xa000_0000 | DANGER);
+            c.round_argb(w.at, 12, fade(0xff00_0000 | DANGER, k));
+            c.text("Cancel", w.at, 17, 700, if hot { INK } else { 0xff8a8e }, LINE | DT_CENTER);
         } else if on {
-            let (l, r) = if hot { (ROSE_HOT, ORANGE_HOT) } else { (ROSE_BRIGHT, ORANGE) };
-            c.gradient_h_argb(w.at, 4, 0xff00_0000 | l, 0xff00_0000 | r);
-            c.stroke_round_argb(w.at, 4, 1.0, if hot { 0x90ffffff } else { 0x44ffffff });
-            // Crisp vector play triangle.
-            let tx = w.at[0] as f32 + 62.0;
-            let ty = w.at[1] as f32 + (w.at[3] as f32) * 0.5;
-            c.triangle_argb([(tx, ty - 7.5), (tx, ty + 7.5), (tx + 12.5, ty)], 0xff00_0000 | INK_DARK);
-            c.text("START", [w.at[0] + 20, w.at[1], w.at[2] - 20, w.at[3]], 19, 700, INK_DARK, LINE | DT_CENTER);
+            c.glow(w.at, 12, fade(0x5cff6a5a, 0.55 + 0.45 * k));
+            c.gradient_h_argb(w.at, 12, 0xff00_0000 | ACCENT, 0xff00_0000 | ORANGE);
+            c.gradient_h_argb(w.at, 12, fade(0xff00_0000 | ACCENT_HOT, k), fade(0xff00_0000 | ORANGE_HOT, k));
+            c.stroke_round_argb(w.at, 12, 1.0, 0x40ffffff);
+            let label_w = c.text_width("Start", 18, 700);
+            let total = 14 + 10 + label_w;
+            let left = w.at[0] + (w.at[2] - total) / 2;
+            let ty = w.at[1] as f32 + w.at[3] as f32 * 0.5;
+            let tx = left as f32;
+            c.polygon_argb(&[(tx, ty - 7.5), (tx + 13.0, ty), (tx, ty + 7.5)], 0xff00_0000 | INK_DARK);
+            c.text("Start", [left + 24, w.at[1], label_w + 4, w.at[3]], 18, 700, INK_DARK, LINE);
         } else {
-            c.round_argb(w.at, 4, 0xff2b1f3f);
-            c.stroke_round_argb(w.at, 4, 1.0, HAIRLINE_ARGB);
-            c.text("BUSY...", w.at, 17, 700, FAINT, LINE | DT_CENTER);
+            c.round_argb(w.at, 12, 0x12ffffff);
+            c.stroke_round_argb(w.at, 12, 1.0, HAIRLINE_ARGB);
+            c.text("Busy\u{2026}", w.at, 17, 700, FAINT, LINE | DT_CENTER);
         }
         focus_ring(c, s, n);
     }
 }
 
-fn draw(c: &Canvas, s: &State) {
-    let a = assets();
-    // Full-bleed Vice City sunset waterfront illustration.
+/// The window's ground: the waterfront under a night scrim, a warm glow low
+/// on the right and a cool one high on the left. Drawn once into a bitmap
+/// the size of the window (see [`base_bitmap`]).
+fn draw_backdrop(c: &Canvas, a: &Assets) {
+    c.fill_rect_argb([0, 0, WIDTH, HEIGHT], 0xff00_0000 | NIGHT_RGB);
     if a.background != 0 {
         c.image(a.background, [0, 0, WIDTH, HEIGHT]);
-    } else {
-        c.fill_rect_argb([0, 0, WIDTH, HEIGHT], 0xff00_0000 | NIGHT_RGB);
+    }
+    // Dense on the left where the lists are, thinner on the right.
+    c.gradient_h_argb([0, 0, WIDTH, HEIGHT], 0, 0xf20e0c13, 0xd40e0c13);
+    c.gradient_v_argb([0, HEIGHT / 2, WIDTH, HEIGHT / 2], 0x000e0c13, 0xb00e0c13);
+    c.radial_glow(1010, 690, 620, 300, 0x2cff5c7c);
+    c.radial_glow(90, -60, 560, 260, 0x147a5cff);
+}
+
+/// The backdrop drawn at the window's size (redrawn when the DPI changes).
+static BASE: Mutex<Option<(u32, usize)>> = Mutex::new(None);
+
+fn base_bitmap(a: &Assets) -> usize {
+    let dpi = DPI.load(Ordering::Relaxed);
+    let mut base = BASE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, bitmap)) = *base
+        && at == dpi
+    {
+        return bitmap;
+    }
+    // SAFETY: a bitmap and its graphics of ours; the bitmap is kept for the
+    // process's life (the one of another DPI is disposed of).
+    unsafe {
+        if let Some((_, old)) = base.take() {
+            GdipDisposeImage(old as *mut GpImage);
+        }
+        const PARGB32: i32 = 0x000E_200B;
+        let mut bitmap = null_mut();
+        if GdipCreateBitmapFromScan0(px(WIDTH), px(HEIGHT), 0, PARGB32, null(), &mut bitmap) != Ok || bitmap.is_null() {
+            return 0;
+        }
+        let mut graphics = null_mut();
+        if GdipGetImageGraphicsContext(bitmap.cast(), &mut graphics) != Ok {
+            GdipDisposeImage(bitmap.cast());
+            return 0;
+        }
+        GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+        GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
+        draw_backdrop(&Canvas { graphics, dc: null_mut() }, a);
+        GdipDeleteGraphics(graphics);
+        *base = Some((dpi, bitmap as usize));
+        bitmap as usize
+    }
+}
+
+fn draw(c: &Canvas, s: &State) {
+    let a = assets();
+    match base_bitmap(a) {
+        0 => draw_backdrop(c, a),
+        base => c.image(base, [0, 0, WIDTH, HEIGHT]),
     }
 
     match s.tab {
-        Tab::Play => draw_play(c, s, a),
+        Tab::Play => draw_play(c, s),
         Tab::Picture | Tab::Tools | Tab::Advanced => draw_settings_stage(c, s),
         Tab::Controls => draw_controls_stage(c, s),
         Tab::PlayStation => draw_playstation_stage(c, s),
+    }
+    // After a tab change the page comes up out of the night.
+    let k = s.tab_k();
+    if k < 1.0 {
+        c.fill_rect_argb([0, TOP_H, WIDTH, BOTTOM_Y - TOP_H], fade(0xff00_0000 | NIGHT_RGB, 0.9 * (1.0 - ease_out(k))));
     }
 
     draw_top_bar(c, s);
     draw_bottom_bar(c, s);
 
-    // Subtle crisp outer border around the frameless window.
-    c.stroke_round_argb([0, 0, WIDTH - 1, HEIGHT - 1], 0, 1.0, 0x38ffffff);
+    // A crisp hairline round the frameless window.
+    c.stroke_round_argb([0, 0, WIDTH - 1, HEIGHT - 1], 0, 1.0, 0x22ffffff);
 }
 
 fn paint(window: HWND) {
@@ -2623,6 +2857,8 @@ fn switch_tab(window: HWND, tab: Tab) {
         if s.tab == tab {
             return false;
         }
+        s.tab_from = Some(s.tab);
+        s.tab_since = Some(Instant::now());
         s.tab = tab;
         s.hot = None;
         s.selected = first_inspectable(tab);
@@ -2644,7 +2880,14 @@ fn switch_tab(window: HWND, tab: Tab) {
         // SAFETY: return focus to main window so Q/E/Enter/Esc keep working cleanly.
         unsafe { SetFocus(window) };
         again(window);
+        animate(window);
     }
+}
+
+/// Frames for what moves, until it stops (see `ANIM_TIMER`).
+fn animate(window: HWND) {
+    // SAFETY: a timer of our window.
+    unsafe { SetTimer(window, ANIM_TIMER, 15, None) };
 }
 
 fn text(window: HWND, id: i32) -> String {
@@ -2711,14 +2954,14 @@ fn refresh_checks(window: HWND) {
 
 pub(super) fn say(window: HWND, text: &str) {
     // SAFETY: NUL-terminated texts.
-    unsafe { MessageBoxW(window, wide(text).as_ptr(), wide("ReVIctory").as_ptr(), MB_OK | MB_ICONWARNING) };
+    unsafe { MessageBoxW(window, wide(text).as_ptr(), wide("Vicity").as_ptr(), MB_OK | MB_ICONWARNING) };
 }
 
 /// Yes or no; no unless yes is clicked.
 fn ask(window: HWND, text: &str) -> bool {
     // SAFETY: NUL-terminated texts.
     unsafe {
-        MessageBoxW(window, wide(text).as_ptr(), wide("ReVIctory").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
+        MessageBoxW(window, wide(text).as_ptr(), wide("Vicity").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
     }
 }
 
@@ -2977,8 +3220,10 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
                 s.selected = Some(n);
                 if let Some(b) = switch_of(w.what, &mut s.choices) {
                     *b = !*b;
+                    s.flip = Some((w.what, Instant::now()));
                 }
             });
+            animate(window);
             if matches!(w.what, What::Fast | What::GpuOpt) {
                 refresh_cache(window);
             }
@@ -3067,10 +3312,12 @@ fn controls_pressed(window: HWND, n: usize, x: i32, back: bool) {
             }
             What::InvertY => {
                 c.invert_y = !c.invert_y;
+                s.flip = Some((What::InvertY, Instant::now()));
                 if c.invert_y { "Mouse Y inverted.".into() } else { "Mouse Y not inverted.".into() }
             }
             What::MouseLook => {
                 c.mouse_look = !c.mouse_look;
+                s.flip = Some((What::MouseLook, Instant::now()));
                 if c.mouse_look {
                     "Mouse look on: a click in the game's window takes the mouse.".into()
                 } else {
@@ -3092,6 +3339,7 @@ fn controls_pressed(window: HWND, n: usize, x: i32, back: bool) {
         save_controls(window);
     }
     again(window);
+    animate(window);
 }
 
 /// Saves the Controls tab's settings at once (the game reads them when it
@@ -3353,12 +3601,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 }
                 if prev != now {
                     s.keyboard = false;
+                    s.hot_since = now.map(|_| Instant::now());
                 }
                 prev != now
             })
             .unwrap_or(false);
             if changed {
                 again(window);
+                animate(window);
             }
             let mut track = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -3507,6 +3757,15 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             }
             0
         }
+        WM_TIMER if w == ANIM_TIMER => {
+            again(window);
+            if !with(|s| s.moving()).unwrap_or(false) {
+                // (The frame asked for above is the last one.)
+                // SAFETY: a timer of our window.
+                unsafe { KillTimer(window, ANIM_TIMER) };
+            }
+            0
+        }
         WM_TIMER if w == CHECKS_TIMER => {
             // SAFETY: a query of our window.
             let visible = unsafe { IsWindowVisible(window) } != 0;
@@ -3552,7 +3811,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
         WM_CLOSE => {
             if BUSY.load(Ordering::Acquire) {
                 let msg = if with(|s| s.progress.is_some()).unwrap_or(false) {
-                    "Something is being prepared, or a measurement run waited for. Click CANCEL first, or wait for it to finish."
+                    "Something is being prepared, or a measurement run waited for. Click Cancel first, or wait for it to finish."
                 } else {
                     "Wait until what is running has ended (or close its window)."
                 };
@@ -3621,6 +3880,34 @@ fn edits(window: HWND) {
     }
 }
 
+/// The app icon at `size` pixels square (kept for the process's life).
+fn window_icon(size: i32) -> HICON {
+    let logo = assets().logo;
+    if logo == 0 || size <= 0 {
+        return null_mut();
+    }
+    const ARGB32: i32 = 0x0026_200A;
+    let mut icon = null_mut();
+    // SAFETY: a bitmap and graphics of ours, released here; the icon made
+    // from them is the window's.
+    unsafe {
+        let mut bitmap = null_mut();
+        if GdipCreateBitmapFromScan0(size, size, 0, ARGB32, null(), &mut bitmap) != Ok || bitmap.is_null() {
+            return null_mut();
+        }
+        let mut graphics = null_mut();
+        if GdipGetImageGraphicsContext(bitmap.cast(), &mut graphics) == Ok {
+            GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
+            GdipSetPixelOffsetMode(graphics, PixelOffsetModeHighQuality);
+            GdipDrawImageRectI(graphics, logo as *mut GpImage, 0, 0, size, size);
+            GdipDeleteGraphics(graphics);
+            GdipCreateHICONFromBitmap(bitmap, &mut icon);
+        }
+        GdipDisposeImage(bitmap.cast());
+    }
+    icon
+}
+
 /// What the window opens with (`victory launcher --preset ... [--start]`).
 #[derive(Default)]
 pub(super) struct Open {
@@ -3677,13 +3964,19 @@ pub(super) fn run(open: Open) -> Result<()> {
         let (w, h) = (px(WIDTH), px(HEIGHT));
         let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
-        let name = wide("ReVIctory");
+        let name = wide("Vicity");
         let window =
             CreateWindowExW(0, class.as_ptr(), name.as_ptr(), style, x, y, w, h, null_mut(), null_mut(), instance, null());
         anyhow::ensure!(!window.is_null(), "the launcher's window could not be made");
-        // Windows 11 rounded corners + dark dusk-plum border.
+        // Windows 11 rounded corners and a dark border; the app icon.
         let corner_round = 2i32; // DWMWCP_ROUND
-        let border = colour(0x4a2968);
+        let border = colour(0x2a2633);
+        for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+            let icon = window_icon(GetSystemMetrics(metric));
+            if !icon.is_null() {
+                SendMessageW(window, WM_SETICON, kind as WPARAM, icon as LPARAM);
+            }
+        }
         DwmSetWindowAttribute(window, 33, (&raw const corner_round).cast(), 4);
         DwmSetWindowAttribute(window, 34, (&raw const border).cast(), 4);
         edits(window);
@@ -4038,7 +4331,8 @@ mod tests {
         let dpi = DPI.load(Ordering::Relaxed);
         for w in &WIDGETS {
             let (room, size, weight) = match w.kind {
-                Kind::Tab | Kind::Button => (w.at[2] - 10, if w.what == What::Play { 19 } else { 12 }, 700),
+                Kind::Tab => (w.at[2] - 10, 13, 700),
+                Kind::Button => (w.at[2] - 10, if w.what == What::Play { 18 } else { 12 }, if w.what == What::Play { 700 } else { 600 }),
                 Kind::Step => (204, 14, 600),
                 Kind::Switch => (w.at[2] - 80, 14, 600),
                 Kind::Field if !w.label.is_empty() => (160, 13, 600),
@@ -4049,7 +4343,7 @@ mod tests {
             assert!(width <= room, "{:?} \"{}\" is {width} wide at {dpi} DPI, room {room}", w.what, w.label);
         }
         for check in ["DISPLAY", "BUILD", "MEASUREMENT", "SHADER CACHE", "GAME"] {
-            assert!(c.text_width(check, 11, 700) <= 108, "{check} at {dpi} DPI");
+            assert!(c.text_width(check, 11, 700) <= 106, "{check} at {dpi} DPI");
         }
     }
 
@@ -4064,8 +4358,9 @@ mod tests {
         }
         let a = assets();
         assert_ne!(a.background, 0, "embedded background JPEG did not decode");
-        assert_ne!(a.logo, 0, "embedded ReVIctory logo PNG did not decode");
-        assert!(a.logo_w > 200 && a.logo_h > 100);
+        assert_ne!(a.logo, 0, "embedded Vicity logo PNG did not decode");
+        let (_, logo_w, logo_h) = decode_bitmap(LOGO_BYTES);
+        assert!(logo_w >= 256 && logo_w == logo_h, "the app icon is square, 256 or more");
 
         let dump_dir = std::env::var_os("VICTORY_LAUNCHER_SHOTS").map(std::path::PathBuf::from);
         let shot = |name: &str| dump_dir.as_ref().map(|d| d.join(format!("{name}.png")));
@@ -4240,6 +4535,16 @@ mod tests {
         hovered.hot = WIDGETS.iter().position(|w| w.what == What::Bind(15));
         hovered.controls_note = "Jump / Climb: M (taken from Map, which has no key now)".into();
         render(&hovered, shot("controls-hover").as_deref());
+
+        // Motion: a frame of a tab change (the underline on its way, the
+        // page fading in), and Start hovered.
+        let mut sliding = state(Tab::Picture);
+        sliding.tab_from = Some(Tab::Play);
+        sliding.tab_since = Instant::now().checked_sub(Duration::from_millis(90));
+        render(&sliding, shot("motion-tab").as_deref());
+        let mut start = with_preset(Tab::Play);
+        start.hot = WIDGETS.iter().position(|w| w.what == What::Play);
+        render(&start, shot("play-start-hover").as_deref());
 
         // The PS5 PAD tab with the DualSense's effects on, a row hovered.
         let mut playstation = state(Tab::PlayStation);

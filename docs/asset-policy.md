@@ -42,6 +42,12 @@ the game. They ship by this fork's owner's decision (2026-11-28) so that
 exact path in `xtask/src/policy.rs`. The repository's licence does not
 cover them.
 
+`apps/victory/assets/logo.png`, `logo.ico` and `vicity-logo.svg`: the
+Vicity app icon, our own drawing (made by `scripts/vicity-logo.ps1`), not
+from the game. They are binary or of a type the allowlist does not take,
+so they are listed by exact path in `xtask/src/policy.rs` (owner's request,
+2026-12-06).
+
 ## Where data lives
 
 Outside the repository, configured in `victory.toml`: `game_dir` (the

@@ -609,7 +609,16 @@ struct State {
 
 /// How far (0 to 1) a motion started at `since` and lasting `ms` has gone.
 fn progress_of(since: Option<Instant>, ms: f32) -> f32 {
-    since.map_or(1.0, |t| (t.elapsed().as_secs_f32() * 1000.0 / ms).min(1.0))
+    since.map_or(1.0, |t| (elapsed_ms(t) / ms).min(1.0))
+}
+
+fn elapsed_ms(t: Instant) -> f32 {
+    // (A drawing in the tests stops the clock to show a frame of motion.)
+    #[cfg(test)]
+    if let Some(ms) = tests::FROZEN_MS.with(std::cell::Cell::get) {
+        return ms;
+    }
+    t.elapsed().as_secs_f32() * 1000.0
 }
 
 fn ease_out(t: f32) -> f32 {
@@ -857,7 +866,7 @@ fn cache_summary(health: CacheHealth) -> (String, u32) {
     match health {
         CacheHealth::Checking => ("Checking cache...".into(), SUBTEXT),
         CacheHealth::Unknown => ("Not known for this runtime build".into(), DIM),
-        CacheHealth::Cold => ("Cache empty — run Translate, then Warm Used".into(), AMBER),
+        CacheHealth::Cold => ("Cache empty â€” run Translate, then Warm Used".into(), AMBER),
         CacheHealth::NeedsWork(c) => match (!c.shaders_fresh, c.used_missing > 0) {
             (true, true) => (
                 format!(
@@ -1110,7 +1119,7 @@ impl Canvas {
         }
     }
 
-    /// A small chevron, `‹` or `›`, round (cx, cy).
+    /// A small chevron, `â€¹` or `â€º`, round (cx, cy).
     fn chevron(&self, cx: i32, cy: i32, left: bool, argb: u32) {
         let (x, y) = (cx as f32, cy as f32);
         let d = if left { 2.2 } else { -2.2 };
@@ -1544,11 +1553,11 @@ fn draw_play(c: &Canvas, s: &State) {
                 }
                 if hot {
                     c.round_argb([x - 2, y, wide + 4, h], 7, fade(0x12ffffff, hot_k));
-                    c.chevron(x + wide - 14, y + h / 2, false, fade(0xff00_0000 | SUBTEXT, hot_k));
+                    c.chevron(x + wide - 9, y + h / 2, false, fade(0xff00_0000 | SUBTEXT, hot_k));
                 }
                 c.text(w.label, [x + 12, y, 138, h], 11, 700, DIM, LINE);
                 let missing = i == 0 && lines[0].contains("NOT FOUND") || i == 5 && !s.choices.display_check;
-                c.text(&lines[i], [x + 152, y, wide - 176, h], 13, 600, if missing { AMBER } else { INK }, LINE);
+                c.text(&lines[i], [x + 152, y, wide - 168, h], 13, 600, if missing { AMBER } else { INK }, LINE);
                 focus_ring(c, s, n);
             }
             Kind::Button if w.what == What::StartAnyway => {}
@@ -3203,7 +3212,7 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
             return;
         }
         Kind::Step => {
-            // Clicking the left arrow (`‹`) steps back; clicking the right arrow (`›`) or value steps forward.
+            // Clicking the left arrow (`â€¹`) steps back; clicking the right arrow (`â€º`) or value steps forward.
             let back = back || left_arrow;
             with(|s| {
                 s.selected = Some(n);
@@ -4017,6 +4026,11 @@ pub(super) fn run(open: Open) -> Result<()> {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// How long ago every motion started, while set.
+        pub(super) static FROZEN_MS: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+    }
+
     #[test]
     fn nothing_lies_over_anything_else_or_outside() {
         for tab in Tab::ALL {
@@ -4540,8 +4554,10 @@ mod tests {
         // page fading in), and Start hovered.
         let mut sliding = state(Tab::Picture);
         sliding.tab_from = Some(Tab::Play);
-        sliding.tab_since = Instant::now().checked_sub(Duration::from_millis(90));
+        sliding.tab_since = Some(Instant::now());
+        FROZEN_MS.with(|f| f.set(Some(40.0)));
         render(&sliding, shot("motion-tab").as_deref());
+        FROZEN_MS.with(|f| f.set(None));
         let mut start = with_preset(Tab::Play);
         start.hot = WIDGETS.iter().position(|w| w.what == What::Play);
         render(&start, shot("play-start-hover").as_deref());

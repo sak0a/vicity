@@ -730,6 +730,11 @@ impl State {
         captured: bool,
     ) -> Vec<Event> {
         let now = now();
+        #[cfg(windows)]
+        if victory_loader::map_touch::enabled() {
+            let playing = self.script.as_ref().is_some_and(script::Driver::playing);
+            hid::capture_map_touch(captured || playing);
+        }
         let mut events = std::mem::take(&mut self.pending);
         let mut stand_in = fallback(&keys, &mouse);
         if one_pad {

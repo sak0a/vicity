@@ -12,6 +12,7 @@ enum Contact {
 pub(super) struct Tracker {
     anchor: Option<Contact>,
     blocked: bool,
+    captured: bool,
     motion: [f32; 3],
 }
 
@@ -22,11 +23,21 @@ impl Tracker {
         self.motion = [0.; 3];
     }
 
+    pub(super) fn set_captured(&mut self, captured: bool) {
+        if captured != self.captured {
+            self.suppress();
+            self.captured = captured;
+        }
+    }
+
     pub(super) fn take(&mut self) -> [f32; 3] {
         std::mem::take(&mut self.motion)
     }
 
     pub(super) fn report(&mut self, sony: Sony, bt: bool, r: &[u8]) {
+        if self.captured {
+            return;
+        }
         let (points, frames, click, height) = match (sony, bt, r.first()) {
             (Sony::DualSense, false, Some(1)) if r.len() >= 64 => (33, 1, 10, 1080),
             (Sony::DualSense, true, Some(0x31)) if r.len() >= 78 => (34, 1, 11, 1080),
@@ -36,12 +47,12 @@ impl Tracker {
             (Sony::DualShock4, true, Some(0x11)) if r.len() >= 45 && r[35] <= 4 => {
                 (37, r[35], 9, 943)
             }
-            _ => {
-                self.suppress();
-                return;
-            }
+            _ => return,
         };
-        if r[click] & 2 != 0 || r.len() < points + usize::from(frames.saturating_sub(1)) * 9 + 8 {
+        if r.len() < points + usize::from(frames.saturating_sub(1)) * 9 + 8 {
+            return;
+        }
+        if r[click] & 2 != 0 {
             self.suppress();
             return;
         }
@@ -154,6 +165,34 @@ mod tests {
     }
 
     #[test]
+    fn touchpad_capture_discards_pending_motion_and_requires_lift_on_return() {
+        let mut t = Tracker::default();
+        let mut r = [0; 78];
+        r[0] = 0x31;
+        r[38..42].copy_from_slice(&UP);
+        let sample = |t: &mut Tracker, r: &mut [u8], point: [u8; 4]| {
+            r[34..38].copy_from_slice(&point);
+            t.report(Sony::DualSense, true, r);
+        };
+        sample(&mut t, &mut r, contact(4, 400, 60));
+        sample(&mut t, &mut r, contact(4, 600, 60));
+        t.set_captured(true);
+        assert_eq!(t.take(), [0.; 3]);
+        sample(&mut t, &mut r, UP);
+        sample(&mut t, &mut r, contact(4, 800, 60));
+        t.set_captured(false);
+        sample(&mut t, &mut r, contact(4, 900, 60));
+        sample(&mut t, &mut r, contact(4, 1200, 60));
+        assert_eq!(t.take(), [0.; 3]);
+        sample(&mut t, &mut r, UP);
+        sample(&mut t, &mut r, contact(4, 400, 60));
+        // A short BT button report carries no contact sample.
+        t.report(Sony::DualSense, true, &[1; 10]);
+        sample(&mut t, &mut r, contact(4, 600, 60));
+        assert!(t.take()[0] > 0.);
+    }
+
+    #[test]
     fn touchpad_ds4_history_click_and_reconnect() {
         let mut r = [0; 64];
         r[0] = 1;
@@ -186,7 +225,7 @@ mod tests {
         assert_eq!(reopened.take(), [0.; 3]);
         r[33] = 3;
         reopened.report(Sony::DualShock4, false, &r[..50]);
-        assert!(reopened.blocked);
+        assert_eq!(reopened.take(), [0.; 3]);
     }
 
     #[test]
@@ -206,7 +245,7 @@ mod tests {
             t.report(Sony::DualShock4, bt, &r);
             assert_eq!(t.take(), [0.; 3]);
             t.report(Sony::DualShock4, true, &[1; 10]);
-            assert!(t.blocked && t.anchor.is_none());
+            assert_eq!(t.take(), [0.; 3]);
         }
     }
 }

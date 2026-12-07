@@ -333,6 +333,8 @@ pub(super) fn normalise(value: i64, min: i64, max: i64) -> f32 {
 pub(super) use host::Pads;
 #[cfg(windows)]
 pub use host::map_motion;
+#[cfg(windows)]
+pub(super) use host::capture_map_touch;
 
 #[cfg(windows)]
 mod host {
@@ -509,6 +511,12 @@ mod host {
     }
 
     static MAP_PAD: Mutex<std::sync::Weak<Pad>> = Mutex::new(std::sync::Weak::new());
+
+    pub(in super::super) fn capture_map_touch(captured: bool) {
+        if let Some(pad) = super::super::lock(&MAP_PAD).upgrade() {
+            super::super::lock(&pad.touch).set_captured(captured);
+        }
+    }
 
     /// Called only by the guarded world-map update on the title thread.
     pub fn map_motion(continuous: bool) -> [f32; 3] {
@@ -771,7 +779,8 @@ mod host {
                 *super::super::lock(&pad.state) = Some(state);
             }
         }
-        pad.connected.store(false, Ordering::Relaxed);
+        pad.connected.store(false, Ordering::Release);
+        super::super::lock(&pad.touch).suppress();
         tracing::info!("HID pad disconnected");
     }
 

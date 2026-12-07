@@ -539,6 +539,13 @@ impl Driver {
         Driver { signals, clock: PhaseClock::new(world_draws), phase: None, playback, advance, recorder, stopped: false }
     }
 
+    /// Playback keeps applying its last state until F12, including after
+    /// the final line. A recorder alone leaves live map input available.
+    #[cfg(windows)]
+    pub(super) fn playing(&self) -> bool {
+        !self.stopped && !self.playback.is_empty()
+    }
+
     /// The pad the title is given, from `real` (host pads and the keyboard's
     /// stand-in merged): with what plays merged in, and recorded.
     pub(super) fn step(&mut self, real: PadState, keys: &[KeyState], captured: bool) -> PadState {

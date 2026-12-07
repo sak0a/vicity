@@ -387,6 +387,19 @@ mod tests {
     }
 
     #[test]
+    fn vop3_cmpx_writes_exec_at_the_wave_width() {
+        // Same sources and encoded destination. Ordinary CMP writes the SGPR pair.
+        for (opcode, dst) in [(0x11, 126), (0x01, 4)] {
+            let code = bytes(&[0xd400_0004 | opcode << 16, 0x0000_0100, S_ENDPGM]);
+            let inst = &decode(&code).unwrap()[0];
+            for (wave64, dwords) in [(false, 1), (true, 2)] {
+                let Fields::Valu(v) = inst.fields(wave64) else { panic!("expected VALU") };
+                assert_eq!(v.dst, Some(Operand::Scalar { code: dst, dwords }));
+            }
+        }
+    }
+
+    #[test]
     fn flat_offsets_ignore_bit_eleven() {
         let offset = |word0: u32| {
             let code = bytes(&[word0, 0x0000_0001, S_ENDPGM]);

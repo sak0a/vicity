@@ -4,6 +4,7 @@
 
 use std::ffi::c_void;
 
+pub use victory_gpu::ShaderPublication;
 use victory_gpu::device;
 use victory_gpu::object::{HRESULT, Iid, Object};
 
@@ -40,8 +41,8 @@ fn host_gpu_failed(what: &str) -> ! {
 }
 
 /// Translates `container` into the cache ([`use_shader_cache`]) ahead of
-/// any run: whether it was there already, or why it does not translate.
-pub fn precompile(container: &[u8]) -> Result<bool, String> {
+/// any run, reporting the disk outcome for this container.
+pub fn precompile(container: &[u8]) -> Result<ShaderPublication, String> {
     #[cfg(windows)]
     {
         victory_gpu::shader_cache::precompile(container)
@@ -70,14 +71,10 @@ pub fn stale_shaders() -> (u64, u64, u64) {
 /// The fork's offline warm-up (`victory translate --warm`), by
 /// [`precompile`]: whether it was translated now.
 pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
-    #[cfg(windows)]
-    {
-        victory_gpu::shader_cache::precompile(container).map(|was_there| !was_there)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = container;
-        Err("no shader cache on this host".into())
+    match precompile(container)? {
+        ShaderPublication::Stored => Ok(true),
+        ShaderPublication::Hit => Ok(false),
+        ShaderPublication::Unstored(error) => Err(error),
     }
 }
 

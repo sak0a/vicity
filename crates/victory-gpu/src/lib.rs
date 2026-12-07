@@ -133,6 +133,14 @@ pub mod root;
 mod safecopy;
 #[cfg(windows)]
 mod sampler;
+/// Disk outcome for one translated shader.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ShaderPublication {
+    Hit,
+    Stored,
+    Unstored(String),
+}
+
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]

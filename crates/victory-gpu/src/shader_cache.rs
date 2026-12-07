@@ -27,6 +27,7 @@
 //! the word tells the two tails apart, and a decoder from before refuses
 //! such an entry: it is translated again.)
 
+use crate::ShaderPublication;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -291,20 +292,15 @@ pub fn translation_hex() -> String {
     blake3::Hash::from(build()).to_hex().to_string()
 }
 
-/// Puts the translation of `container` into the cache before any title asks
-/// for it (`victory shaders`): whether it was there already, or why it does
-/// not translate. The host is opened first, as a run does: what the card
-/// can do decides the form of some programs.
-pub fn precompile(container: &[u8]) -> Result<bool, String> {
+/// Reports the disk outcome of this lookup, refreshing stale entries.
+/// Probe the host first because its capabilities affect translation.
+pub fn precompile(container: &[u8]) -> Result<ShaderPublication, String> {
     let _ = crate::host::host();
-    let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
-    match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, true)?,
-        None => translate(container)?,
+    let Some(cache) = CACHE.get() else {
+        return Ok(ShaderPublication::Unstored("shader cache unavailable".into()));
     };
-    // (Counts other threads' misses too: the caller only adds them up.)
-    Ok(MISSES.load(Ordering::Relaxed) == misses)
+    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    cached_by(cache, &build(), SOURCE, container, translate, true).map(|(_, publication)| publication)
 }
 
 /// The title's batch culling programs, by the first 16 hex digits of their
@@ -430,7 +426,7 @@ fn cached(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
     refresh: bool,
 ) -> Result<HostShader, String> {
-    cached_by(cache, build, SOURCE, container, translate, refresh)
+    cached_by(cache, build, SOURCE, container, translate, refresh).map(|(shader, _)| shader)
 }
 
 /// [`cached`] with the build of the translator given (`source`).
@@ -441,7 +437,7 @@ fn cached_by(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
     refresh: bool,
-) -> Result<HostShader, String> {
+) -> Result<(HostShader, ShaderPublication), String> {
     let input = [&build[..], container].concat();
     let key = CacheKey::from_parts("shader.dxil", 1, &input);
     let path = cache.path_for(&key);
@@ -458,7 +454,7 @@ fn cached_by(
             }
             if !stale || !refresh {
                 HITS.fetch_add(1, Ordering::Relaxed);
-                return Ok(shader);
+                return Ok((shader, ShaderPublication::Hit));
             }
             Some(shader)
         }
@@ -472,10 +468,14 @@ fn cached_by(
             CHANGED.fetch_add(1, Ordering::Relaxed);
         }
     }
-    if let Err(error) = cache.store(&key, &encode(&shader, source)) {
-        tracing::warn!(%error, path = %path.display(), "using translated shader without saving it");
-    }
-    Ok(shader)
+    let publication = match cache.store(&key, &encode(&shader, source)) {
+        Ok(()) => ShaderPublication::Stored,
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "using translated shader without saving it");
+            ShaderPublication::Unstored(format!("saving {}: {error}", path.display()))
+        }
+    };
+    Ok((shader, publication))
 }
 
 const MAGIC: &[u8; 4] = b"VSH2";
@@ -794,6 +794,23 @@ mod tests {
         assert!(cached(&cache, &build, b"other", fail, false).is_err());
     }
 
+    #[test]
+    fn blocked_hash_directory_preserves_the_translation_and_reports_store_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [1u8; 32];
+        let container = b"synthetic container".as_slice();
+        let input = [&build[..], container].concat();
+        let path = cache.path_for(&CacheKey::from_parts("shader.dxil", 1, &input));
+        std::fs::write(path.parent().unwrap(), b"blocked").unwrap();
+
+        let (fresh, status) = cached_by(&cache, &build, "source", container, |_| Ok(shader()), true).unwrap();
+        assert_eq!(fresh, shader());
+        assert!(matches!(status, ShaderPublication::Unstored(_)));
+        assert_eq!(cached(&cache, &build, container, |_| Ok(shader()), false), Ok(shader()));
+        assert!(!path.is_file());
+    }
+
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
         let mut files = Vec::new();
         for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -1025,7 +1042,8 @@ mod tests {
             Ok(fresh)
         };
         let fresh = cached_by(&cache, &[1; 32], "new", b"input", translate, true).unwrap();
-        assert_eq!(fresh.dxil, b"fresh");
+        assert_eq!(fresh.0.dxil, b"fresh");
+        assert!(matches!(fresh.1, ShaderPublication::Unstored(_)));
         assert_eq!(decode(&std::fs::read(&file).unwrap()).unwrap().1, b"old");
         drop(reader);
         cached_by(&cache, &[1; 32], "new", b"input", translate, true).unwrap();
@@ -1050,7 +1068,7 @@ mod tests {
                 }, true)
             }));
             for (source, job) in ["one", "two"].into_iter().zip(jobs) {
-                assert_eq!(job.join().unwrap().unwrap().dxil, source.as_bytes());
+                assert_eq!(job.join().unwrap().unwrap().0.dxil, source.as_bytes());
             }
         });
         let file = walk(dir.path()).pop().unwrap();
@@ -1078,20 +1096,20 @@ mod tests {
             runs.fetch_add(1, Ordering::Relaxed);
             Ok(old())
         };
-        assert_eq!(cached_by(&cache, &build, "build a", container, first, false), Ok(old()));
+        assert_eq!(cached_by(&cache, &build, "build a", container, first, false), Ok((old(), ShaderPublication::Stored)));
         let now = |_: &[u8]| {
             runs.fetch_add(1, Ordering::Relaxed);
             Ok(shader())
         };
         let (stale, refreshed, changed) = stale_counts();
         // The next build, same version: the old translation, not translated.
-        assert_eq!(cached_by(&cache, &build, "build b", container, now, false), Ok(old()));
+        assert_eq!(cached_by(&cache, &build, "build b", container, now, false), Ok((old(), ShaderPublication::Hit)));
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         // Refreshing: translated again and kept.
-        assert_eq!(cached_by(&cache, &build, "build b", container, now, true), Ok(shader()));
+        assert_eq!(cached_by(&cache, &build, "build b", container, now, true), Ok((shader(), ShaderPublication::Stored)));
         assert_eq!(runs.load(Ordering::Relaxed), 2);
         // Now the entry is this build's: served when refreshing too.
-        assert_eq!(cached_by(&cache, &build, "build b", container, now, true), Ok(shader()));
+        assert_eq!(cached_by(&cache, &build, "build b", container, now, true), Ok((shader(), ShaderPublication::Hit)));
         assert_eq!(runs.load(Ordering::Relaxed), 2);
         // (Other tests count too; these at least.)
         let (s, r, c) = stale_counts();

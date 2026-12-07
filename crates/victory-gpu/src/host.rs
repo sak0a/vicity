@@ -9010,7 +9010,7 @@ impl Host {
                     _ => crate::copystat::Timed::Title(_run),
                 },
             ));
-            lists.push(list.list.cast().ok());
+            lists.push(Some(list.list.clone().into()));
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -10989,7 +10989,7 @@ impl HostList {
         if !card_budget() {
             return None;
         }
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+        self.list.list2()?;
         // (Named only by this list from now on: no wait for its mapping.)
         let buffer = host()?.later_uav_buffer(256)?;
         name(&buffer, || "indirect budget".to_owned());
@@ -11000,7 +11000,7 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
+        let Some(list2) = self.list.list2() else {
             return;
         };
         // SAFETY: a live buffer.

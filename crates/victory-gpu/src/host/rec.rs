@@ -15,7 +15,7 @@
 //! With [`more`] (`VICTORY_JOIN_BARRIERS_MORE=1`) more of them are joined:
 //! see there.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -80,6 +80,7 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync:
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     list1: Option<ID3D12GraphicsCommandList1>,
+    list2: OnceLock<Option<ID3D12GraphicsCommandList2>>,
     list6: Option<ID3D12GraphicsCommandList6>,
     list7: Option<ID3D12GraphicsCommandList7>,
     any: AtomicBool,
@@ -91,7 +92,15 @@ impl Rec {
         let list1 = windows::core::Interface::cast::<ID3D12GraphicsCommandList1>(&list).ok();
         let list6 = windows::core::Interface::cast::<ID3D12GraphicsCommandList6>(&list).ok();
         let list7 = windows::core::Interface::cast::<ID3D12GraphicsCommandList7>(&list).ok();
-        Self { list, list1, list6, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+        Self {
+            list,
+            list1,
+            list2: OnceLock::new(),
+            list6,
+            list7,
+            any: AtomicBool::new(false),
+            held: Mutex::new(Held(Vec::new())),
+        }
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -192,6 +201,22 @@ impl Rec {
             self.flush();
         }
         self.list1.as_ref()
+    }
+
+    /// A resolve consumes resources, even when quiet state changes may skip the flush.
+    pub(crate) fn list1(&self) -> Option<&ID3D12GraphicsCommandList1> {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        self.list1.as_ref()
+    }
+
+    /// The optional immediate-write interface, queried on first budget use.
+    pub(super) fn list2(&self) -> Option<&ID3D12GraphicsCommandList2> {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        self.list2.get_or_init(|| windows::core::Interface::cast(&self.list).ok()).as_ref()
     }
 
     /// Cached `ID3D12GraphicsCommandList6`, with held barriers recorded first

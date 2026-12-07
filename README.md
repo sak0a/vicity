@@ -596,6 +596,31 @@ trace (`VICTORY_AMBIENT`, `VICTORY_REFLECT_STANDIN`):
 | Menu settings | `%LOCALAPPDATA%\revictory\overlay.txt` |
 | Shader and pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\revictory\cache`) |
 
+**Collect a support bundle on Windows.** Double-click `scripts\support-bundle.cmd` or run
+`.\scripts\support-bundle.ps1`. The command prints the exact path of a fresh ZIP in
+`%LOCALAPPDATA%\revictory\support`. Open the ZIP locally and read every entry before
+choosing what to share. Nothing is uploaded.
+
+The collector takes the latest standard play log and the most recently modified
+`crashes.log` across eight-digit title folders. They may describe different sessions.
+It reads the last 256 KiB of each, dropping the first partial line on truncation.
+Dumps, captures and game files are excluded. For a custom crash directory set
+`-DataDir` to the configured data directory (`VICTORY_DATA_DIR` is honored).
+Pass `-VictoryExe 'D:\path\to\victory.exe'` to include the runtime's SHA-256 build
+fingerprint. The executable itself stays on disk.
+
+`summary.json` records the schema version, collection time, CPU, physical RAM, Windows
+and graphics adapter/driver details, selected saved overlay settings and log inclusion
+status. Unavailable hardware queries give empty arrays. Saved settings may differ
+from launch overrides. Common Windows, Wine and Linux profile path components are
+masked in log text. Other paths, account names, network addresses, identifiers and
+free-form messages can remain. If needed, extract the ZIP, edit or remove entries,
+then share only the reviewed copies.
+
+The collection and redaction design draws on vanya890's
+[Larp #1284](https://github.com/larpcity/larp/pull/1284) and RussianSanta12's
+[Larp #2576](https://github.com/larpcity/larp/pull/2576).
+
 **Something is wrong:**
 
 1. Try `-Safe`.

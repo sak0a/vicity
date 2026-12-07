@@ -1005,7 +1005,16 @@ fn kept() -> Choices {
 }
 
 fn resolve_game(c: &mut Choices, launcher_dir: &Path) {
-    if Path::new(&c.exe).is_file() {
+    let saved = Path::new(&c.exe);
+    if saved.is_absolute() && saved.is_file() {
+        return;
+    }
+    // A relative selection belongs to the startup directory, even when the child runs elsewhere.
+    if saved.is_relative()
+        && let Ok(path) = std::path::absolute(saved)
+        && path.is_file()
+    {
+        c.exe = path.to_string_lossy().into_owned();
         return;
     }
     let beside = launcher_dir.join(TITLE);
@@ -1059,6 +1068,31 @@ mod tests {
         std::fs::remove_file(beside).unwrap();
         resolve_game(&mut c, dir.path());
         assert!(c.exe.is_empty());
+    }
+
+    #[test]
+    fn saved_game_relative_paths_use_startup_directory() {
+        let startup = std::env::current_dir().unwrap();
+        let launcher = tempfile::tempdir().unwrap();
+        std::fs::write(launcher.path().join(TITLE), []).unwrap();
+
+        // Unique fixtures in the real startup directory avoid changing the process-wide cwd.
+        let bare = tempfile::Builder::new()
+            .suffix(".exe")
+            .tempfile_in(&startup)
+            .unwrap();
+        let subdir = tempfile::tempdir_in(&startup).unwrap();
+        let nested = subdir.path().join(TITLE);
+        std::fs::write(&nested, []).unwrap();
+        for selected in [bare.path(), nested.as_path()] {
+            let relative = selected.strip_prefix(&startup).unwrap();
+            let mut c = Choices {
+                exe: relative.to_string_lossy().into_owned(),
+                ..Choices::default()
+            };
+            resolve_game(&mut c, launcher.path());
+            assert_eq!(Path::new(&c.exe), selected);
+        }
     }
 
     #[test]

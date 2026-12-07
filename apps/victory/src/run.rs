@@ -273,6 +273,11 @@ pub fn run(
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if hash.as_str() == fsr_4k::RETAIL_BUILD {
+            // SAFETY: the exact original build is mapped and no title thread runs yet.
+            unsafe { crate::camera::install(image.base(), size) };
+        }
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
     // Buffer classes from the title's creation call (VICTORY_CARD_CLASS=census,

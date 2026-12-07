@@ -97,6 +97,21 @@ pub(crate) fn save(key: &str, value: &str) {
     }
 }
 
+/// Live title camera choice, shared by the selector, menu and F2.
+pub fn first_person() -> bool {
+    camera_choice().load(Relaxed)
+}
+
+fn camera_choice() -> &'static AtomicBool {
+    static CHOICE: OnceLock<AtomicBool> = OnceLock::new();
+    CHOICE.get_or_init(|| AtomicBool::new(saved("first_person").as_deref() == Some("1")))
+}
+
+fn toggle_camera() {
+    let was_on = camera_choice().fetch_xor(true, Relaxed);
+    save("first_person", if was_on { "0" } else { "1" });
+}
+
 /// What the HUD in the upper left corner shows; F3 goes through them in
 /// this order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

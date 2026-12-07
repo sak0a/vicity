@@ -189,6 +189,7 @@ enum What {
     // Game & Tools tab
     Browse,
     Prepare,
+    FirstPerson,
     SkipIntro,
     Record,
     Shaders,
@@ -404,7 +405,7 @@ const fn bind_row(i: usize) -> Widget {
     Widget { what: What::Bind(i as u8), scope: Scope::Tab(Tab::Controls), kind: Kind::Bind, label: CONTROL_ROWS[i].action, help, at: [x, y, 336, 32] }
 }
 
-const WIDGETS: [Widget; 100] = [
+const WIDGETS: [Widget; 101] = [
     // --- Global top bar ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "Play", help: "The preset, what will run, the checks before a start and the last run.", at: [214, 12, 84, 28] },
     Widget { what: What::TabPicture, scope: Scope::Global, kind: Kind::Tab, label: "Picture", help: "Upscaling, frame generation, frame cap, ray tracing and display.", at: [300, 12, 100, 28] },
@@ -484,6 +485,7 @@ const WIDGETS: [Widget; 100] = [
     button(What::Browse, Scope::Tab(Tab::Tools), "Browse\u{2026}", [572, 96, 110, 36], "Where the game is. Found by itself if this program is in the game's folder."),
     row(What::Prepare, Tab::Tools, Kind::Step, "Before each start", 176, "Warms the pipelines earlier runs drew with (seconds when nothing is new; the driver keeps a cache per kind of session, and a cold one drops draws for minutes), or translates shaders first. With the runtime build and the settings of the run."),
     row(What::SkipIntro, Tab::Tools, Kind::Switch, "Skip starting intro", 216, "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally."),
+    row(What::FirstPerson, Tab::Tools, Kind::Switch, "First-person camera", 296, "Use the native first-person camera on build 1.0.2.1. F2 toggles it during play."),
     row(What::Record, Tab::Tools, Kind::Switch, "Record inputs", 256, "Writes everything the pad, keyboard and mouse give the game to drive-<time>.txt in the recordings folder (Advanced), so the same route can be played back for measurements."),
     button(What::Shaders, Scope::Tab(Tab::Tools), "Translate", [42, 336, 204, 36], "Translates the game's shaders ahead of time, with the runtime build. Once after each update; may take a while."),
     button(What::Warm, Scope::Tab(Tab::Tools), "Warm used", [260, 336, 204, 36], "Compiles what you have met so far, with the runtime build and these settings, so it does not stutter next time."),
@@ -836,6 +838,7 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::Soft => &mut c.soft,
         What::Log => &mut c.log,
         What::GpuOpt => &mut c.gpu_opt,
+        What::FirstPerson => &mut c.first_person,
         What::SkipIntro => &mut c.skip_intro,
         What::Record => &mut c.record,
         What::DisplayCheck => &mut c.display_check,

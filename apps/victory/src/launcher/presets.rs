@@ -106,6 +106,7 @@ pub(super) fn items(c: &Choices) -> Vec<(&'static str, String)> {
         ("in-place memory", c.inplace.to_string()),
         ("worker threads", THREAD_PROFILES.get(c.threads).map_or("?", |(_, n)| *n).to_owned()),
         ("log", on(c.log)),
+        ("first-person camera", on(c.first_person)),
         ("skip intro", on(c.skip_intro)),
         ("PlayStation pad effects", PADS.get(usize::from(c.pad)).map_or("?", |(_, n)| *n).to_owned()),
         ("in-game stats", STATS_MODES.get(usize::from(c.stats)).map_or("?", |(_, n)| *n).to_owned()),

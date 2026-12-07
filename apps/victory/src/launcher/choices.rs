@@ -142,6 +142,7 @@ pub(super) struct Choices {
     pub log: bool,
     /// Skip only the game's 4K startup intro movie (leaves in-game cutscenes intact).
     pub skip_intro: bool,
+    pub first_person: bool,
     /// The PS5 build's pad effects ([`PADS`]): 0 = off, 1 = DualSense
     /// (`VICTORY_DUALSENSE`), 2 = DualShock 4 light bar (`VICTORY_DUALSHOCK`).
     pub pad: u8,
@@ -212,11 +213,11 @@ pub(super) const SCRIPT_THREADS: usize = 5;
 /// The keys of the launcher's own file and of the menu's it shares, which
 /// a preset may name too (with `name`, `note` and the short forms `cap` and
 /// `ray_tracing`).
-pub(super) const KEYS: [&str; 33] = [
+pub(super) const KEYS: [&str; 34] = [
     "exe", "victory", "framegen_3", "series_s", "borderless", "rt", "hw_rt_blas_mb", "adapter", "fast", "stream",
     "soft", "gpu_opt", "inplace", "threads", "log", "skip_intro", "pad", "stats", "prepare", "record", "rec_dir",
     "coordination_dir", "display_check", "output", "extra", "fsr_profile", "fsr_version", "fsr_framegen",
-    "frame_interval_ms", "name", "note", "cap", "ray_tracing",
+    "first_person", "frame_interval_ms", "name", "note", "cap", "ray_tracing",
 ];
 
 /// Logical CPU count used to auto-scale worker threads.
@@ -265,6 +266,7 @@ impl Default for Choices {
             threads: 0,
             log: true,
             skip_intro: false,
+            first_person: false,
             pad: 0,
             stats: 0,
             prepare: 0,
@@ -319,6 +321,7 @@ impl Choices {
         let mut c = Choices::default();
         let on = |key: &str, unset: bool| own.get(key).map_or(unset, |v| v == "1");
         let text = |key: &str| own.get(key).cloned().unwrap_or_default();
+        c.first_person = menu.get("first_person").is_some_and(|v| v == "1");
         c.exe = text("exe");
         c.victory = text("victory");
         c.extra = text("extra");
@@ -422,6 +425,7 @@ impl Choices {
         let mut text = with_line(old, "fsr_profile", PROFILES[self.fsr].0);
         text = with_line(&text, "fsr_version", if self.fsr4 { "4" } else { "3" });
         text = with_line(&text, "fsr_framegen", if self.framegen { "1" } else { "0" });
+        text = with_line(&text, "first_person", if self.first_person { "1" } else { "0" });
         with_line(&text, "frame_interval_ms", &self.cap)
     }
 
@@ -604,6 +608,7 @@ mod tests {
             threads: 4,
             log: false,
             skip_intro: true,
+            first_person: true,
             pad: 2,
             stats: 1,
             prepare: 1,

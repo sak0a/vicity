@@ -119,7 +119,7 @@ impl Tracker {
                     self.engaged = true;
                     self.motion[2] += (b - a) / 1920.;
                 }
-                (Some(Contact::Pair(..)), Contact::Finger(..)) => {
+                (Some(Contact::Pair(..)), _) => {
                     self.blocked = true;
                     continue;
                 }
@@ -182,6 +182,29 @@ mod tests {
             assert_eq!(step(UP, UP), [0.; 3]);
             assert_eq!(step(contact(1, 50, 50), UP), [0.; 3]);
         }
+    }
+
+    #[test]
+    fn replacement_pair_requires_all_up_before_zoom_can_resume() {
+        let mut tracker = Tracker::default();
+        let mut report = [0; 64];
+        report[0] = 1;
+        let mut step = |a: [u8; 4], b: [u8; 4]| {
+            report[33..37].copy_from_slice(&a);
+            report[37..41].copy_from_slice(&b);
+            tracker.report(Sony::DualSense, false, &report);
+            tracker.take()
+        };
+        let finger = |id, x| contact(id, x, 300);
+        assert_eq!(step(finger(1, 200), finger(2, 400)), [0.; 3]);
+        assert!(step(finger(2, 500), finger(1, 200))[2] > 0.);
+        assert_eq!(step(finger(2, 500), finger(3, 800)), [0.; 3]);
+        assert_eq!(step(finger(2, 500), finger(3, 1000)), [0.; 3]);
+        assert_eq!(step(finger(2, 500), UP), [0.; 3]);
+        assert_eq!(step(finger(2, 700), UP), [0.; 3]);
+        assert_eq!(step(UP, UP), [0.; 3]);
+        assert_eq!(step(finger(2, 500), finger(3, 800)), [0.; 3]);
+        assert!(step(finger(2, 500), finger(3, 1000))[2] > 0.);
     }
 
     #[test]

@@ -32,7 +32,9 @@ pub mod structure;
 ///
 /// 13: a compute loop that runs the node test stops at 256 iterations
 /// ([`emit::bvh_loop_limit`], `VICTORY_BVH_LOOP_LIMIT`), not 4,096.
-pub const TRANSLATOR_VERSION: u32 = 13;
+///
+/// 15: operandless VOP1 instructions consume a single word.
+pub const TRANSLATOR_VERSION: u32 = 15;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

@@ -218,7 +218,12 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         // Literal constant, SDWA, DPP16, DPP8, DPP8 with fetch-inactive.
         let extra = usize::from(matches!(src0, 0xFF | 0xF9 | 0xFA | 0xE9 | 0xEA));
         match w >> 25 {
-            0x3F => (Encoding::Vop1, (w >> 9) & 0xFF, 1 + extra),
+            0x3F => {
+                let opcode = (w >> 9) & 0xFF;
+                // v_nop, v_pipeflush and v_clrexcp have no source operand.
+                let len = if matches!(opcode, 0x00 | 0x1b | 0x41) { 1 } else { 1 + extra };
+                (Encoding::Vop1, opcode, len)
+            }
             0x3E => (Encoding::Vopc, (w >> 17) & 0xFF, 1 + extra),
             op => {
                 let mk_ak = name(Encoding::Vop2, op as u16).is_some_and(|n| {
@@ -384,6 +389,19 @@ mod tests {
             .iter()
             .map(|i| (i.offset, i.words.len(), i.name().unwrap_or("?")))
             .collect()
+    }
+
+    #[test]
+    fn operandless_vop1_preserves_instruction_boundaries() {
+        for opcode in [0x00, 0x1b, 0x41] {
+            for src in 0..512 {
+                let decoded = summary(&[0x7e00_0000 | opcode << 9 | src, S_ENDPGM]);
+                assert_eq!(decoded[0].1, 1);
+                assert_eq!(decoded[1], (4, 1, "s_endpgm"));
+            }
+        }
+        let mov = summary(&[0x7e00_02ff, 42, S_ENDPGM]);
+        assert_eq!(mov, [(0, 2, "v_mov_b32"), (8, 1, "s_endpgm")]);
     }
 
     #[test]

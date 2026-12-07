@@ -3150,7 +3150,6 @@ pub(crate) fn shown_bytes(at: u32, n: u32) -> Option<(u32, Vec<u8>, u32)> {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn slot_story(slot: u32) -> String {
     use std::sync::atomic::Ordering::Relaxed;
-    use windows::core::Interface;
     super::with_view_heap(|host| {
         let (index, twin) = if host.raw != 0 && slot >= host.raw { (slot - host.raw, true) } else { (slot, false) };
         let mut text = if index < host.count {
@@ -3183,30 +3182,9 @@ pub(crate) fn slot_story(slot: u32) -> String {
                 at as f64 / 1e3
             ));
         }
-        let kept = host.kept_in(index);
-        match kept {
+        match host.kept_address(index) {
+            Some(address) => text.push_str(&format!(", held resource at {address:#x} when sampled")),
             None => text.push_str(", holds nothing"),
-            Some(resource) => {
-                // SAFETY: a resource the slot holds.
-                let d = unsafe { resource.GetDesc() };
-                let gpu = if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-                    // SAFETY: as above.
-                    unsafe { resource.GetGPUVirtualAddress() }
-                } else {
-                    0
-                };
-                text.push_str(&format!(
-                    ", holds {:#x}: dimension {} {}x{}x{} levels {} f{} at {gpu:#x}, {} references",
-                    resource.as_raw() as usize,
-                    d.Dimension.0,
-                    d.Width,
-                    d.Height,
-                    d.DepthOrArraySize,
-                    d.MipLevels,
-                    d.Format.0,
-                    crate::host::references(&resource)
-                ));
-            }
         }
         text
     })
@@ -5687,15 +5665,12 @@ impl HostHeap {
         self.keep(index, resource.cloned());
     }
 
-    /// What slot `index` views.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-    fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
-        use windows::core::Interface;
+    /// Address snapshot only. A concurrent overwrite can immediately drop
+    /// the last COM reference, even while the title heap is registered.
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn kept_address(&self, index: u32) -> Option<usize> {
         let raw = self.kept.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire);
-        // SAFETY: a reference the slot held when read; one it let go since
-        // is retired, alive until the submissions running then have finished
-        // (`crate::host::retire_resource`), so another may be taken now.
-        unsafe { ID3D12Resource::from_raw_borrowed(&raw) }.cloned()
+        (!raw.is_null()).then_some(raw as usize)
     }
 
     /// Whether slot `index` holds a resource.
@@ -9176,9 +9151,9 @@ mod tests {
             (desc[10], desc[11]) = (at as u32, (at as u64 >> 32) as u32);
             crate::descriptor::record(handle, View::Placed(false, resource, desc));
             heap.mirror(index, handle, false);
-            let kept = heap.kept_in(index);
+            let kept = heap.kept_address(index);
             assert!(kept.is_some(), "never nothing");
-            heap.made.get(index) == Some(record_key(handle)) && kept.is_some_and(|k| k.as_raw() == copy.texture.as_raw())
+            heap.made.get(index) == Some(record_key(handle)) && kept.is_some_and(|k| k == copy.texture.as_raw() as usize)
         };
         use windows::core::Interface;
         // Made, not filled; filled by a submission that has not run; filled.
@@ -9256,7 +9231,7 @@ mod tests {
             crate::descriptor::record(handle, View::Placed(false, resource, desc));
             heap.mirror(index, handle, false);
         };
-        let shows = |index: u32| heap.kept_in(index).is_some_and(|k| k.as_raw() == copy.texture.as_raw());
+        let shows = |index: u32| heap.kept_address(index).is_some_and(|k| k == copy.texture.as_raw() as usize);
         for index in 0..5 {
             write(index, a, 0);
             assert!(shows(index));
@@ -9357,7 +9332,7 @@ mod tests {
         // Slot 1 views the levels from 2 on; slot 2 all of them, and is in
         // no queue and among no spans (a table's, say).
         let keys = [write(1, 2), write(2, 0)];
-        let shows = || [1, 2].map(|i| heap.made.get(i) == Some(keys[i as usize - 1]) && heap.kept_in(i).is_some_and(|k| k.as_raw() == raw));
+        let shows = || [1, 2].map(|i| heap.made.get(i) == Some(keys[i as usize - 1]) && heap.kept_address(i).is_some_and(|k| k == raw as usize));
         assert_eq!(shows(), [true, true]);
         heap.placed.lock().unwrap().forget(2);
         heap.textures.of(2).remove(2);
@@ -9521,7 +9496,7 @@ mod tests {
             heap.made.set(3, key);
             heap.unmake_stale(9, vec![(3, key)]);
             assert_eq!(heap.made.get(3), Some(0));
-            heap.kept_in(3).is_some()
+            heap.kept_address(3).is_some()
         };
         assert!(stood(98), "BC7: gray");
         assert!(!stood(41), "R32_FLOAT: zeros");
@@ -10840,6 +10815,94 @@ mod tests {
         heap.release(first, 3);
     }
 
+    fn registered_view_heap() -> crate::object::This {
+        use crate::descriptor::{self, HeapDesc, Placement};
+        let mut handle = std::ptr::null();
+        let desc = HeapDesc { kind: 0, count: 4, flags: 1, nodes: 0 };
+        let placement = Placement { address: 0, size: 0 };
+        assert_eq!(descriptor::tests::create(desc, placement, &mut handle), crate::object::S_OK);
+        handle
+    }
+
+    #[test]
+    fn stale_cleanup_cannot_null_or_release_a_replacement_lease() {
+        use crate::descriptor;
+        let Some(device) = host() else { return };
+        let old = registered_view_heap();
+        let old_identity = descriptor::heap(old).identity();
+        descriptor::release(old);
+        let replacement = registered_view_heap();
+        let title = descriptor::heap(replacement);
+        let identity = title.identity();
+        assert_ne!(identity.generation, old_identity.generation);
+        // Model exact address reuse independently of the system allocator.
+        let stale = descriptor::HeapIdentity { address: identity.address, ..old_identity };
+        let heap = title.host().expect("replacement host heap");
+        let first = heap.dynamic(1).unwrap();
+        let (buffer, _) = device.upload_buffer(256).unwrap();
+        heap.raw_at(first, &buffer, 0, 256);
+        let taken = || heap.next.lock().unwrap().1[(first - heap.count) as usize];
+        descriptor::null_dynamic_batch(vec![(stale, first, 1)]);
+        descriptor::release_dynamic_batch(&[(stale, first, 1)]);
+        assert!(heap.keeps(first) && taken());
+        descriptor::null_dynamic_batch(vec![(identity, first, 1)]);
+        descriptor::release_dynamic_batch(&[(identity, first, 1)]);
+        assert!(!heap.keeps(first) && !taken());
+        descriptor::release(replacement);
+    }
+
+    #[test]
+    fn individual_nulls_clear_a_populated_twin_and_its_last_owner() {
+        use crate::descriptor;
+        use windows::core::Interface;
+        let Some(device) = host() else { return };
+        let handle = registered_view_heap();
+        let heap = descriptor::heap(handle).host().unwrap();
+        let first = heap.dynamic(1).unwrap();
+        if !heap.has_twin(first) {
+            descriptor::release(handle);
+            return;
+        }
+        let (buffer, _) = device.upload_buffer(256).unwrap();
+        // SAFETY: the upload buffer is live.
+        assert!(heap.constant_raw_at(first, &buffer, unsafe { buffer.GetGPUVirtualAddress() }, 256));
+        assert!(heap.dynamic_state(first).1);
+        let address = buffer.as_raw() as usize;
+        assert_eq!(crate::host::references(&buffer), 2);
+        drop(buffer);
+        // Pause the diagnostic reader after the atomic sample. Cleanup may
+        // now destroy the resource before that reader formats its report.
+        let title = handle as usize;
+        let (ready, sampled) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            descriptor::with_heap(title, |heap| {
+                let sample = heap.host().unwrap().kept_address(first).unwrap();
+                ready.send(()).unwrap();
+                wait.recv().unwrap();
+                format!("{sample:#x}")
+            }).unwrap()
+        });
+        sampled.recv().unwrap();
+        heap.null_range_with_block(first, 1, None);
+        resume.send(()).unwrap();
+        assert_eq!(reader.join().unwrap(), format!("{address:#x}"));
+        assert!(!heap.keeps(first));
+        assert!(!heap.dynamic_state(first).1);
+        // Read both physical slots even though the cleared twin flag would
+        // hide the second one from dynamic_state.
+        null_buffer_view(heap.cpu(0));
+        let bytes = |index| {
+            let mut out = vec![0; (heap.step as usize).min(32)];
+            assert!(crate::host::read_into(heap.cpu(index).ptr as *const u8, &mut out));
+            out
+        };
+        assert_eq!(bytes(first), bytes(0));
+        assert_eq!(bytes(heap.raw + first), bytes(0));
+        heap.release(first, 1);
+        descriptor::release(handle);
+    }
+
     #[test]
     fn dynamic_slots_are_held_until_released() {
         let Some(heap) = HostHeap::new(false, 4) else {
@@ -10941,7 +11004,7 @@ mod tests {
         assert_eq!(heap.constant_kept(0, handle, words, &buffer, gpu, address, 256), ConstantKept::Made);
         assert!(!quick_mirror() || heap.made_from(0, words), "the mirror's quick return finds it made");
         assert_eq!(heap.made.get(0), Some(record_key(handle)));
-        assert_eq!(heap.kept_in(0).map(|k| k.as_raw()), Some(buffer.as_raw()), "keeps the copy");
+        assert_eq!(heap.kept_address(0), Some(buffer.as_raw() as usize), "keeps the copy");
         let again = heap.constant_kept(0, handle, words, &buffer, gpu, address, 256);
         assert!(matches!(again, ConstantKept::Quick | ConstantKept::Already), "{again:?}");
         assert!(again.done());
@@ -11028,7 +11091,7 @@ mod tests {
         let handle_again = slots[1].as_mut_ptr() as u64;
         assert_eq!(heap.constant_kept(6, handle_again, words_again, &again, gpu_again, other, 256), ConstantKept::Made);
         assert_eq!(crate::host::references(&buffer), held, "no reference taken or let go");
-        assert_eq!(heap.kept_in(6).map(|k| k.as_raw()), Some(buffer.as_raw()));
+        assert_eq!(heap.kept_address(6), Some(buffer.as_raw() as usize));
     }
 
     /// Round 27 (`VICTORY_SLOT_ONCE`): title memory of 4 KB at a 64 KB
@@ -11450,11 +11513,13 @@ impl HostHeap {
     /// Slots `first..first + n` and their raw twins are null views (a
     /// list's, before they are given back: [`Held`]).
     pub(crate) fn null_range(&self, first: u32, n: u32) {
-        if self.sampler {
-            return;
+        if !self.sampler {
+            self.null_range_with_block(first, n, nulls());
         }
+    }
+
+    fn null_range_with_block(&self, first: u32, n: u32, block: Option<(D3D12_CPU_DESCRIPTOR_HANDLE, u32)>) {
         let Some(host) = host() else { return };
-        let block = nulls();
         let copy = |to: u32, count: u32| {
             let Some((nulls, most)) = block else {
                 // Allocation of the CPU descriptor block can fail. The list

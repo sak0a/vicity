@@ -568,7 +568,7 @@ pub(crate) struct State {
     part: u32,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u32, u32)>,
+    dynamic: Vec<(crate::descriptor::HeapIdentity, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) â†’ dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -606,7 +606,7 @@ pub(crate) struct State {
     /// The resources its fresh tables show (`crate::descriptor::host::Held`).
     held: crate::descriptor::host::Held,
     /// Its dynamic slots made so: made null before they are given back.
-    nulled: Vec<(usize, u32, u32)>,
+    nulled: Vec<(crate::descriptor::HeapIdentity, u32, u32)>,
     /// Tables made afresh in it, found made already, made from a template
     /// (`crate::descriptor::host::Template`), and tables with constant
     /// buffers that kept the title's slots (renderer port 5).
@@ -3103,7 +3103,7 @@ impl State {
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
+                self.dynamic.push((heap.identity(), index, 1));
                 if let Some((a, s)) = &shadow {
                     let offset = s.offset(*a);
                     // Raw views start on 16 bytes: from the 16 bytes
@@ -3169,7 +3169,7 @@ impl State {
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
+                self.dynamic.push((heap.identity(), index, 1));
                 if self.root_srv_slots.capacity() == 0 && fresh_room() {
                     Rooms::root_for(&mut self.root_srv_slots);
                 }
@@ -6871,10 +6871,10 @@ impl State {
                 Rooms::fresh_for(&mut self.fresh_tables);
             }
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, hard: 0, ready: Vec::new(), part, textures: u64::MAX });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
+            let lease = (heap.identity(), first, n);
+            self.dynamic.push(lease);
             if holds && crate::descriptor::host::null_released() {
-                self.nulled.push((std::ptr::from_ref(heap) as usize, first, n));
+                self.nulled.push(lease);
             }
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.

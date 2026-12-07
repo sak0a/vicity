@@ -49,6 +49,8 @@ struct Placement {
 pub(crate) struct Heap {
     object: Object,
     desc: HeapDesc,
+    #[cfg(windows)]
+    generation: u64,
     /// The first descriptor: in `memory`, or in the title's own memory.
     pub(crate) start: u64,
     memory: Option<Memory>,
@@ -71,6 +73,11 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
 }
 
 impl Heap {
+    #[cfg(windows)]
+    pub(crate) fn identity(&self) -> HeapIdentity {
+        HeapIdentity { address: std::ptr::from_ref(self) as usize, generation: self.generation }
+    }
+
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS
@@ -993,26 +1000,42 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct HeapIdentity {
+    address: usize,
+    generation: u64,
+}
+
+#[cfg(windows)]
+impl HeapIdentity {
+    fn host<'a>(&self, heaps: &'a std::sync::RwLockReadGuard<'_, Vec<(u64, u64, usize)>>) -> Option<&'a host::HostHeap> {
+        let &(_, _, address) = heaps.iter().find(|entry| entry.2 == self.address)?;
+        // SAFETY: removal takes the registry write lock. Use the live entry
+        // only if it is the incarnation that issued this lease.
+        let heap = unsafe { &*(address as *const Heap) };
+        if heap.generation != self.generation {
+            return None;
+        }
+        heap.host.get()?.as_ref()
+    }
+}
+
 /// Gives back dynamic slots of the host heap behind each title heap in
 /// `ranges`, acquiring [`SHADER_HEAPS`] once for the batch.
 #[cfg(windows)]
-pub(crate) fn release_dynamic_batch(ranges: &[(usize, u32, u32)]) {
+pub(crate) fn release_dynamic_batch(ranges: &[(HeapIdentity, u32, u32)]) {
     if ranges.is_empty() {
         return;
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut last: (usize, Option<&host::HostHeap>) = (0, None);
+    let mut last = None;
     for &(heap, first, n) in ranges {
-        let host = if heap == last.0 {
-            last.1
+        let host = if let Some((previous, host)) = last && heap == previous {
+            host
         } else {
-            let found = heaps
-                .iter()
-                .any(|&(_, _, h)| h == heap)
-                // SAFETY: registered heaps are live (removed when dropped).
-                .then(|| unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref))
-                .flatten();
-            last = (heap, found);
+            let found = heap.host(&heaps);
+            last = Some((heap, found));
             found
         };
         if let Some(host) = host {
@@ -1025,7 +1048,7 @@ pub(crate) fn release_dynamic_batch(ranges: &[(usize, u32, u32)]) {
 /// null views ([`host::Held`]), acquiring [`SHADER_HEAPS`] once and coalescing
 /// adjacent ranges on the same heap into single `CopyDescriptorsSimple` calls.
 #[cfg(windows)]
-pub(crate) fn null_dynamic_batch(mut ranges: Vec<(usize, u32, u32)>) {
+pub(crate) fn null_dynamic_batch(mut ranges: Vec<(HeapIdentity, u32, u32)>) {
     if ranges.is_empty() {
         return;
     }
@@ -1042,10 +1065,7 @@ pub(crate) fn null_dynamic_batch(mut ranges: Vec<(usize, u32, u32)>) {
             n = n.max(end.saturating_sub(first));
             i += 1;
         }
-        if heaps.iter().any(|&(_, _, h)| h == heap)
-            // SAFETY: registered heaps are live (removed when dropped).
-            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-        {
+        if let Some(host) = heap.host(&heaps) {
             host.null_range(first, n);
         }
     }
@@ -2512,6 +2532,12 @@ pub(crate) extern "system" fn create_heap(
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
+        #[cfg(windows)]
+        generation: {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            NEXT.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).expect("heap generation exhausted")
+        },
         desc,
         start,
         memory,
@@ -2629,7 +2655,7 @@ mod tests {
     #[repr(C)]
     struct Extended(HeapDesc, Placement);
 
-    fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
+    pub(super) fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
     }

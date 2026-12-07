@@ -607,11 +607,14 @@ It reads the last 256 KiB of each, dropping the first partial line on truncation
 Dumps, captures and game files are excluded. For a custom crash directory set
 `-DataDir` to the configured data directory (`VICTORY_DATA_DIR` is honored).
 Pass `-VictoryExe 'D:\path\to\victory.exe'` to include the runtime's SHA-256 build
-fingerprint. The executable itself stays on disk.
+fingerprint (also accepts `vicity.exe`, maximum 512 MiB). The executable itself stays
+on disk. Use absolute local drive paths. The collector refuses linked paths and
+repository output. It requires UTF-8 log tails and rejects binary-looking control
+characters, so some otherwise readable logs may be reported as unreadable.
 
 `summary.json` records the schema version, collection time, CPU, physical RAM, Windows
 and graphics adapter/driver details, selected saved overlay settings and log inclusion
-status. Unavailable hardware queries give empty arrays. Saved settings may differ
+status, source modification times in UTC and truncation flags. Unavailable hardware queries give empty arrays. Saved settings may differ
 from launch overrides. Common Windows, Wine and Linux profile path components are
 masked in log text. Other paths, account names, network addresses, identifiers and
 free-form messages can remain. If needed, extract the ZIP, edit or remove entries,

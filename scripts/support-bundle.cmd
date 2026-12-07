@@ -1,5 +1,6 @@
 @echo off
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0support-bundle.ps1"
+setlocal DisableDelayedExpansion
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0support-bundle.ps1" %*
 set "result=%errorlevel%"
 pause
-exit /b %result%
+endlocal & exit /b %result%

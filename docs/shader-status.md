@@ -176,9 +176,15 @@ invalid; cube arrays are taken as cubes; d16 image results as floats.
 for conversions that already request nearest-even. Vicity's half wave sum
 requests it directly. Ordinary half operations request it with
 `VICTORY_F16_NEAREST=1` when their MODE allows it. Keep the latter setting
-fixed across comparisons. The experiment defaults off and adds a marker to
-the translation cache fingerprint only when on. Source-keyed caches also
-track translator source changes.
+fixed across comparisons. With the default MODE tracking, MODE=3 routes
+ordinary exact conversions and half wave sums to the toward-zero helper.
+The packed instruction `v_cvt_pkrtz_f16_f32` calls that helper directly
+for both halves in every mode.
+
+The experiment defaults off. Version-keyed caches keep their previous
+fingerprint when it is off and use a distinct fingerprint when it is on.
+With `VICTORY_SHADER_KEY=source`, the changed translator source also
+changes the fingerprint on the first build of this revision, even when off.
 
 The f32 add must round before the subtract. Vicity's bitcode writer emits
 three-operand BINOP records without fast-math flags, and the general binary
@@ -202,6 +208,9 @@ cargo test --locked -p victory-shader --lib native_f16_rne_matches_reference_on_
 $env:VICTORY_NATIVE_F16_RNE = '1'
 cargo test --locked -p victory-shader --lib f16_results_round_as_the_mode_register_says -- --nocapture
 $env:VICTORY_F16_NEAREST = '1'
+$env:VICTORY_ISA_ONLY = 'v_cvt_pkrtz_f16_f32'
+cargo test --locked -p victory-shader --lib single_instructions_give_what_rdna2_gives -- --nocapture
+Remove-Item Env:VICTORY_ISA_ONLY
 $hot = Read-Host 'Private container file for a profiled hot shader'
 $title = Read-Host 'Full path to title executable'
 $bin = '.\target\diag\victory.exe'

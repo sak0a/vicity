@@ -67,8 +67,12 @@ fn settings_file() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("revictory").join("overlay.txt"))
 }
 
+// Keep overlay.txt read/modify/write transactions together across settings owners.
+static SETTINGS_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The value saved for `key`, if any.
 pub(crate) fn saved(key: &str) -> Option<String> {
+    let _guard = SETTINGS_IO.lock().unwrap_or_else(|e| e.into_inner());
     let text = std::fs::read_to_string(settings_file()?).ok()?;
     text.lines().find_map(|line| {
         let (k, v) = line.split_once('=')?;
@@ -84,6 +88,11 @@ pub fn saved_setting(key: &str) -> Option<String> {
 
 /// Saves `key=value`, keeping the other keys.
 pub(crate) fn save(key: &str, value: &str) {
+    let _guard = SETTINGS_IO.lock().unwrap_or_else(|e| e.into_inner());
+    save_locked(key, value);
+}
+
+fn save_locked(key: &str, value: &str) {
     let Some(path) = settings_file() else { return };
     let old = std::fs::read_to_string(&path).unwrap_or_default();
     let mut lines: Vec<String> =
@@ -135,8 +144,11 @@ fn toggle_camera() {
 /// Presenter owns overlay.txt. An input arriving during the write marks the next frame dirty.
 pub(crate) fn flush_camera() {
     if CAMERA.load(Relaxed) & CAMERA_DIRTY != 0 {
+        let _guard = SETTINGS_IO.lock().unwrap_or_else(|e| e.into_inner());
         let state = CAMERA.fetch_and(!CAMERA_DIRTY, Relaxed);
-        save("first_person", if state & CAMERA_ON != 0 { "1" } else { "0" });
+        if state & CAMERA_DIRTY != 0 {
+            save_locked("first_person", if state & CAMERA_ON != 0 { "1" } else { "0" });
+        }
     }
 }
 

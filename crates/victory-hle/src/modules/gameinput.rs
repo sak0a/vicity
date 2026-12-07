@@ -1420,28 +1420,98 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-/// A press or a deliberate new analog direction. Held buttons, releases and
-/// stick drift must not take the legend back after a keyboard press.
+/// Keep each analog direction latched until the axis returns near neutral.
 #[cfg(any(test, windows))]
-fn prompt_pad_activity(old: PadState, new: PadState) -> bool {
-    fn directions(p: PadState) -> [i8; 6] {
-        [p.left_trigger, p.right_trigger, p.left_x, p.left_y, p.right_x, p.right_y]
-            .map(|v| i8::from(v > 0.35) - i8::from(v < -0.35))
+#[derive(Default)]
+struct PromptPad {
+    buttons: u32,
+    directions: [i8; 6],
+}
+
+#[cfg(any(test, windows))]
+impl PromptPad {
+    fn activity(&mut self, pad: PadState) -> bool {
+        let mut pressed = pad.buttons & !self.buttons != 0;
+        self.buttons = pad.buttons;
+        let axes = [pad.left_trigger, pad.right_trigger, pad.left_x, pad.left_y, pad.right_x, pad.right_y];
+        for (direction, value) in self.directions.iter_mut().zip(axes) {
+            let next = if value >= 0.40 {
+                1
+            } else if value <= -0.40 {
+                -1
+            } else if value * f32::from(*direction) <= 0.20 {
+                0
+            } else {
+                *direction
+            };
+            pressed |= next != 0 && next != *direction;
+            *direction = next;
+        }
+        pressed
     }
-    new.buttons & !old.buttons != 0
-        || directions(new).into_iter().zip(directions(old)).any(|(n, o)| n != 0 && n != o)
+}
+
+/// Accumulate net movement over a short interval. Small deliberate steps
+/// can take over, while alternating jitter cancels and old motion expires.
+#[cfg(any(test, windows))]
+#[derive(Default)]
+struct PromptMotion {
+    start: Option<Instant>,
+    x: i32,
+    y: i32,
+}
+
+#[cfg(any(test, windows))]
+impl PromptMotion {
+    fn activity(&mut self, now: Instant, dx: i32, dy: i32) -> bool {
+        if self.start.is_some_and(|start| now.duration_since(start) >= Duration::from_millis(180)) {
+            *self = Self::default();
+        }
+        if dx == 0 && dy == 0 {
+            return false;
+        }
+        self.start.get_or_insert(now);
+        self.x = self.x.saturating_add(dx);
+        self.y = self.y.saturating_add(dy);
+        if self.x.unsigned_abs().max(self.y.unsigned_abs()) >= 12 {
+            *self = Self::default();
+            return true;
+        }
+        false
+    }
 }
 
 #[cfg(test)]
 #[test]
 fn prompt_pad_edges_ignore_hold_release_and_drift() {
-    let idle = PadState::default();
-    let held = PadState { buttons: A, left_x: 0.7, ..idle };
-    assert!(prompt_pad_activity(idle, held));
-    assert!(!prompt_pad_activity(held, held));
-    assert!(!prompt_pad_activity(held, idle));
-    assert!(!prompt_pad_activity(idle, PadState { left_x: 0.1, ..idle }));
-    assert!(prompt_pad_activity(held, PadState { left_x: -0.6, ..held }));
+    let mut pad = PromptPad::default();
+    let axis = |left_x| PadState { left_x, ..Default::default() };
+    assert!(!pad.activity(axis(0.1)));
+    assert!(pad.activity(axis(0.42)));
+    assert!(!pad.activity(axis(0.38)));
+    assert!(!pad.activity(axis(0.42)));
+    assert!(pad.activity(axis(-0.7)));
+    assert!(!pad.activity(axis(-0.18)));
+    assert!(pad.activity(axis(-0.43)));
+    let held = PadState { buttons: A, ..Default::default() };
+    assert!(pad.activity(held));
+    assert!(!pad.activity(held));
+    assert!(!pad.activity(PadState::default()));
+}
+
+#[cfg(test)]
+#[test]
+fn prompt_mouse_motion_filters_jitter() {
+    let mut motion = PromptMotion::default();
+    let now = Instant::now();
+    for _ in 0..10 {
+        assert!(!motion.activity(now, 2, -2));
+        assert!(!motion.activity(now, -2, 2));
+    }
+    assert!(!motion.activity(now, 8, 0));
+    let later = now + Duration::from_millis(200);
+    assert!(!motion.activity(later, 4, 0));
+    assert!(motion.activity(later, 8, 0));
 }
 
 /// Host input: XInput pads, the keyboard while our process has focus.
@@ -1509,7 +1579,8 @@ mod host {
 
     #[derive(Default)]
     pub(super) struct Host {
-        prompt_pad: [PadState; PADS],
+        prompt_pad: [PromptPad; PADS],
+        prompt_motion: PromptMotion,
         prompt_keys: Vec<u8>,
         prompt_buttons: [bool; MOUSE_BUTTONS],
         empty_until: [Option<Instant>; PADS],
@@ -1537,6 +1608,7 @@ mod host {
             if self.mouse_locked == locked {
                 return;
             }
+            self.prompt_motion = PromptMotion::default();
             self.mouse_locked = locked;
             CURSOR_LOCKED.store(locked, Ordering::Release);
             if !locked {
@@ -1640,16 +1712,14 @@ mod host {
                 None => match self.hid(slot) {
                     Some(pad) => pad,
                     None => {
-                        self.prompt_pad[slot] = PadState::default();
+                        self.prompt_pad[slot] = PromptPad::default();
                         return None;
                     }
                 },
             };
-            if prompts::automatic() {
-                let previous = std::mem::replace(&mut self.prompt_pad[slot], pad);
-                if prompt_pad_activity(previous, pad) && !overlay_captured() && focused() {
-                    prompts::activity(if sony { Style::PlayStation } else { Style::Xbox });
-                }
+            if prompts::automatic() && self.prompt_pad[slot].activity(pad) && !overlay_captured() && focused() {
+                self.prompt_motion = PromptMotion::default();
+                prompts::activity(if sony { Style::PlayStation } else { Style::Xbox });
             }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's inputs, by the controls: with a real pad connected the
@@ -1791,7 +1861,7 @@ mod host {
             if !self.mouse_locked {
                 return MouseState { buttons: [false; MOUSE_BUTTONS], ..Default::default() };
             }
-            if prompts::automatic() && (dx.abs() >= 2 || dy.abs() >= 2) {
+            if prompts::automatic() && self.prompt_motion.activity(now, dx, dy) {
                 prompts::activity(Style::Keys);
             }
             let (right_x, right_y) = self.mouse_look.step(dx, dy, dt, settings.mouse_sens, settings.invert_y);

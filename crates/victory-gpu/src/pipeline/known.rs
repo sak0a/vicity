@@ -83,31 +83,36 @@ fn book() -> Option<&'static Recorder> {
         let owner = claim_recorder(&dir).inspect_err(|error| {
             tracing::warn!(%error, path = %dir.display(), "cannot claim exclusive recorder; recording disabled for this process");
         }).ok()?;
-        let mut keys = HashSet::new();
-        let mut shaders = HashSet::new();
-        let ends = [
-            walk_shaders(&dir, |_, hash, _, _| { let _ = shaders.insert(hash); }),
-            walk_pipelines(&dir, |_, bytes| {
-                keys.extend(bytes.first_chunk::<16>().copied());
-            }),
-        ];
-        let repair = std::array::from_fn(|i| {
-            let path = dir.join([SHADERS, PIPELINES][i]);
-            match std::fs::metadata(path) {
-                Ok(m) => m.len() > ends[i],
-                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-            }
-        });
-        tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
+        let book = index_book(dir);
         Some(Recorder {
             _owner: owner,
             writer: writer::Writer::start(flush).inspect_err(|error| {
                 tracing::warn!(%error, "cannot start pipeline recording thread");
             }).ok()?,
-            book: Mutex::new(Book { dir, keys, shaders, repair, new: Default::default(), added: 0 }),
+            book: Mutex::new(book),
         })
     })
     .as_ref()
+}
+
+fn index_book(dir: PathBuf) -> Book {
+    let mut keys = HashSet::new();
+    let mut shaders = HashSet::new();
+    let ends = [
+        walk_shaders(&dir, |_, hash, _, _| { let _ = shaders.insert(hash); }),
+        walk_pipelines(&dir, |_, bytes| {
+            keys.extend(bytes.first_chunk::<16>().copied());
+        }),
+    ];
+    let repair = std::array::from_fn(|i| {
+        let path = dir.join([SHADERS, PIPELINES][i]);
+        match std::fs::metadata(path) {
+            Ok(m) => m.len() > ends[i],
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
+    });
+    tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
+    Book { dir, keys, shaders, repair, new: Default::default(), added: 0 }
 }
 
 /// The title created a pipeline.
@@ -163,20 +168,34 @@ fn flush_book(book: &Mutex<Book>) {
     // allowing the title to note more pipelines during disk I/O.
     static WRITER: Mutex<()> = Mutex::new(());
     let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
-    let (dir, mut new, added, mut repair) = {
-        let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
+    let (dir, repair) = {
+        let book = book.lock().unwrap_or_else(|e| e.into_inner());
         if book.added == 0 {
             return;
         }
-        (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added), book.repair)
+        (book.dir.clone(), book.repair)
     };
-    for (i, (file, bytes)) in [SHADERS, PIPELINES].into_iter().zip(&mut new).enumerate() {
+    for (i, file) in [SHADERS, PIPELINES].into_iter().enumerate() {
+        if repair[i] {
+            let disk = match repair_tail(&dir.join(file), i == 0) {
+                Ok(index) => index,
+                Err(error) => {
+                    tracing::warn!(%error, file, "keeping title pipelines queued until index recovery");
+                    return;
+                }
+            };
+            let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
+            disk.reconcile(&mut book, i);
+            book.repair[i] = false;
+        }
+    }
+    let (mut new, added) = {
+        let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::take(&mut book.new), std::mem::take(&mut book.added))
+    };
+    for (file, bytes) in [SHADERS, PIPELINES].into_iter().zip(&mut new) {
         let path = dir.join(file);
         let written = (|| {
-            if repair[i] {
-                repair_tail(&path, file == SHADERS)?;
-                repair[i] = false;
-            }
             if bytes.is_empty() {
                 return Ok(());
             }
@@ -201,24 +220,57 @@ fn flush_book(book: &Mutex<Book>) {
                     *newer = older;
                 }
             }
-            book.repair = repair;
             book.added += added;
             drop(book);
             tracing::warn!(error = %e, file, "keeping unwritten title pipelines for retry");
             return;
         }
     }
-    book.lock().unwrap_or_else(|e| e.into_inner()).repair = repair;
     tracing::info!(pipelines = added, "title pipelines written down");
+}
+
+#[derive(Default)]
+struct DiskIndex {
+    keys: HashSet<[u8; 16]>,
+    shaders: HashSet<[u8; 32]>,
+}
+
+impl DiskIndex {
+    fn reconcile(self, book: &mut Book, i: usize) {
+        // Recovery precedes the first append, so the queue consists of
+        // complete records emitted by note(), including notes made mid-scan.
+        let bytes = &mut book.new[i];
+        let header = if i == 0 { 37 } else { 4 };
+        let (mut at, mut keep) = (0, 0);
+        while at < bytes.len() {
+            let body = at + header;
+            let size = u32::from_le_bytes(bytes[body - 4..body].try_into().unwrap());
+            let end = body + size as usize;
+            let on_disk = if i == 0 {
+                self.shaders.contains(bytes[at + 1..].first_chunk::<32>().unwrap())
+            } else {
+                self.keys.contains(bytes[body..].first_chunk::<16>().unwrap())
+            };
+            if !on_disk {
+                bytes.copy_within(at..end, keep);
+                keep += end - at;
+            }
+            at = end;
+        }
+        bytes.truncate(keep);
+        book.keys.extend(self.keys);
+        book.shaders.extend(self.shaders);
+    }
 }
 
 /// Re-evaluate the framing on the same writer-excluding handle used to
 /// truncate. A valid append after initialization is part of the new prefix.
-fn repair_tail(path: &Path, shader: bool) -> std::io::Result<()> {
+fn repair_tail(path: &Path, shader: bool) -> std::io::Result<DiskIndex> {
     use std::os::windows::fs::OpenOptionsExt;
+    let mut index = DiskIndex::default();
     let mut file = match std::fs::OpenOptions::new().read(true).write(true).share_mode(1).open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(index),
         Err(e) => return Err(e),
     };
     let len = file.metadata()?.len();
@@ -232,12 +284,22 @@ fn repair_tail(path: &Path, shader: bool) -> std::io::Result<()> {
         if record > len - at {
             break;
         }
+        if shader {
+            file.seek(std::io::SeekFrom::Start(at + 1))?;
+            let mut hash = [0; 32];
+            file.read_exact(&mut hash)?;
+            index.shaders.insert(hash);
+        } else if record >= header + 16 {
+            let mut key = [0; 16];
+            file.read_exact(&mut key)?;
+            index.keys.insert(key);
+        }
         at += record;
     }
     if at < len {
         file.set_len(at)?;
     }
-    Ok(())
+    Ok(index)
 }
 
 /// A failed append may already have written a prefix of a record.
@@ -908,18 +970,54 @@ mod tests {
     }
 
     #[test]
-    fn a_short_write_keeps_only_the_unwritten_suffix() {
-        let mut pending = vec![1, 2, 3, 4, 5];
-        let mut first = [0; 2];
-        // A fixed-size output accepts the prefix, then returns Ok(0).
-        let err = append_bytes(&mut first[..], &mut pending).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
-        assert_eq!(first, [1, 2]);
-        assert_eq!(pending, [3, 4, 5]);
-        let mut rest = Vec::new();
-        append_bytes(&mut rest, &mut pending).unwrap();
-        assert!(pending.is_empty());
-        assert_eq!(rest, [3, 4, 5]);
+    fn recorder_ownership_spans_partial_append_and_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = claim_recorder(dir.path()).unwrap();
+        let path = dir.path().join(PIPELINES);
+        let mut pending = vec![1, 0, 0, 0, 42];
+        let mut header = [0; 4];
+        assert!(append_bytes(&mut header[..], &mut pending).is_err());
+        std::fs::write(&path, header).unwrap();
+        assert_eq!(claim_recorder(dir.path()).unwrap_err().raw_os_error(), Some(32));
+        append_bytes(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), &mut pending).unwrap();
+        drop(owner);
+        let _next_owner = claim_recorder(dir.path()).unwrap();
+        repair_tail(&path, false).unwrap();
+        assert_eq!(scan_pipelines(&path, false, |_, entry| assert_eq!(entry, &[42])), 5);
+    }
+
+    #[test]
+    fn unreadable_initial_catalogs_recover_indexes_before_appending() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let records = |id: u8| [
+            [vec![0], vec![id; 32], 1u32.to_le_bytes().to_vec(), vec![42]].concat(),
+            [16u32.to_le_bytes().to_vec(), vec![id; 16]].concat(),
+        ];
+        let paths = [SHADERS, PIPELINES].map(|name| dir.path().join(name));
+        let existing = records(1);
+        let extra = records(2);
+        let fresh = records(3);
+        for i in 0..2 {
+            std::fs::write(&paths[i], [&existing[i][..], &extra[i]].concat()).unwrap();
+        }
+        let busy = paths.each_ref().map(|p| std::fs::OpenOptions::new().read(true).share_mode(0).open(p).unwrap());
+        let mut book = index_book(dir.path().into());
+        assert_eq!(book.repair, [true; 2]);
+        for i in 0..2 {
+            book.new[i] = [&existing[i][..], &fresh[i]].concat();
+        }
+        book.added = 2;
+        let book = Mutex::new(book);
+        flush_book(&book);
+        drop(busy);
+        flush_book(&book);
+        for i in 0..2 {
+            assert_eq!(std::fs::read(&paths[i]).unwrap(), [&existing[i][..], &extra[i], &fresh[i]].concat());
+        }
+        let book = book.lock().unwrap();
+        assert!(book.keys.contains(&[2; 16]));
+        assert!(book.shaders.contains(&[2; 32]));
     }
 
     #[test]

@@ -4779,16 +4779,21 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
-    ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    ranges.extend(more);
+    compact_ranges(ranges);
+}
+
+/// Sort and join half-open write ranges in their existing allocation.
+fn compact_ranges(ranges: &mut Vec<(usize, usize)>) {
+    ranges.retain(|&(from, to)| from < to);
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, previous| {
+        if next.0 > previous.1 {
+            return false;
         }
-    }
-    *ranges = out;
+        previous.1 = previous.1.max(next.1);
+        true
+    });
 }
 
 std::thread_local! {
@@ -5456,13 +5461,12 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
     }
-    let mut joined = Vec::new();
-    join_ranges(&mut joined, written);
+    compact_ranges(&mut written);
     if early::joined_elsewhere(&ahead, next) {
         JOIN_READS[4].fetch_add(1, Ordering::Relaxed);
         Err(JoinRefused::Reads)
-    } else if blocked_by(&joined, next, false).is_some() {
-        join_reads_blame(&joined, next);
+    } else if blocked_by(&written, next, false).is_some() {
+        join_reads_blame(&written, next);
         Err(JoinRefused::Reads)
     } else {
         Ok(())
@@ -6304,6 +6308,15 @@ mod late_tests {
         assert!(!continues((usize::MAX - 8, 0, 8), (0, 8, 8)));
     }
 
+    #[test]
+    fn compacting_write_ranges_reuses_storage_and_preserves_gaps() {
+        let mut ranges = vec![(9, 12), (4, 3), (2, 4), (3, 5), (1, 5), (9, 12), (7, 7)];
+        let storage = ranges.as_ptr();
+        super::compact_ranges(&mut ranges);
+        assert_eq!(ranges, [(1, 5), (9, 12)]);
+        assert_eq!(ranges.as_ptr(), storage);
+    }
+
     /// Ranges are found by what they hold, not by where they start, and a
     /// range that only touches another's end does not touch it.
     #[test]
@@ -6398,9 +6411,8 @@ fn in_place_landed<'a>(back: impl Iterator<Item = &'a Declared>) {
     if ranges.is_empty() {
         return;
     }
-    let mut joined = Vec::new();
-    join_ranges(&mut joined, ranges);
-    let spans: Vec<(usize, usize)> = joined.into_iter().map(|(from, to)| (from, to - from)).collect();
+    compact_ranges(&mut ranges);
+    let spans: Vec<(usize, usize)> = ranges.into_iter().map(|(from, to)| (from, to - from)).collect();
     crate::shadow::in_place_written(&spans);
 }
 

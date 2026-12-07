@@ -79,7 +79,9 @@ pub(crate) struct Shader {
     full_hash: [u8; 32],
     // Per-interned-container single flight and permanent negative result.
     #[cfg(windows)]
-    translation_failed: Mutex<bool>,
+    translation_lock: Mutex<()>,
+    #[cfg(windows)]
+    translation_failed: std::sync::atomic::AtomicBool,
     #[cfg(windows)]
     pub(crate) picks: std::sync::atomic::AtomicU8,
 }
@@ -144,7 +146,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 #[cfg(windows)]
                 full_hash: *full.as_bytes(),
                 #[cfg(windows)]
-                translation_failed: Mutex::new(false),
+                translation_lock: Mutex::new(()),
+                #[cfg(windows)]
+                translation_failed: false.into(),
                 #[cfg(windows)]
                 picks: Default::default(),
             })
@@ -172,8 +176,9 @@ impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<Arc<Translated>> {
-        let mut failed = self.translation_failed.lock().unwrap_or_else(|e| e.into_inner());
-        if *failed {
+        use std::sync::atomic::Ordering;
+        let _guard = self.translation_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.translation_failed.load(Ordering::Relaxed) {
             return None;
         }
         if let Some(value) = translations::cache().get(self.full_hash) {
@@ -210,7 +215,7 @@ impl Shader {
             ),
         }
         let Ok(value) = done else {
-            *failed = true;
+            self.translation_failed.store(true, Ordering::Relaxed);
             return None;
         };
         let value = Arc::new(value);

@@ -1119,7 +1119,7 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     if code.pShaderBytecode.is_null() {
         return Vec::new();
     }
-    // SAFETY: a translation's own bytes, alive while its shader is.
+    // SAFETY: the bound stage owns the translation lease throughout this copy.
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 

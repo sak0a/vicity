@@ -30,14 +30,22 @@ pub(super) fn cache() -> std::sync::MutexGuard<'static, Cache<Translated>> {
     static CACHE: OnceLock<Mutex<Cache<Translated>>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
-            let mib = std::env::var("VICTORY_TRANSLATION_CACHE_MB")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or_default();
-            Mutex::new(Cache::new(mib.saturating_mul(1 << 20)))
+            let budget = std::env::var_os("VICTORY_TRANSLATION_CACHE_MB")
+                .map_or(0, |value| cache_budget(&value));
+            Mutex::new(Cache::new(budget))
         })
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+fn cache_budget(value: &std::ffi::OsStr) -> u64 {
+    match value.to_str().and_then(|s| s.trim().parse::<u64>().ok()) {
+        Some(mib) => mib.saturating_mul(1 << 20),
+        None => {
+            tracing::warn!(?value, "invalid VICTORY_TRANSLATION_CACHE_MB, using permanent retention");
+            0
+        }
+    }
 }
 
 impl<T> Cache<T> {
@@ -55,26 +63,28 @@ impl<T> Cache<T> {
     }
 
     pub(super) fn get(&mut self, key: Key) -> Option<Arc<T>> {
-        let Some((value, bytes, stamp)) = self
+        let Some((value, bytes)) = self
             .entries
             .get(&key)
-            .and_then(|e| Some((e.value.upgrade()?, e.bytes, e.retained_at)))
+            .and_then(|e| Some((e.value.upgrade()?, e.bytes)))
         else {
             self.misses += 1;
             return None;
         };
         self.hits += 1;
         if self.budget != 0 {
-            if let Some(stamp) = stamp {
-                self.retained.remove(&stamp);
-                self.bytes -= bytes;
-            }
             self.retain(key, &value, bytes);
         }
         Some(value)
     }
 
     pub(super) fn retain(&mut self, key: Key, value: &Arc<T>, bytes: u64) {
+        if let Some(old) = self.entries.get(&key)
+            && let Some(stamp) = old.retained_at
+        {
+            self.retained.remove(&stamp);
+            self.bytes -= old.bytes;
+        }
         // An oversized stage lives solely by its leases. It cannot fit even
         // in an empty cache, so leave the other retained shaders alone.
         if self.budget != 0 && bytes > self.budget {
@@ -150,6 +160,35 @@ pub(super) fn memory() -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translation_cache_replacement() {
+        for size in [2, 1, 4] {
+            let mut c = Cache::new(3);
+            let old = Arc::new(vec![7; 2]);
+            let new = Arc::new(vec![8; size]);
+            c.retain([0; 32], &old, 2);
+            c.retain([1; 32], &Arc::new(vec![9]), 1);
+            c.retain([0; 32], &new, size as u64);
+            let fits = size <= 3;
+            assert_eq!(c.bytes, if fits { 1 + size as u64 } else { 1 });
+            assert_eq!(c.retained.len(), 1 + usize::from(fits));
+            assert_eq!(Arc::strong_count(&old), 1);
+            assert_eq!(old[0], 7);
+            assert!(Arc::ptr_eq(&new, &c.get([0; 32]).unwrap()));
+            drop(new);
+            assert_eq!(c.get([0; 32]).is_some(), fits);
+            assert!(c.get([1; 32]).is_some());
+            assert_eq!(c.evictions, 0);
+        }
+    }
+
+    #[test]
+    fn translation_cache_budget_values() {
+        for (text, bytes) in [(" 2 ", 2 << 20), ("0", 0), ("bad", 0), ("", 0)] {
+            assert_eq!(cache_budget(text.as_ref()), bytes);
+        }
+    }
 
     #[test]
     fn translation_cache_leases_and_recency() {

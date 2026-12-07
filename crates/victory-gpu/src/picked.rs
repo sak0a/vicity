@@ -87,7 +87,7 @@ pub(crate) fn runs_in(list: &HostList) {
     list.first_use(KEY);
 }
 
-/// [`crate::pipeline::Translated::picks`]: not asked yet, asked, the answers.
+/// [`crate::pipeline::Shader::picks`]: not asked yet, asked, the answers.
 const UNKNOWN: u8 = 0;
 const ASKED: u8 = 1;
 const NO: u8 = 2;

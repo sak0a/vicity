@@ -563,6 +563,21 @@ policy ([docs/xbox-api-notes.md](docs/xbox-api-notes.md), residency section):
 Other programs using the GPU (browsers, chat apps) take from the same budget. Closing
 them gives the game more room.
 
+**In-memory shader translations.** The default retains every successful translation for
+the run. Set `VICTORY_TRANSLATION_CACHE_MB` to a positive integer in MiB before launch
+to budget the DXIL bytes retained by the cache. Unset or zero selects the default.
+Host pipeline stages lease their translations. Eviction releases the cache's reference,
+and subsequent pipelines can still share any live lease. A stage larger than the
+budget is retained only by its users. Live DXIL bytes can therefore exceed the budget.
+Container bytes, translation metadata and the disk cache are outside this budget.
+The switch affects memory ownership only and preserves shader and pipeline cache keys.
+
+The diagnostics memory log reports retained and live entries and DXIL bytes, the
+budget in bytes, outstanding leases, hits (including reuse through a live lease),
+misses and LRU evictions. An eviction counts a released cache reference. The weak
+lookup record remains available for the lifetime of the interned container.
+This adapts [KelboLive's translation leasing design](https://github.com/larpcity/larp/pull/2016).
+
 ## Ray tracing
 
 There are two ways to run the title's ray-traced lighting, reflections and global

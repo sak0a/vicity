@@ -42,7 +42,7 @@
 //! have done.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::host::HostList;
@@ -99,7 +99,8 @@ const YES: u8 = 3;
 /// writes is found some frames later in any case. (Of the 25,904 programs of
 /// the title 2,923 store and have the view heap among their parameters; 37
 /// compute programs store through views they pick.)
-pub(crate) fn picks(shader: &Arc<crate::pipeline::Shader>, known: &AtomicU8) -> bool {
+pub(crate) fn picks(shader: &Arc<crate::pipeline::Shader>) -> bool {
+    let known = &shader.picks;
     match known.load(Relaxed) {
         YES => true,
         UNKNOWN => {
@@ -126,9 +127,7 @@ fn ask(shader: Arc<crate::pipeline::Shader>) {
                 if yes {
                     tracing::info!(hash = %shader.hash, "a shader stores through views it picks from the heap (VICTORY_PICKED_WRITES=1)");
                 }
-                if let Some(t) = shader.translated() {
-                    t.picks.store(if yes { YES } else { NO }, Relaxed);
-                }
+                shader.picks.store(if yes { YES } else { NO }, Relaxed);
             }
         });
         Mutex::new(send)

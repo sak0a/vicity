@@ -2811,7 +2811,7 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
-            if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
+            if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader) {
                 crate::picked::runs_in(list);
             }
             let made = self.tables(list, &t.tables, compute);

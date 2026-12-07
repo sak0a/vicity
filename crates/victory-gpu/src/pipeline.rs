@@ -6,7 +6,7 @@
 //! Host pipelines are made on a pipeline's first draw, not at creation:
 //! The title creates some 60,000 pipelines in its first 20
 //! seconds and draws with a few dozen (decision 0007, step 3). Shader
-//! containers are shared by content hash and translated once, on first
+//! containers are shared by content hash and translated on first
 //! use (decision 0003).
 //!
 //! shortcut: only vertex (or mesh) plus pixel pipelines from streams, with
@@ -76,7 +76,12 @@ pub(crate) struct Shader {
     #[cfg(all(windows, feature = "diagnostics"))]
     pub(crate) watched: bool,
     #[cfg(windows)]
-    translated: OnceLock<Option<Translated>>,
+    full_hash: [u8; 32],
+    // Per-interned-container single flight and permanent negative result.
+    #[cfg(windows)]
+    translation_failed: Mutex<bool>,
+    #[cfg(windows)]
+    pub(crate) picks: std::sync::atomic::AtomicU8,
 }
 
 impl std::fmt::Debug for Shader {
@@ -88,9 +93,11 @@ impl std::fmt::Debug for Shader {
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
-/// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
-static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// Permanent container count and payload bytes.
+static KEPT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+mod translations;
 
 /// What the shader table and the pipeline library keep in memory:
 /// containers and their bytes, translations and their bytes, the bytes of
@@ -100,11 +107,12 @@ static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::Ato
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn kept() -> [u64; 7] {
     use std::sync::atomic::Ordering::Relaxed;
+    let (entries, bytes) = translations::memory();
     [
         KEPT[0].load(Relaxed),
         KEPT[1].load(Relaxed),
-        KEPT[2].load(Relaxed),
-        KEPT[3].load(Relaxed),
+        entries,
+        bytes,
         library::BLOB.load(Relaxed),
         library::SAVED.load(Relaxed),
         library::TRIMMED_BYTES.load(Relaxed),
@@ -134,7 +142,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 #[cfg(all(windows, feature = "diagnostics"))]
                 watched: crate::watchdraw::watched(bytes, stage, &full.to_hex()[..16]),
                 #[cfg(windows)]
-                translated: OnceLock::new(),
+                full_hash: *full.as_bytes(),
+                #[cfg(windows)]
+                translation_failed: Mutex::new(false),
+                #[cfg(windows)]
+                picks: Default::default(),
             })
         })
         .clone()
@@ -153,55 +165,57 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
-    /// Whether it stores through a view it picks from the heap by an index,
-    /// once asked (`crate::picked`).
-    pub(crate) picks: std::sync::atomic::AtomicU8,
 }
 
 #[cfg(windows)]
 impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
-    pub(crate) fn translated(&self) -> Option<&Translated> {
-        self.translated
-            .get_or_init(|| {
-                let done = {
-                    let _translation = crate::timeline::span("pipeline: translate a shader");
-                    translate(&self.container)
-                };
-                // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
-                    }
-                }
-                if let Ok(t) = &done {
-                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                }
-                match &done {
-                    Ok(t) => tracing::info!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        user_data = t.host.user_data.len(),
-                        samplers = t.host.samplers.len(),
-                        "shader translated"
-                    ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader does not translate; its pipelines' draws are dropped"
-                    ),
-                }
-                done.ok()
-            })
-            .as_ref()
+    pub(crate) fn translated(&self) -> Option<Arc<Translated>> {
+        let mut failed = self.translation_failed.lock().unwrap_or_else(|e| e.into_inner());
+        if *failed {
+            return None;
+        }
+        if let Some(value) = translations::cache().get(self.full_hash) {
+            return Some(value);
+        }
+        let done = {
+            let _translation = crate::timeline::span("pipeline: translate a shader");
+            translate(&self.container)
+        };
+        // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
+        // translated (`.dxil`), by the hash crash reports name it with
+        if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let stem = format!("{}.{}", self.hash, self.stage);
+            let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+            if let Ok(t) = &done {
+                let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+            }
+        }
+        match &done {
+            Ok(t) => tracing::info!(
+                stage = self.stage,
+                hash = %self.hash,
+                user_data = t.host.user_data.len(),
+                samplers = t.host.samplers.len(),
+                "shader translated"
+            ),
+            Err(e) => tracing::warn!(
+                stage = self.stage,
+                hash = %self.hash,
+                error = %e,
+                "shader does not translate; its pipelines' draws are dropped"
+            ),
+        }
+        let Ok(value) = done else {
+            *failed = true;
+            return None;
+        };
+        let value = Arc::new(value);
+        translations::cache().retain(self.full_hash, &value, value.host.dxil.len() as u64);
+        Some(value)
     }
 }
 
@@ -287,7 +301,6 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
-        picks: Default::default(),
     })
 }
 

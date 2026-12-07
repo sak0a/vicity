@@ -151,6 +151,16 @@ pub use shader::{
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, size_from_table, view_heap_limit,
 };
 
+/// Use the host FP16 conversion after pre-rounding to the half grid.
+pub fn native_f16_rne() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_NATIVE_F16_RNE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_F16_RNE").is_some_and(|v| v == "1"))
+}
+
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 

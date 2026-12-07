@@ -159,6 +159,9 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        if victory_shader::emit::native_f16_rne() {
+            bytes.extend_from_slice(b"VICTORY_NATIVE_F16_RNE=1");
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw

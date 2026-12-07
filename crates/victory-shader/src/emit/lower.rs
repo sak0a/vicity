@@ -1829,6 +1829,7 @@ fn f16_nearest_on() -> bool {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static TEST_NATIVE_F16_RNE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`f16_nearest_on`], for its thread only.
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -5289,6 +5290,43 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Adapted from Luis Larios's larpcity/larp#2575. At exponent e, adding
+    /// 2^(e+13) rounds the magnitude to the half grid in the f32 adder.
+    /// Clamp e to -14 below the normal range to get a fixed 2^-24 step.
+    /// Keep these as two binops without fast-math flags: the intermediate
+    /// rounding is observable even when the final conversion rounds to zero.
+    fn native_f16_nearest(&mut self, f: V) -> V {
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let sign_mask = self.s.m.i32(0x8000_0000);
+        let abs_mask = self.s.m.i32(0x7fff_ffff);
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_mask);
+        let abs = self.s.m.bin(c, Bin::And, bits, abs_mask);
+        let exp_mask = self.s.m.i32(0x7f80_0000);
+        let exp = self.s.m.bin(c, Bin::And, abs, exp_mask);
+        let least = self.s.m.i32(0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, exp, least);
+        let exp = self.s.m.select(c, small, least, exp);
+        let shift = self.s.m.i32(13 << 23);
+        let bias_bits = self.s.m.bin(c, Bin::Add, exp, shift);
+        let bias = self.as_float(bias_bits);
+        let magnitude = self.as_float(abs);
+        let sum = self.s.m.bin(c, Bin::Add, magnitude, bias);
+        let rounded = self.s.m.bin(c, Bin::Sub, sum, bias);
+        let rounded = self.as_int(rounded);
+
+        let threshold = self.s.m.i32(0x477f_f000); // 65520, halfway to 65536
+        let overflow = self.s.m.cmp(c, pred::IUGE, abs, threshold);
+        let rounded = self.s.m.select(c, overflow, exp_mask, rounded);
+        // Feed original NaN bits to the same conversion as the reference
+        // path, including the sign and any signalling payload.
+        let nan = self.s.m.cmp(c, pred::IUGT, abs, exp_mask);
+        let magnitude = self.s.m.select(c, nan, abs, rounded);
+        let signed = self.s.m.bin(c, Bin::Or, magnitude, sign);
+        let exact = self.as_float(signed);
+        self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[exact])
+    }
+
     /// `f` as an f16 in the low bits, rounded to nearest, ties to even, as the console's
     /// 16-bit float operations round, whatever the host's own conversion does: D3D lets
     /// `f32tof16` round toward zero, and the NVIDIA driver's does (measured on an RTX 4070:
@@ -5298,6 +5336,9 @@ impl<'a> Lower<'a> {
     /// (`f` is an f32 result of two halves here; rounding it again to 16 bits gives the
     /// rounding of the exact result, 24 bits being more than twice 11 and two.)
     fn f16_nearest(&mut self, f: V) -> V {
+        if super::native_f16_rne() {
+            return self.native_f16_nearest(f);
+        }
         let c = self.cur;
         let f32t = self.s.t.f32;
         let lo = self.f16_toward_zero(f);

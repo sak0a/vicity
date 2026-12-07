@@ -2345,6 +2345,49 @@ fn f16_results_round_as_the_mode_register_says() {
     }
 }
 
+/// Compare actual optimized translations on the same adapter. NaN payload
+/// handling is host-specific, so take those bits from the existing lowering.
+#[test]
+fn native_f16_rne_matches_reference_on_edges() {
+    use super::lower::{TEST_F16_NEAREST, TEST_NATIVE_F16_RNE};
+    let translate = |native| {
+        let nearest = TEST_F16_NEAREST.replace(Some(true));
+        let old = TEST_NATIVE_F16_RNE.replace(Some(native));
+        let shader = build_valu_cs(&[vop1(0x0a, 0, sgpr(0))]);
+        TEST_NATIVE_F16_RNE.set(old);
+        TEST_F16_NEAREST.set(nearest);
+        shader
+    };
+    let reference = translate(false);
+    let native = translate(true);
+    assert_ne!(reference.dxil, native.dxil);
+    // Magnitude, expected half bits. Include both parities at a tie, either
+    // side of underflow and overflow, and the subnormal/normal boundary.
+    let edges: &[(u32, Option<u32>)] = &[
+        (0, Some(0)), (1, Some(0)),
+        (0x3300_0000, Some(0)), (0x3300_0001, Some(1)),
+        (0x3380_0000, Some(1)), (0x387f_dfff, Some(0x03ff)),
+        (0x387f_e000, Some(0x0400)), (0x3880_0000, Some(0x0400)),
+        (0x3f80_1000, Some(0x3c00)), (0x3f80_1001, Some(0x3c01)),
+        (0x3f80_3000, Some(0x3c02)), (0x477f_efff, Some(0x7bff)),
+        (0x477f_f000, Some(0x7c00)), (0x7f80_0000, Some(0x7c00)),
+        (0x7fc1_2345, None), (0x7f80_0001, None), (0x7fff_ffff, None),
+    ];
+    let inputs: Vec<_> = edges.iter().flat_map(|&(bits, _)| {
+        [[bits, 0, 0, 0], [bits | 0x8000_0000, 0, 0, 0]]
+    }).collect();
+    let mut baseline = std::collections::HashMap::new();
+    run_cases(&reference, &inputs, |backend, i, _, got| {
+        baseline.insert((backend.to_owned(), i), got);
+    });
+    run_cases(&native, &inputs, |backend, i, input, got| {
+        assert_eq!(got, baseline[&(backend.to_owned(), i)], "{backend} input {input:x?}");
+        if let Some(bits) = edges[i / 2].1 {
+            assert_eq!(got & 0xffff, bits | ((input[0] >> 16) & 0x8000));
+        }
+    });
+}
+
 /// The MODE field before the last instruction of `words` (then `s_endpgm`).
 fn f16_round_at_end(words: &[u32]) -> Option<u8> {
     let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();

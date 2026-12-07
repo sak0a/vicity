@@ -27,6 +27,8 @@ use crate::pipeline::host::HostPipeline;
 
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
+    // Descriptor memos may outlive this translation and its allocation.
+    memo_id: usize,
     groups: Vec<TableGroup>,
     // Direct entries can interleave slots. Preserve their declaration order
     // when recording resource reads, writes, and transitions.
@@ -102,7 +104,10 @@ impl TablePlan {
         for (g, group) in groups.iter_mut().enumerate() {
             group.run = direct_run(&direct, g);
         }
-        Self { groups, direct }
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+        let memo_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        Self { memo_id, groups, direct }
     }
 }
 
@@ -5921,11 +5926,10 @@ impl State {
         if count {
             c::count(c::GM_ASKED);
         }
-        let plan_at = std::ptr::from_ref(plan) as usize;
         let heap_at = std::ptr::from_ref(heap) as usize;
         // (Read before the records are: a view released after this moves it.)
         let forgotten = crate::descriptor::forgotten();
-        let verdict = match self.group_memos.find(plan_at, g, compute, table) {
+        let verdict = match self.group_memos.find(plan.memo_id, g, compute, table) {
             None => Err(c::GM_MISS_NONE),
             Some(memo) => group_memo_holds(memo, plan, group, from, len, table, heap_at, host, now, stores, tested, forgotten),
         };
@@ -5944,7 +5948,7 @@ impl State {
                 c::add(c::GM_HIT_ENTRIES, len as u64);
             }
             if mode == Mode::On
-                && let Some(memo) = self.group_memos.find(plan_at, g, compute, table)
+                && let Some(memo) = self.group_memos.find(plan.memo_id, g, compute, table)
             {
                 if memo.forgotten != forgotten {
                     if count {
@@ -6001,9 +6005,8 @@ impl State {
         }
         match gather.stamp.filter(|_| whole) {
             Some(stamp) => {
-                let plan_at = std::ptr::from_ref(plan) as usize;
-                let memo = self.group_memos.place(plan_at, gather.group, compute, gather.table);
-                memo.plan = plan_at;
+                let memo = self.group_memos.place(plan.memo_id, gather.group, compute, gather.table);
+                memo.plan = plan.memo_id;
                 memo.group = gather.group;
                 memo.compute = compute;
                 memo.table = gather.table;
@@ -6677,7 +6680,7 @@ impl State {
             // The table and what its entries hold (record words); its shape.
             let (key, shape) = table_keys(table, n, templates.then_some(&group.cbvs[..]), read);
             // Who reads of it, and as what, as far as [`readable`] goes by it.
-            let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            let reader = (plan.memo_id, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             let part = self.part;
             // Round 28 (`VICTORY_FRESH_REUSE`): a table of the same heap,
             // slot count and records (the key's hash of every slot's record)
@@ -8628,7 +8631,7 @@ struct GroupMemos {
 
 #[derive(Default)]
 struct GroupMemo {
-    /// The plan (its address), the group, graphics or compute, the table's
+    /// The plan ID, the group, graphics or compute, the table's
     /// address and its heap (0: empty).
     plan: usize,
     group: usize,
@@ -8651,8 +8654,7 @@ struct GroupMemo {
 }
 
 /// An entry of a [`GroupMemo`]: its slot, record words, whether a texture's
-/// view, and the kind the shader reads it as (the plan's address could be
-/// another plan's by then).
+/// view, and the kind the shader reads it as.
 type MemoEntry = (u32, [u32; 3], bool, ResourceType);
 
 impl GroupMemos {
@@ -10137,6 +10139,21 @@ mod round26_tests {
         UsedResource { kind, root: RootType::Table, table_offset_dwords: dword, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot }
     }
 
+    #[test]
+    fn translation_cache_rebuilt_plan_misses_old_descriptor_memo() {
+        let mut plan = TablePlan::new(&[], &[]);
+        let mut memos = GroupMemos::default();
+        let memo = memos.place(plan.memo_id, 0, false, 32);
+        memo.plan = plan.memo_id;
+        memo.group = 0;
+        memo.compute = false;
+        memo.heap = 1;
+        memo.table = 32;
+        assert!(memos.find(plan.memo_id, 0, false, 32).is_some());
+        plan = TablePlan::new(&[], &[]);
+        assert!(memos.find(plan.memo_id, 0, false, 32).is_none());
+    }
+
     /// The switches read `1`, `audit`, or off.
     #[test]
     fn round_26_switches_read_1_audit_or_off() {
@@ -10236,7 +10253,7 @@ mod round26_tests {
         let stamp = MemoStamp { epoch: 3, copies: 4, moment: 5 << 32, hard: 0 };
         let forgotten = crate::descriptor::forgotten();
         let memo_of = |second: [u32; 3], kind: ResourceType| GroupMemo {
-            plan: std::ptr::from_ref(&plan) as usize,
+            plan: plan.memo_id,
             group: 0,
             compute: false,
             table,

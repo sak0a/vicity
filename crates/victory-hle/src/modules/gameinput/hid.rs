@@ -799,11 +799,7 @@ mod host {
             }
             if victory_loader::map_touch::installed() && let Reader::Sony(sony, bt) = reader {
                 let mut tracker = super::super::lock(&pad.touch);
-                if !accepts_live_input() {
-                    tracker.suppress();
-                } else {
-                    tracker.report(*sony, *bt, &report[..got as usize]);
-                }
+                tracker.report(*sony, *bt, &report[..got as usize], accepts_live_input());
             }
             if let Some(state) = reader.read(&mut report[..got as usize]) {
                 *super::super::lock(&pad.state) = Some(state);
@@ -833,11 +829,11 @@ mod host {
             r[0] = 1;
             r[33] = 128;
             r[37] = 128;
-            t.report(Sony::DualSense, false, &r);
+            t.report(Sony::DualSense, false, &r, true);
             r[33] = 1;
-            t.report(Sony::DualSense, false, &r);
+            t.report(Sony::DualSense, false, &r, true);
             r[34] = 80;
-            t.report(Sony::DualSense, false, &r);
+            t.report(Sony::DualSense, false, &r, true);
         };
         drag();
         map.select_map_pad(Some(&pad));

@@ -14,6 +14,7 @@ pub(super) struct Tracker {
     engaged: bool,
     blocked: bool,
     captured: bool,
+    known_all_up: bool,
     motion: [f32; 3],
 }
 
@@ -21,7 +22,7 @@ impl Tracker {
     pub(super) fn suppress(&mut self) {
         self.anchor = None;
         self.engaged = false;
-        self.blocked = true;
+        self.blocked = !self.known_all_up;
         self.motion = [0.; 3];
     }
 
@@ -36,9 +37,10 @@ impl Tracker {
         std::mem::take(&mut self.motion)
     }
 
-    pub(super) fn report(&mut self, sony: Sony, bt: bool, r: &[u8]) {
-        if self.captured {
-            return;
+    pub(super) fn report(&mut self, sony: Sony, bt: bool, r: &[u8], live: bool) {
+        let captured = self.captured || !live;
+        if captured {
+            self.suppress();
         }
         let (points, frames, click, height) = match (sony, bt, r.first()) {
             (Sony::DualSense, false, Some(1)) if r.len() >= 64 => (33, 1, 10, 1080),
@@ -53,6 +55,7 @@ impl Tracker {
             // Its button bytes include click, but it has no contact sample.
             (_, true, Some(1)) if r.len() >= 10 => {
                 if r[7] & 2 != 0 {
+                    self.known_all_up = false;
                     self.suppress();
                 }
                 return;
@@ -62,9 +65,10 @@ impl Tracker {
         if r.len() < points + usize::from(frames.saturating_sub(1)) * 9 + 8 {
             return;
         }
-        if r[click] & 2 != 0 {
+        let clicked = r[click] & 2 != 0;
+        if clicked {
+            self.known_all_up = false;
             self.suppress();
-            return;
         }
         // DS4 count is the number of new samples, including zero.
         for i in 0..usize::from(frames) {
@@ -75,6 +79,7 @@ impl Tracker {
                 (p[0] & 128 == 0).then_some((p[0], x, y))
             };
             let pair = [point(&r[at..at + 4]), point(&r[at + 4..at + 8])];
+            self.known_all_up = pair == [None, None];
             if pair
                 .iter()
                 .flatten()
@@ -86,6 +91,10 @@ impl Tracker {
             let contact = match pair {
                 [None, None] => {
                     self.lift();
+                    continue;
+                }
+                _ if captured || clicked => {
+                    self.blocked = true;
                     continue;
                 }
                 _ if self.blocked => continue,
@@ -165,7 +174,7 @@ mod tests {
             let mut step = |a: [u8; 4], b: [u8; 4]| {
                 r[at..at + 4].copy_from_slice(&a);
                 r[at + 4..at + 8].copy_from_slice(&b);
-                t.report(sony, bt, &r);
+                t.report(sony, bt, &r, true);
                 t.take()
             };
             assert_eq!(step(contact(1, 600, 300), UP), [0.; 3]);
@@ -192,7 +201,7 @@ mod tests {
         let mut step = |a: [u8; 4], b: [u8; 4]| {
             report[33..37].copy_from_slice(&a);
             report[37..41].copy_from_slice(&b);
-            tracker.report(Sony::DualSense, false, &report);
+            tracker.report(Sony::DualSense, false, &report, true);
             tracker.take()
         };
         let finger = |id, x| contact(id, x, 300);
@@ -224,10 +233,10 @@ mod tests {
             r[at + 4..at + 8].copy_from_slice(&UP);
             for x in [80, 160] {
                 r[at..at + 4].copy_from_slice(&contact(3, x, 20));
-                t.report(sony, bt, &r);
+                t.report(sony, bt, &r, true);
             }
             r[click] = 2;
-            t.report(sony, bt, &r);
+            t.report(sony, bt, &r, true);
             assert_eq!(t.take(), [0.; 3]);
             assert_ne!(
                 super::super::hid::sony_report(sony, bt, &r)
@@ -255,13 +264,13 @@ mod tests {
                 );
                 let mut tracker = Tracker::default();
                 r[7] = 0;
-                tracker.report(sony, true, &r);
+                tracker.report(sony, true, &r, true);
                 if len == 78 {
                     r[33] = 1;
                     r[34] = 100;
                     r[37] = 128;
                 }
-                tracker.report(sony, true, &r);
+                tracker.report(sony, true, &r, true);
                 assert!(tracker.anchor.is_none());
             }
         }
@@ -276,20 +285,20 @@ mod tests {
         r[39..43].copy_from_slice(&UP);
         for (id, x, y) in [(1, 80, 20), (1, 1920, 20), (1, 100, 20)] {
             r[35..39].copy_from_slice(&contact(id, x, y));
-            t.report(Sony::DualShock4, false, &r);
+            t.report(Sony::DualShock4, false, &r, true);
         }
         assert_eq!(t.take(), [0.; 3]);
         r[35..39].copy_from_slice(&UP);
-        t.report(Sony::DualShock4, false, &r);
+        t.report(Sony::DualShock4, false, &r, true);
         r[35..39].copy_from_slice(&contact(1, 200, 200));
         r[33] = 4;
-        t.report(Sony::DualShock4, false, &r);
+        t.report(Sony::DualShock4, false, &r, true);
         assert!(t.anchor.is_none());
         assert!(!t.blocked);
         r[33] = 1;
         r[35..39].copy_from_slice(&contact(7, 100, 100));
         r[39..43].copy_from_slice(&contact(7, 200, 100));
-        t.report(Sony::DualShock4, false, &r);
+        t.report(Sony::DualShock4, false, &r, true);
         assert!(t.blocked);
     }
 
@@ -301,7 +310,7 @@ mod tests {
         r[38..42].copy_from_slice(&UP);
         let sample = |t: &mut Tracker, r: &mut [u8], point: [u8; 4]| {
             r[34..38].copy_from_slice(&point);
-            t.report(Sony::DualSense, true, r);
+            t.report(Sony::DualSense, true, r, true);
         };
         sample(&mut t, &mut r, contact(4, 400, 60));
         sample(&mut t, &mut r, contact(4, 600, 60));
@@ -316,9 +325,48 @@ mod tests {
         sample(&mut t, &mut r, UP);
         sample(&mut t, &mut r, contact(4, 400, 60));
         // A short BT button report carries no contact sample.
-        t.report(Sony::DualSense, true, &[1; 10]);
+        t.report(Sony::DualSense, true, &[1; 10], true);
         sample(&mut t, &mut r, contact(4, 600, 60));
         assert!(t.take()[0] > 0.);
+    }
+
+    #[test]
+    fn captured_ds4_lift_survives_idle_reports_and_release() {
+        for lift in [false, true] {
+            let mut tracker = Tracker::default();
+            let sample = |tracker: &mut Tracker, count, a: [u8; 4], b: [u8; 4]| {
+                let mut r = [0; 64];
+                r[0] = 1;
+                r[33] = count;
+                r[35..39].copy_from_slice(&a);
+                r[39..43].copy_from_slice(&b);
+                tracker.report(Sony::DualShock4, false, &r, true);
+            };
+            let first = contact(1, 200, 300);
+            sample(&mut tracker, 1, first, contact(2, 400, 300));
+            sample(&mut tracker, 1, first, contact(2, 600, 300));
+            tracker.set_captured(true);
+            sample(&mut tracker, 1, first, UP);
+            sample(&mut tracker, 1, contact(1, 400, 300), UP);
+            assert_eq!(tracker.take(), [0.; 3]);
+            if lift {
+                sample(&mut tracker, 1, UP, UP);
+            }
+            sample(&mut tracker, 0, UP, UP);
+            tracker.set_captured(false);
+            sample(&mut tracker, 0, UP, UP);
+            sample(&mut tracker, 1, first, UP);
+            assert_eq!(tracker.take(), [0.; 3]);
+            sample(&mut tracker, 1, contact(1, 500, 300), UP);
+            assert_eq!(
+                tracker.take(),
+                if lift {
+                    [300. / 1920., 0., 0.]
+                } else {
+                    [0.; 3]
+                }
+            );
+        }
     }
 
     #[test]
@@ -331,10 +379,10 @@ mod tests {
         r[44..48].copy_from_slice(&contact(3, 400, 800));
         r[48..52].copy_from_slice(&UP);
         let mut tracker = Tracker::default();
-        tracker.report(Sony::DualShock4, false, &r);
+        tracker.report(Sony::DualShock4, false, &r, true);
         assert!(tracker.take()[0] > 0.);
         r[7] = 2;
-        tracker.report(Sony::DualShock4, false, &r);
+        tracker.report(Sony::DualShock4, false, &r, true);
         assert_eq!(tracker.take(), [0.; 3]);
         assert_ne!(
             super::super::hid::sony_report(Sony::DualShock4, false, &r)
@@ -344,16 +392,16 @@ mod tests {
             0
         );
         r[7] = 0;
-        tracker.report(Sony::DualShock4, false, &r);
+        tracker.report(Sony::DualShock4, false, &r, true);
         assert_eq!(tracker.take(), [0.; 3]);
         // A re-opened device owns a new tracker. Reusing the previous
         // contact ID in its first report must not create a displacement.
         let mut reopened = Tracker::default();
         r[33] = 1;
-        reopened.report(Sony::DualShock4, false, &r);
+        reopened.report(Sony::DualShock4, false, &r, true);
         assert_eq!(reopened.take(), [0.; 3]);
         r[33] = 3;
-        reopened.report(Sony::DualShock4, false, &r[..50]);
+        reopened.report(Sony::DualShock4, false, &r[..50], true);
         assert_eq!(reopened.take(), [0.; 3]);
     }
 
@@ -366,20 +414,20 @@ mod tests {
             r[at] = 1;
             r[at + 2..at + 6].copy_from_slice(&contact(5, 400, 400));
             r[at + 6..at + 10].copy_from_slice(&UP);
-            t.report(Sony::DualShock4, bt, &r);
+            t.report(Sony::DualShock4, bt, &r, true);
             r[at] = 0;
-            t.report(Sony::DualShock4, bt, &r);
+            t.report(Sony::DualShock4, bt, &r, true);
             r[at] = 1;
             r[at + 2..at + 6].copy_from_slice(&contact(5, 1600, 400));
-            t.report(Sony::DualShock4, bt, &r);
+            t.report(Sony::DualShock4, bt, &r, true);
             assert!(t.take()[0] > 0.);
             t.suppress();
             r[at] = 0;
-            t.report(Sony::DualShock4, bt, &r);
+            t.report(Sony::DualShock4, bt, &r, true);
             r[at] = 1;
-            t.report(Sony::DualShock4, bt, &r);
+            t.report(Sony::DualShock4, bt, &r, true);
             r[at + 2..at + 6].copy_from_slice(&contact(5, 400, 400));
-            t.report(Sony::DualShock4, bt, &r);
+            t.report(Sony::DualShock4, bt, &r, true);
             assert_eq!(t.take(), [0.; 3]);
         }
     }

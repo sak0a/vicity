@@ -58,7 +58,16 @@ struct Book {
     repair: [bool; 2],
 }
 
+// Cooperating recorders must own this handle from before indexing through
+// their last suffix retry. Windows releases the handle on process exit.
+fn claim_recorder(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0)
+        .open(dir.join("known-recorder.lock"))
+}
+
 struct Recorder {
+    _owner: std::fs::File,
     book: Mutex<Book>,
     writer: writer::Writer,
 }
@@ -70,6 +79,9 @@ fn book() -> Option<&'static Recorder> {
         let dir = super::library::folder().filter(|_| on())?;
         std::fs::create_dir_all(&dir).inspect_err(|error| {
             tracing::warn!(%error, path = %dir.display(), "cannot start pipeline recording");
+        }).ok()?;
+        let owner = claim_recorder(&dir).inspect_err(|error| {
+            tracing::warn!(%error, path = %dir.display(), "cannot claim exclusive recorder; recording disabled for this process");
         }).ok()?;
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
@@ -88,6 +100,7 @@ fn book() -> Option<&'static Recorder> {
         });
         tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
         Some(Recorder {
+            _owner: owner,
             writer: writer::Writer::start(flush).inspect_err(|error| {
                 tracing::warn!(%error, "cannot start pipeline recording thread");
             }).ok()?,

@@ -51,7 +51,11 @@ use crate::title_settings::peek;
 /// `[+0xab56e38]`: the player's ped.
 const PLAYER_PED: usize = 0xab5_6e38;
 /// `[+0xab760c8]`: the player's (current) vehicle.
-const PLAYER_VEHICLE: usize = 0xab7_60c8;
+pub(crate) const PLAYER_VEHICLE: usize = 0xab7_60c8;
+/// Reads the title's current vehicle slot, also used by the repair action.
+pub fn player_in_vehicle(base: usize) -> Option<bool> {
+    peek(base.checked_add(PLAYER_VEHICLE)?, 8).map(|p| p != 0)
+}
 /// The id of an entity, in it.
 const ENTITY_ID: usize = 0x9c;
 /// The task queue the game's cheats go to.

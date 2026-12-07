@@ -58,9 +58,12 @@ extern "system" fn first_person_selecting() {
     });
 }
 
-#[unsafe(naked)]
-extern "C" fn first_person_select() {
-    core::arch::naked_asm!(
+// From a Win64 entry stack (RSP = 8 mod 16), save flags and volatile
+// registers and provide aligned shadow space. After 0xc8 bytes the
+// original return slot is the second argument. RCX stays the first.
+macro_rules! camera_stub {
+    ($callback:path, $($tail:tt)*) => {
+        core::arch::naked_asm!(
         "pushfq",
         "push rax",
         "push rcx",
@@ -76,7 +79,8 @@ extern "C" fn first_person_select() {
         "movups [rsp + 0x50], xmm3",
         "movups [rsp + 0x60], xmm4",
         "movups [rsp + 0x70], xmm5",
-        "call {selecting}",
+        "lea rdx, [rsp + 0xc8]",
+        "call {callback}",
         "movups xmm0, [rsp + 0x20]",
         "movups xmm1, [rsp + 0x30]",
         "movups xmm2, [rsp + 0x40]",
@@ -92,11 +96,18 @@ extern "C" fn first_person_select() {
         "pop rcx",
         "pop rax",
         "popfq",
-        "jmp qword ptr [rip + {original}]",
-        selecting = sym first_person_selecting,
-        original = sym FIRST_PERSON_SELECT,
-    )
+        $($tail)*,
+        callback = sym $callback,
+        )
+    };
 }
+
+#[unsafe(naked)]
+extern "C" fn first_person_select() {
+    camera_stub!(first_person_selecting, "jmp qword ptr [rip + {original}]", original = sym FIRST_PERSON_SELECT)
+}
+
+mod fov;
 
 /// # Safety
 /// Caller verified the original retail hash and mapped image before title execution.
@@ -121,7 +132,11 @@ pub unsafe fn install(base: usize, size: usize) {
             &[(SELECT.name, first_person_select as *const () as usize)],
         )
     } {
-        Ok(original) => FIRST_PERSON_SELECT.store(original[0], Ordering::Release),
+        Ok(original) => {
+            FIRST_PERSON_SELECT.store(original[0], Ordering::Release);
+            // SAFETY: same verified image, still before title execution.
+            unsafe { fov::install(base, size) };
+        }
         Err(error) => tracing::warn!(?error, "first-person camera unavailable"),
     }
 }

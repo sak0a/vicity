@@ -117,6 +117,23 @@ fn toggle_camera() {
     save("first_person", if was_on { "0" } else { "1" });
 }
 
+/// Current FOV choice as a slot in the shared list. Only the overlay changes it during play.
+fn fov_choice(vehicle: bool) -> (&'static AtomicU8, &'static [&'static str], &'static str) {
+    use victory_core::camera::{FOOT, VEHICLE, index};
+    static FOOT_SLOT: OnceLock<AtomicU8> = OnceLock::new();
+    static VEH_SLOT: OnceLock<AtomicU8> = OnceLock::new();
+    let (slot, values, key) = if vehicle { (&VEH_SLOT, VEHICLE, "vehicle_fov") } else { (&FOOT_SLOT, FOOT, "foot_fov") };
+    (slot.get_or_init(|| AtomicU8::new(index(values, saved(key).as_deref()) as u8)), values, key)
+}
+
+pub fn camera_fov(vehicle: bool) -> Option<f32> {
+    let (slot, values, _) = fov_choice(vehicle);
+    match values[usize::from(slot.load(Relaxed))] {
+        "follow" => camera_fov(false),
+        value => value.parse().ok(),
+    }
+}
+
 /// What the HUD in the upper left corner shows; F3 goes through them in
 /// this order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

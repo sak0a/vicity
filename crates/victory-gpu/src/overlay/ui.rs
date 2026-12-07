@@ -1991,6 +1991,16 @@ fn title_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32) {
             if ui.checkbox(&mut super::first_person(), "First-person camera (F2)").changed() {
                 super::toggle_camera();
             }
+            for (vehicle, label) in [(false, "On-foot FOV"), (true, "Vehicle FOV")] {
+                let (slot, values, key) = super::fov_choice(vehicle);
+                let old = usize::from(slot.load(std::sync::atomic::Ordering::Relaxed));
+                let mut selected = old;
+                egui::ComboBox::from_label(label).show_index(ui, &mut selected, values.len(), |i| values[i]);
+                if old != selected {
+                    slot.store(selected as u8, std::sync::atomic::Ordering::Relaxed);
+                    super::save(key, values[selected]);
+                }
+            }
             section_heading(ui, "UPSCALING & FRAME GENERATION");
             if let Some(e) = crate::live::entries().iter().find(|e| e.group == "Frame generation") {
                 entry_row(ui, state, e, &mut inspector);

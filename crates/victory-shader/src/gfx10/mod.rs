@@ -220,8 +220,13 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         match w >> 25 {
             0x3F => {
                 let opcode = (w >> 9) & 0xFF;
-                // v_nop, v_pipeflush and v_clrexcp have no source operand.
-                let len = if matches!(opcode, 0x00 | 0x1b | 0x41) { 1 } else { 1 + extra };
+                // v_pipeflush and v_clrexcp have no extension forms.
+                // GFX10 v_nop supports DPP8, so its selector still matters.
+                let len = if matches!(opcode, 0x1b | 0x41) {
+                    1
+                } else {
+                    1 + extra
+                };
                 (Encoding::Vop1, opcode, len)
             }
             0x3E => (Encoding::Vopc, (w >> 17) & 0xFF, 1 + extra),
@@ -392,14 +397,35 @@ mod tests {
     }
 
     #[test]
-    fn operandless_vop1_preserves_instruction_boundaries() {
-        for opcode in [0x00, 0x1b, 0x41] {
+    fn pipeflush_and_clrexcp_ignore_src0() {
+        for opcode in [0x1b, 0x41] {
             for src in 0..512 {
                 let decoded = summary(&[0x7e00_0000 | opcode << 9 | src, S_ENDPGM]);
                 assert_eq!(decoded[0].1, 1);
                 assert_eq!(decoded[1], (4, 1, "s_endpgm"));
             }
         }
+    }
+
+    #[test]
+    fn dpp8_nop_requires_an_extension_word() {
+        for first in [0x7e00_00e9, 0x7e00_00ea] {
+            assert_eq!(
+                summary(&[first, 0, S_ENDPGM]),
+                [(0, 2, "v_nop"), (8, 1, "s_endpgm")]
+            );
+            assert!(matches!(
+                decode(&bytes(&[first])),
+                Err(ShaderError::Isa {
+                    offset: 0,
+                    reason: "instruction runs past the end of the code"
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn v_mov_b32_consumes_its_literal() {
         let mov = summary(&[0x7e00_02ff, 42, S_ENDPGM]);
         assert_eq!(mov, [(0, 2, "v_mov_b32"), (8, 1, "s_endpgm")]);
     }

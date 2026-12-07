@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Hardware ray tracing (`VICTORY_HW_RT=1`, `rayquery.rs`): the lifting of
 //! the console's traversal loops to DXR 1.1 `RayQuery`.
 //!

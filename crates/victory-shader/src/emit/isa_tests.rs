@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Generated tests of single VALU instructions against RDNA2 semantics.
 //!
 //! Each case is one instruction (in one of the encodings and with the

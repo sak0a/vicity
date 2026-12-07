@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! 16-bit typed buffer accesses (`buffer_load_format_d16_*`,
 //! `buffer_store_format_d16_*`, and plain format loads of 16-bit formats)
 //! through a view in a descriptor table, of float and integer formats, on

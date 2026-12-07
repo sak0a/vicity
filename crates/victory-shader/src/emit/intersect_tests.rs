@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! The ray-tracing node test end to end: a synthetic compute program that
 //! runs `image_bvh64_intersect_ray` (or the 32-bit form) once per thread,
 //! lowered to DXIL, validated by `dxil.dll` when present, run on the host

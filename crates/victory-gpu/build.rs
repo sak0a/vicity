@@ -1,6 +1,7 @@
-//! Fingerprint inputs to translation and cache encoding.
+//! Source-mode identity and the diagnostic stamp stored in each translation.
 mod identity;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 fn field(hash: &mut blake3::Hasher, bytes: &[u8]) {
@@ -8,67 +9,95 @@ fn field(hash: &mut blake3::Hasher, bytes: &[u8]) {
     hash.update(bytes);
 }
 
-fn main() {
-    let root = Path::new("../..");
-    let source = Path::new("crates/victory-shader/src");
-    println!("cargo:rerun-if-changed={}", root.join(source).display());
-    let mut all: Vec<_> = [
-        "Cargo.toml",
-        "Cargo.lock",
-        "rust-toolchain.toml",
-        "crates/victory-shader/build.rs",
-        "crates/victory-shader/Cargo.toml",
-        "crates/victory-gpu/Cargo.toml",
-        "crates/victory-gpu/build.rs",
-        "crates/victory-gpu/identity.rs",
-        "crates/victory-gpu/src/shader_cache.rs",
-    ]
-    .map(|p| root.join(p))
-    .into();
-    identity::files(&root.join(source), &mut all);
-    all.sort();
-    let mut hash = blake3::Hasher::new();
-    field(&mut hash, b"vicity translator source v2");
-    for path in all {
-        println!("cargo:rerun-if-changed={}", path.display());
-        let name = path
-            .strip_prefix(root)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .replace('\\', "/");
-        field(&mut hash, name.as_bytes());
-        let bytes = std::fs::read(&path).expect("read translator identity input");
-        if path.extension().is_some_and(|ext| ext == "rs")
-            && (path.starts_with(root.join(source)) || name.ends_with("/shader_cache.rs"))
-        {
-            field(
-                &mut hash,
-                &identity::normalized(std::str::from_utf8(&bytes).unwrap()),
-            );
-        } else {
-            field(&mut hash, &bytes);
+fn manifest(path: &str) -> toml::Value {
+    println!("cargo:rerun-if-changed={path}");
+    std::fs::read_to_string(path).unwrap().parse().unwrap()
+}
+
+fn dependencies(hash: &mut blake3::Hasher) {
+    // Limit resolved versions and checksums to the translator's closure.
+    let lock = manifest("../../Cargo.lock");
+    let packages = lock["package"].as_array().unwrap();
+    let mut pending = vec!["victory-shader"];
+    let mut selected = BTreeSet::new();
+    while let Some(spec) = pending.pop() {
+        let mut words = spec.split_whitespace();
+        let name = words.next().unwrap();
+        let version = words.next();
+        let package = packages
+            .iter()
+            .find(|p| {
+                p["name"].as_str() == Some(name)
+                    && version.is_none_or(|v| p["version"].as_str() == Some(v))
+            })
+            .expect("locked translator dependency");
+        if !selected.insert(package.to_string()) {
+            continue;
+        }
+        if let Some(deps) = package.get("dependencies") {
+            pending.extend(deps.as_array().unwrap().iter().map(|d| d.as_str().unwrap()));
         }
     }
-    let compiler = std::process::Command::new(std::env::var_os("RUSTC").expect("Cargo compiler"))
-        .arg("-vV")
-        .output()
-        .expect("identify compiler");
-    assert!(compiler.status.success(), "identify compiler");
-    field(&mut hash, &compiler.stdout);
-    for name in [
-        "TARGET",
-        "CARGO_ENCODED_RUSTFLAGS",
-        "PROFILE",
-        "OPT_LEVEL",
-        "DEBUG",
-    ] {
+    for package in selected {
+        field(hash, package.as_bytes());
+    }
+    let workspace = manifest("../../Cargo.toml");
+    // All inherited dependency declarations used by the shader manifest,
+    // including target-specific sections and their enabled features.
+    fn inherited(value: &toml::Value, workspace: &toml::Value, hash: &mut blake3::Hasher) {
+        if let Some(table) = value.as_table() {
+            for (key, child) in table {
+                if child.get("workspace").and_then(toml::Value::as_bool) == Some(true)
+                    && let Some(dep) = workspace["workspace"]["dependencies"].get(key.as_str())
+                {
+                    field(hash, dep.to_string().as_bytes());
+                }
+                inherited(child, workspace, hash);
+            }
+        }
+    }
+    inherited(&manifest("../victory-shader/Cargo.toml"), &workspace, hash);
+}
+
+fn main() {
+    let source = Path::new("../victory-shader/src");
+    println!("cargo:rerun-if-changed={}", source.display());
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=identity.rs");
+    let mut all = vec![
+        Path::new("../victory-shader/Cargo.toml").to_owned(),
+        Path::new("../victory-shader/build.rs").to_owned(),
+        Path::new("../../rust-toolchain.toml").to_owned(),
+        Path::new("src/shader_cache.rs").to_owned(),
+    ];
+    identity::files(source, &mut all);
+    all.sort();
+    let mut hash = blake3::Hasher::new();
+    dependencies(&mut hash);
+    for path in all {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = std::fs::read(&path).expect("read translator input");
+        let body = match path.extension().and_then(|e| e.to_str()) {
+            Some("rs") => {
+                let text = std::str::from_utf8(&bytes).unwrap();
+                // These files guard their entire contents, independently of
+                // their names and of the cfg on their parent module.
+                if text.lines().next() == Some("#![cfg(test)]") {
+                    continue;
+                }
+                identity::normalized(text)
+            }
+            Some("toml") => std::str::from_utf8(&bytes)
+                .unwrap()
+                .replace("\r\n", "\n")
+                .into_bytes(),
+            _ => bytes,
+        };
         field(
             &mut hash,
-            std::env::var_os(name)
-                .unwrap_or_default()
-                .as_encoded_bytes(),
+            path.to_str().unwrap().replace('\\', "/").as_bytes(),
         );
+        field(&mut hash, &body);
     }
     println!(
         "cargo:rustc-env=VICTORY_TRANSLATOR={}",

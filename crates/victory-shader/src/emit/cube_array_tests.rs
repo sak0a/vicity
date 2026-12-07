@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Cube arrays as the console compiler writes them (checked against its
 //! output for `TextureCubeArray` samples, gathers, level queries and sizes):
 //! every access is a 2D-array one (`dim:SQ_RSRC_IMG_2D_ARRAY`) whose

@@ -668,22 +668,6 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out
 }
 
-/// Fixed environment portion of a cache key. The GPU crate adds its own
-/// normalized build identity and the device's effective settings.
-pub fn translation_environment() -> Vec<u8> {
-    let mut out = vec![u8::from(cfg!(feature = "host")), u8::from(cfg!(feature = "diagnostics"))];
-    out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
-        if let Some(value) = std::env::var_os(name) {
-            for field in [name.as_bytes(), value.as_encoded_bytes()] {
-                out.extend_from_slice(&(field.len() as u64).to_le_bytes());
-                out.extend_from_slice(field);
-            }
-        }
-    }
-    out
-}
-
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable. Pure, for testing.
 fn parse_shader_opt(value: Option<&str>) -> u32 {

@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! End-to-end tests of what a program tells about a view by how it uses it:
 //! descriptors read for sizes (the dwords of a view no instruction uses) and
 //! counters, lowered to DXIL, validated by `dxil.dll` when present, and run

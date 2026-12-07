@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! A console wave64 compute program on a host of 32-lane waves: a wave reduction inside a
 //! per-lane branch, with that branch taken wave-wide ([`crate::structure::structure_wide`])
 //! so that the two host waves can exchange their halves inside it. Lowered, validated by

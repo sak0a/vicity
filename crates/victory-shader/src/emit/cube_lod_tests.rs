@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Cube samples with gradients select their level by the footprint (after
 //! DexNom/VIctory 921d8d3b).
 

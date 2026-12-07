@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Geometry programs (the GS half of the console's merged ES+GS stage) as
 //! DXIL geometry shaders, end to end: a hand-written program in the
 //! console compiler's shape (the merged prologue, the driver's ring-table

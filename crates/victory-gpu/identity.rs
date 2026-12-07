@@ -6,16 +6,15 @@ use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
 
 pub fn normalized(source: &str) -> Vec<u8> {
+    // Rust removes CRLF pairs before tokenization, including in raw strings.
+    let lf = source.replace("\r\n", "\n");
+    let source = lf.as_str();
     let raw = || [b"raw\0".as_slice(), source.as_bytes()].concat();
     // Position-observing macros can see edits between items.
-    if ["line", "column", "include", "track_caller"]
-        .iter()
-        .any(|name| {
-            source
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .any(|word| word == *name)
-        })
-    {
+    let Ok(tokens) = source.parse::<proc_macro2::TokenStream>() else {
+        return raw();
+    };
+    if observes_position(tokens) {
         return raw();
     }
     let Ok(file) = syn::parse_file(source) else {
@@ -56,6 +55,48 @@ pub fn normalized(source: &str) -> Vec<u8> {
         return raw();
     }
     out
+}
+
+fn observes_position(tokens: proc_macro2::TokenStream) -> bool {
+    use proc_macro2::TokenTree;
+    let mut tokens = tokens.into_iter().peekable();
+    let mut attribute = false;
+    while let Some(token) = tokens.next() {
+        let hash = matches!(&token, TokenTree::Punct(p) if p.as_char() == '#');
+        match token {
+            TokenTree::Group(g)
+                if attribute
+                    && g.delimiter() == proc_macro2::Delimiter::Bracket
+                    && contains_caller_attribute(g.stream()) =>
+            {
+                return true;
+            }
+            TokenTree::Punct(p) if attribute && p.as_char() == '!' => continue,
+            TokenTree::Group(g) if observes_position(g.stream()) => return true,
+            TokenTree::Ident(id) => {
+                let name = id.to_string();
+                let name = name.trim_start_matches("r#");
+                if matches!(
+                    name,
+                    "line" | "column" | "include" | "include_str" | "include_bytes"
+                ) && matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        attribute = hash;
+    }
+    false
+}
+
+fn contains_caller_attribute(tokens: proc_macro2::TokenStream) -> bool {
+    tokens.into_iter().any(|token| match token {
+        proc_macro2::TokenTree::Ident(id) => id == "track_caller",
+        proc_macro2::TokenTree::Group(group) => contains_caller_attribute(group.stream()),
+        _ => false,
+    })
 }
 
 // Never discard source on the strength of a span alone. Rust doc comments

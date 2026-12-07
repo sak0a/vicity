@@ -318,18 +318,21 @@ fn parse_jobs(value: &str) -> Result<usize, &'static str> {
 }
 
 fn main() -> Result<()> {
-    victory_core::logging::init("info");
-    // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE` (any build).
-    #[cfg(windows)]
-    if victory_hle::modules::audio::capture::child() {
-        return Ok(());
-    }
-    // Started without arguments, as from Explorer: the launcher.
+    // Both Explorer and the Windows audio recorder start without arguments.
     #[cfg(windows)]
     if std::env::args_os().len() <= 1 {
+        victory_core::logging::init("info");
+        if victory_hle::modules::audio::capture::child() {
+            return Ok(());
+        }
         return launcher::run();
     }
     let cli = Cli::parse();
+    // Opening VICTORY_LOG_FILE for runtime logging would truncate the report input
+    // if both paths name the same file.
+    if !matches!(cli.command, Command::GateReport { .. }) {
+        victory_core::logging::init("info");
+    }
     match cli.command {
         Command::Inspect {
             file,

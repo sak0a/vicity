@@ -375,11 +375,18 @@ fn number_after(text: &str, needle: &str) -> Option<f64> {
     tail[..end].parse().ok()
 }
 
-fn frame(t: f64, msg: &str) -> Option<Frame> {
+fn frame(t: f64, msg: &str, retain_invalid_fps: bool) -> Option<Frame> {
     let (fps, rest) = msg.split_once(" fps, ")?;
+    // Keep an otherwise recognizable frame in its original window so the
+    // optional floor sees the same invalid-sample check as a logged NaN.
+    let fps = match fps.parse() {
+        Ok(value) => value,
+        Err(_) if retain_invalid_fps => f64::NAN,
+        Err(_) => return None,
+    };
     Some(Frame {
         t,
-        fps: fps.parse().ok()?,
+        fps,
         ms: number_before(rest, " ms/frame")?,
         prep: number_after(rest, "ms/frame (")?,
         gpu: number_before(rest, " on the GPU")?,
@@ -532,7 +539,7 @@ pub fn summarise(log_name: &str, text: &str, thresholds: &Thresholds) -> Summary
         }
         match p.target {
             "victory_gpu::host" => {
-                if let Some(f) = frame(p.t, p.msg) {
+                if let Some(f) = frame(p.t, p.msg, thresholds.min_p5_fps.is_some()) {
                     frames.push(f);
                 } else {
                     host_line(p.msg, &mut s);
@@ -1366,7 +1373,7 @@ mod tests {
     fn a_frame_line_reads() {
         let l = frame_line(1.0, 29.7, 4321);
         let p = split(l.trim_end()).unwrap();
-        let f = frame(p.t, p.msg).unwrap();
+        let f = frame(p.t, p.msg, false).unwrap();
         assert_eq!((f.fps, f.ms, f.prep, f.gpu, f.draws), (29.7, 33.7, 12.5, 9.5, 4321.0));
     }
 
@@ -1384,7 +1391,28 @@ mod tests {
         assert_eq!(judge(25.0, 0.0).verdict, Verdict::Pass);
         assert_eq!(judge(30.0, 0.0).verdict, Verdict::Fail);
         assert_eq!(judge(40.0, 40.0).verdict, Verdict::Pass);
-        assert_eq!(judge(1.0, 420.0).verdict, Verdict::Fail);
+        let empty = judge(1.0, 420.0);
+        assert_eq!(empty.verdict.exit_code(), 2);
+        assert!(empty.reasons.iter().any(|r| r.contains("missing or invalid gameplay FPS samples")));
+        assert_eq!(judge(40.0, 40.0).to_json().at(&["thresholds", "min_p5_fps"]).and_then(Json::num), Some(40.0));
+    }
+
+    #[test]
+    fn invalid_fps_fails_the_floor_only_in_the_measured_window() {
+        let clean = gate_run(60.0, 420.0, 40.0);
+        let sample = frame_line(102.0, 40.0, 3000);
+        for bad in ["oops", "NaN", "inf", "-1"] {
+            let log = clean.replace(&sample, &sample.replace("40.0 fps", &format!("{bad} fps")));
+            let baseline = summarise("x.log", &log, &Thresholds::default());
+            assert_eq!(baseline.verdict.exit_code(), 0);
+            assert_eq!(baseline.to_json().at(&["thresholds", "min_p5_fps"]), Some(&Json::Null));
+            let mut th = Thresholds { min_p5_fps: Some(40.0), ..Thresholds::default() };
+            let failed = summarise("x.log", &log, &th);
+            assert_eq!(failed.verdict.exit_code(), 2);
+            assert!(failed.reasons.iter().any(|r| r.contains("missing or invalid gameplay FPS samples")));
+            th.skip_s = 60.0;
+            assert_eq!(summarise("x.log", &log, &th).verdict.exit_code(), 0);
+        }
     }
 
     #[test]
@@ -1532,7 +1560,7 @@ mod tests {
         assert!((s.play_start.unwrap() - (1_893_456_000.0 + 117.0)).abs() < 0.01, "{}", s.text());
         assert!(s.notes.iter().any(|n| n.contains("less those dropped")), "{:?}", s.notes);
         // Read back from the line.
-        let p = split(frame_line_dropping(1.0, 30.0, 1920, 1919).trim_end()).map(|p| frame(p.t, p.msg).unwrap()).unwrap();
+        let p = split(frame_line_dropping(1.0, 30.0, 1920, 1919).trim_end()).map(|p| frame(p.t, p.msg, false).unwrap()).unwrap();
         assert_eq!((p.draws, p.dropped, p.net_draws()), (1920.0, 1919.0, 1.0));
         // The same draws with little dropped are gameplay.
         let s = summarise("x.log", &with(100), &Thresholds::default());

@@ -19,8 +19,11 @@ victory adapters [--json]                              # the adapters, the one a
 For an existing run, `victory gate-report <victory.log> --skip-s 30 --min-p5-fps 39.5`
 requires the fifth percentile of gameplay-window FPS to reach 39.5 after the
 first 30 seconds of gameplay. Pick the threshold and warm-up period for your
-comparison. The samples are host FPS averaged over roughly five seconds each.
-Use the separate pacing statistics for individual frame hitches.
+comparison. The host averages FPS over roughly one second, resets its counters,
+and logs one such interval about every five seconds, rounded to one decimal place.
+Slowdowns between logged intervals can go unseen. This p5 cannot establish a
+frame-level 1% low or guarantee a minimum FPS for every frame. Use the separate
+pacing statistics for individual frame hitches.
 
 The optional threshold adds a FAIL reason when the p5 is below target or the
 measurement window has missing (empty) or invalid FPS data. Existing run-health

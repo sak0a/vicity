@@ -4,6 +4,9 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $original = $env:LOCALAPPDATA
 $originalData = $env:VICTORY_DATA_DIR
 $temp = Join-Path ([IO.Path]::GetTempPath()) ("vicity test [local]-" + [Guid]::NewGuid())
+$junctionTemp = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
+$link = Join-Path $junctionTemp 'junction'
+$target = Join-Path $junctionTemp 'target'
 $collector = Join-Path $PSScriptRoot '..\scripts\support-bundle.ps1'
 function Read-Summary([string]$Path) {
     $zip = [IO.Compression.ZipFile]::OpenRead($Path)
@@ -89,15 +92,17 @@ try {
         $summary = Read-Summary (& $collector -DataDir $data)
         if ($summary.crash_log -ne 'unreadable') { throw 'Denied enumeration reported incorrectly' }
     } finally { Set-Acl -LiteralPath $data -AclObject $acl }
-    $link = Join-Path $temp 'junction'
-    [void](New-Item -ItemType Junction -Path $link -Target $data)
-    try {
-        $summary = Read-Summary (& $collector -DataDir $link)
-        if ($summary.crash_log -ne 'skipped') { throw 'Linked crash directory reported incorrectly' }
-        $env:LOCALAPPDATA = Join-Path $link 'new directory'
-        Assert-Refused @{} '*Linked support directory*'
-        if ([IO.Directory]::Exists((Join-Path $data 'new directory'))) { throw 'Wrote through junction' }
-    } finally { [IO.Directory]::Delete($link) }
+    [void][IO.Directory]::CreateDirectory($target)
+    [void](New-Item -ItemType Junction -Path $link -Target $target)
+    if (![IO.Directory]::Exists($link) -or
+        !([IO.File]::GetAttributes($link) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Expected a directory reparse point for the junction fixture'
+    }
+    $summary = Read-Summary (& $collector -DataDir $link)
+    if ($summary.crash_log -ne 'skipped') { throw 'Linked crash directory reported incorrectly' }
+    $env:LOCALAPPDATA = Join-Path $link 'new directory'
+    Assert-Refused @{} '*Linked support directory*'
+    if ([IO.Directory]::GetFileSystemEntries($target).Length -ne 0) { throw 'Wrote through junction' }
     foreach ($invalidRoot in '', 'relative') {
         $env:LOCALAPPDATA = $invalidRoot
         Assert-Refused @{} '*absolute local drive*'
@@ -115,5 +120,12 @@ try {
 } finally {
     $env:VICTORY_DATA_DIR = $originalData
     $env:LOCALAPPDATA = $original
-    if ([IO.Directory]::Exists($temp)) { [IO.Directory]::Delete($temp, $true) }
+    foreach ($dir in $link,$target,$junctionTemp,$temp) {
+        try {
+            if ([IO.Directory]::Exists($dir)) {
+                $recursive = $dir -eq $target -or $dir -eq $temp
+                [IO.Directory]::Delete($dir, $recursive)
+            }
+        } catch { Write-Warning "Could not remove fixture '$dir' ($($_.Exception.Message))" -WarningAction Continue }
+    }
 }

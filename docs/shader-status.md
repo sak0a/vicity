@@ -187,8 +187,23 @@ With `VICTORY_SHADER_KEY=source`, the changed translator source also
 changes the fingerprint on the first build of this revision, even when off.
 
 The f32 add must round before the subtract. Vicity's bitcode writer emits
-three-operand BINOP records without fast-math flags, and the general binary
-constant folder requires integer types. The final conversion uses Vicity's
+BINOP records with two operands and an opcode, without fast-math flags.
+The general binary constant folder requires integer types. DXIL represents
+precise floating add/sub with empty fast-math flags. DXC's
+`DxilModule::IsPrecise` recognizes these flags on binary operators.
+[DXIL precise qualifier](https://github.com/microsoft/DirectXShaderCompiler/blob/1611237534e0bce2512dca1aeaa94911c8d8f848/docs/DXIL.rst#precise-qualifier) ·
+[DxilModule implementation](https://github.com/microsoft/DirectXShaderCompiler/blob/1611237534e0bce2512dca1aeaa94911c8d8f848/lib/DXIL/DxilModule.cpp)
+
+DXC's precise propagation pass attaches `dx.precise` to calls classified as
+`FPMathOperator`. The legacy conversion returns i32 and falls outside that
+class. The validator's local `IsPrecise` reads and validates the metadata
+node for its min-precision operand check. That check serves a different
+purpose from `DxilModule::IsPrecise`'s classification of binary arithmetic.
+[DXC propagation pass](https://github.com/microsoft/DirectXShaderCompiler/blob/1611237534e0bce2512dca1aeaa94911c8d8f848/lib/HLSL/DxilPrecisePropagatePass.cpp) ·
+[FPMathOperator classification](https://github.com/microsoft/DirectXShaderCompiler/blob/1611237534e0bce2512dca1aeaa94911c8d8f848/include/llvm/IR/Operator.h) ·
+[DXIL validator](https://github.com/microsoft/DirectXShaderCompiler/blob/1611237534e0bce2512dca1aeaa94911c8d8f848/lib/DxilValidation/DxilValidation.cpp)
+
+The final conversion uses Vicity's
 existing DXIL legacyF32ToF16 operation on the signed, rounded value. This
 requires no native-half type declarations or additional device feature bits.
 Verify optimized DXIL and the adapter's results: eliminating the add/sub,
@@ -204,9 +219,10 @@ Use the same driver, title profile and replacement set for each pair.
 
 ```powershell
 cargo build --locked --profile diag -p victory --features diagnostics
-cargo test --locked -p victory-shader --lib native_f16_rne_matches_reference_on_edges -- --nocapture
+cargo test --locked -p victory-shader --lib native_f16_rne_ -- --nocapture
 $env:VICTORY_NATIVE_F16_RNE = '1'
 cargo test --locked -p victory-shader --lib f16_results_round_as_the_mode_register_says -- --nocapture
+cargo test --locked -p victory-shader --lib a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit -- --nocapture
 $env:VICTORY_F16_NEAREST = '1'
 $env:VICTORY_ISA_ONLY = 'v_cvt_pkrtz_f16_f32'
 cargo test --locked -p victory-shader --lib single_instructions_give_what_rdna2_gives -- --nocapture

@@ -169,10 +169,18 @@ fn a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit() {
     let native = native(&words);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     assert_eq!(p.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.name() == "v_add_f16").count(), 6);
-    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    // The wave tree requests RNE directly even with ordinary RNE disabled.
+    let translate = |use_native| super::valu_tests::with_f16_rounding(false, true, use_native, || {
+        lowered(&native, &p, &HashSet::new()).expect("lower")
+    });
+    let baseline = translate(false);
+    let native_rne = translate(true);
+    assert_ne!(baseline.dxil, native_rne.dxil, "wave tree must select the native RNE lowering");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
+        for shader in [&baseline, &native_rne] {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
     }
     // the console's sum: lanes 2k and 2k+1, then pairs, ... each addition rounded to 16 bits
     // (to nearest, ties to even); values here are normal numbers
@@ -196,29 +204,32 @@ fn a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit() {
         eprintln!("no SM 6.6 hardware device; not run");
         return;
     };
-    let (root, pso) = match host.compute_pipeline(&shader) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("the hardware device does not take this program (waves of 32?): {e}; not run");
-            return;
-        }
-    };
-    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-    let out = host
-        .dispatch(
-            &root,
-            &pso,
-            &Dispatch {
-                roots: vec![(0, Root::Constants(ud))],
-                views: &[View::RawUav(1)],
-                samplers: &[],
-                groups: [1, 1, 1],
-            },
-        )
-        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-    // (the high half is lane 0's term's: zero)
-    assert_eq!(out[0][0], u32::from(tree[0]), "tree {:#x}, in a row {in_a_row:#x}", tree[0]);
-    eprintln!("ran on the hardware device: the sum {:#x} of the console's tree", tree[0]);
+    for (use_native, shader) in [(false, &baseline), (true, &native_rne)] {
+        let (root, pso) = match host.compute_pipeline(shader) {
+            Ok(x) => x,
+            Err(e) if !use_native && !host.runs_wave32() => {
+                eprintln!("hardware cannot run the wave32 reference ({e}); skipped");
+                return;
+            }
+            Err(e) => panic!("wave sum pipeline, native {use_native}: {e}"),
+        };
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(1)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+        // (the high half is lane 0's term's: zero)
+        assert_eq!(out[0][0], u32::from(tree[0]), "tree {:#x}, in a row {in_a_row:#x}", tree[0]);
+        eprintln!("ran on the hardware device: the sum {:#x} of the console's tree", tree[0]);
+    }
 }
 
 /// "Some lane is left" of a mask operation as a number: an upscaler's programs wait for

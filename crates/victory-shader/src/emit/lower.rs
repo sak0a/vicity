@@ -5293,8 +5293,9 @@ impl<'a> Lower<'a> {
     /// Adapted from Luis Larios's larpcity/larp#2575. At exponent e, adding
     /// 2^(e+13) rounds the magnitude to the half grid in the f32 adder.
     /// Clamp e to -14 below the normal range to get a fixed 2^-24 step.
-    /// Keep these as two binops without fast-math flags: the intermediate
-    /// rounding is observable even when the final conversion rounds to zero.
+    /// DXIL represents precise fadd/fsub by the absence of fast-math flags
+    /// on the BINOP records. The intermediate rounding must survive. The
+    /// final legacyF32ToF16 takes the exact finite value and returns i32.
     fn native_f16_nearest(&mut self, f: V) -> V {
         let c = self.cur;
         let bits = self.as_int(f);

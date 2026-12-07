@@ -2295,6 +2295,29 @@ const fn set_f16_round(mode: u32) -> [u32; 2] {
     [0xBA80_0881, mode]
 }
 
+/// Scope FP16 test switches to one translation, including during unwinding.
+pub(super) fn with_f16_rounding<T>(nearest: bool, mode: bool, native: bool, emit: impl FnOnce() -> T) -> T {
+    use super::lower::{TEST_F16_MODE, TEST_F16_NEAREST, TEST_NATIVE_F16_RNE};
+    struct Restore {
+        nearest: Option<bool>,
+        mode: Option<bool>,
+        native: Option<bool>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_F16_NEAREST.set(self.nearest);
+            TEST_F16_MODE.set(self.mode);
+            TEST_NATIVE_F16_RNE.set(self.native);
+        }
+    }
+    let _restore = Restore {
+        nearest: TEST_F16_NEAREST.replace(Some(nearest)),
+        mode: TEST_F16_MODE.replace(Some(mode)),
+        native: TEST_NATIVE_F16_RNE.replace(Some(native)),
+    };
+    emit()
+}
+
 /// 16-bit results round as the console's MODE register says: toward zero
 /// after the title's `s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 3`
 /// (an overflow gives the largest half, not an infinity), to nearest
@@ -2304,7 +2327,6 @@ const fn set_f16_round(mode: u32) -> [u32; 2] {
 /// gives the toward-zero results everywhere).
 #[test]
 fn f16_results_round_as_the_mode_register_says() {
-    use super::lower::{TEST_F16_MODE, TEST_F16_NEAREST};
     let cvt = vop1(0x0a, 0, sgpr(0)); // v_cvt_f16_f32 v0, s0
     let [a, b] = set_f16_round(3);
     let [c, d] = set_f16_round(0);
@@ -2325,12 +2347,11 @@ fn f16_results_round_as_the_mode_register_says() {
     ];
     let inputs = cases.map(|(x, _, _)| [x.to_bits(), 0, 0, 0]);
     for (name, words, rtz) in programs {
-        for (nearest, mode) in [(true, true), (true, false), (false, true)] {
-            TEST_F16_NEAREST.set(Some(nearest));
-            TEST_F16_MODE.set(Some(mode));
-            let shader = build_valu_cs(&words);
-            TEST_F16_NEAREST.set(None);
-            TEST_F16_MODE.set(None);
+        for (nearest, mode, native) in [
+            (true, true, false), (true, false, false),
+            (false, true, false), (true, true, true),
+        ] {
+            let shader = with_f16_rounding(nearest, mode, native, || build_valu_cs(&words));
             run_cases(&shader, &inputs, |backend, i, _, got| {
                 let (x, rne, rz) = cases[i];
                 // Without the exact form: the host's conversion, toward zero.
@@ -2338,7 +2359,7 @@ fn f16_results_round_as_the_mode_register_says() {
                 assert_eq!(
                     got & 0xFFFF,
                     want,
-                    "{backend}, {name}, nearest {nearest}, mode {mode}: {x}"
+                    "{backend}, {name}, nearest {nearest}, mode {mode}, native {native}: {x}"
                 );
             });
         }
@@ -2349,15 +2370,9 @@ fn f16_results_round_as_the_mode_register_says() {
 /// handling is host-specific, so take those bits from the existing lowering.
 #[test]
 fn native_f16_rne_matches_reference_on_edges() {
-    use super::lower::{TEST_F16_NEAREST, TEST_NATIVE_F16_RNE};
-    let translate = |native| {
-        let nearest = TEST_F16_NEAREST.replace(Some(true));
-        let old = TEST_NATIVE_F16_RNE.replace(Some(native));
-        let shader = build_valu_cs(&[vop1(0x0a, 0, sgpr(0))]);
-        TEST_NATIVE_F16_RNE.set(old);
-        TEST_F16_NEAREST.set(nearest);
-        shader
-    };
+    let translate = |native| with_f16_rounding(true, true, native, || {
+        build_valu_cs(&[vop1(0x0a, 0, sgpr(0))])
+    });
     let reference = translate(false);
     let native = translate(true);
     assert_ne!(reference.dxil, native.dxil);
@@ -2366,11 +2381,12 @@ fn native_f16_rne_matches_reference_on_edges() {
     let edges: &[(u32, Option<u32>)] = &[
         (0, Some(0)), (1, Some(0)),
         (0x3300_0000, Some(0)), (0x3300_0001, Some(1)),
-        (0x3380_0000, Some(1)), (0x387f_dfff, Some(0x03ff)),
+        (0x3380_0000, Some(1)), (0x33bf_ffff, Some(1)), (0x33c0_0000, Some(2)), (0x387f_dfff, Some(0x03ff)),
         (0x387f_e000, Some(0x0400)), (0x3880_0000, Some(0x0400)),
         (0x3f80_1000, Some(0x3c00)), (0x3f80_1001, Some(0x3c01)),
-        (0x3f80_3000, Some(0x3c02)), (0x477f_efff, Some(0x7bff)),
-        (0x477f_f000, Some(0x7c00)), (0x7f80_0000, Some(0x7c00)),
+        (0x3f80_3000, Some(0x3c02)), (0x3fff_f000, Some(0x4000)), (0x477f_efff, Some(0x7bff)),
+        (0x477f_f000, Some(0x7c00)), (0x7900_0000, Some(0x7c00)),
+        (0x7f7f_ffff, Some(0x7c00)), (0x7f80_0000, Some(0x7c00)),
         (0x7fc1_2345, None), (0x7f80_0001, None), (0x7fff_ffff, None),
     ];
     let inputs: Vec<_> = edges.iter().flat_map(|&(bits, _)| {
@@ -2385,6 +2401,27 @@ fn native_f16_rne_matches_reference_on_edges() {
         if let Some(bits) = edges[i / 2].1 {
             assert_eq!(got & 0xffff, bits | ((input[0] >> 16) & 0x8000));
         }
+    });
+}
+
+#[test]
+fn native_f16_rne_literal_rounds_up_after_optimization() {
+    // Literal halfway below 2.0: collapsing the add/sub before a host
+    // conversion that rounds toward zero would produce 0x3fff.
+    let words = [vop1(0x0a, 0, 255), 0x3fff_f000];
+    let shader = with_f16_rounding(true, true, true, || build_valu_cs(&words));
+    run_cases(&shader, &[[0; 4]], |backend, _, _, got| {
+        assert_eq!(got & 0xffff, 0x4000, "{backend}");
+    });
+}
+
+#[test]
+fn native_f16_rne_keeps_both_packed_halves_toward_zero() {
+    let words = [vop2(0x2f, 0, sgpr(0), 2)]; // pkrtz s0 and v2 (copy of s1)
+    let shader = with_f16_rounding(true, true, true, || build_valu_cs(&words));
+    let inputs = [[0x3fff_f000, 0xc77f_f000, 0, 0]];
+    run_cases(&shader, &inputs, |backend, _, _, got| {
+        assert_eq!(got, 0xfbff_3fff, "{backend}");
     });
 }
 

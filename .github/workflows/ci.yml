@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, a-publier]
+    branches: [main, rt-30fps, a-publier]
 
 permissions:
   contents: read
@@ -51,16 +51,50 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features --locked -- --test-threads=1
 
+  release-build:
+    name: Windows release build
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release executable
+        run: cargo build --release --package victory --locked
+      - name: Stage vicity executable and debug symbols
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item target/release/victory.exe dist/vicity.exe
+          Copy-Item target/release/victory.pdb dist/vicity.pdb
+          Copy-Item LICENSE dist/LICENSE
+      - name: Name artifact
+        id: artifact
+        shell: pwsh
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          $branchName = $env:BRANCH -replace '[^a-zA-Z0-9._-]', '-'
+          "name=vicity-windows-x64-$branchName-${{ github.sha }}" >> $env:GITHUB_OUTPUT
+      - name: Upload executable and matching debug symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
   check:
-    needs: [clippy, test-default, test-diagnostics]
+    needs: [clippy, test-default, test-diagnostics, release-build]
     if: always()
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - name: Require all three jobs to pass
+      - name: Require all jobs to pass
         run: |
           if ('${{ needs.clippy.result }}' -ne 'success' -or
               '${{ needs.test-default.result }}' -ne 'success' -or
-              '${{ needs.test-diagnostics.result }}' -ne 'success') {
+              '${{ needs.test-diagnostics.result }}' -ne 'success' -or
+              '${{ needs.release-build.result }}' -ne 'success') {
             exit 1
           }

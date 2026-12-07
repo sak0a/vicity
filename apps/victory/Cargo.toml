@@ -57,3 +57,8 @@ diagnostics = [
 
 [lints]
 workspace = true
+
+# This integration test also acts as the synthetic translate-pass executable.
+[[test]]
+name = "translate_ab"
+harness = false

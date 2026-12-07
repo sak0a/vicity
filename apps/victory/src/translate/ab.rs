@@ -1,12 +1,11 @@
 //! Offline DXIL comparison inspired by Pavan Rikhi's larpcity/larp#2507.
 use super::Validator;
 use super::{Checks, Tally, host_wave, translate_programs};
-use crate::shader::scan::FileScan;
 use crate::shader::{MAX_FILE, Source, sources};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -40,6 +39,18 @@ pub(crate) struct Pass {
     validate: bool,
 }
 
+fn read_input(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    ensure!(path.metadata()?.is_file(), "expected a regular file");
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "expected a regular file");
+    ensure!(metadata.len() <= limit, "file exceeds {limit} bytes");
+    let mut data = Vec::new();
+    file.take(limit + 1).read_to_end(&mut data)?;
+    ensure!(data.len() as u64 <= limit, "file exceeds {limit} bytes");
+    Ok(data)
+}
+
 impl Pass {
     pub(crate) fn run(self) -> Result<()> {
         let (profile, lanes, rdna) = self.host.profile();
@@ -48,12 +59,8 @@ impl Pass {
         if let Ok(limit) = std::env::var("VICTORY_VIEW_LIMIT") {
             emit::set_view_heap_limit(limit.parse().context("invalid VICTORY_VIEW_LIMIT")?);
         }
-        ensure!(self.input.is_file(), "expected one local shader file");
-        let mut scan = FileScan::new(MAX_FILE, true);
-        let (_, data) = scan
-            .files(&self.input)
-            .next()
-            .context("shader file could not be scanned")?;
+        let data = read_input(&self.input, MAX_FILE)
+            .with_context(|| format!("reading shader file {}", self.input.display()))?;
         if let Some(dir) = std::env::var_os("VICTORY_EMIT_DUMP") {
             victory_core::ensure_outside_repo(Path::new(&dir))?;
         }
@@ -248,13 +255,14 @@ fn parse(text: &str, profile: &str, validate: bool) -> Result<Listing> {
 }
 
 impl Compare {
-    fn collect(&self, exe: &Path, profile: &str) -> Result<Listing> {
+    fn collect(&self, exe: &Path, profile: &str, validator: Option<&Path>) -> Result<Listing> {
         let mut cmd = Command::new(exe);
         cmd.arg("translate-pass").arg("--host").arg(profile);
         cmd.env_remove("VICTORY_EMIT_DUMP")
-            .env_remove("VICTORY_LOG_FILE");
-        if self.validate {
-            cmd.arg("--validate");
+            .env_remove("VICTORY_LOG_FILE")
+            .env_remove("VICTORY_SHADER_CENSUS");
+        if let Some(path) = validator {
+            cmd.arg("--validate").env("VICTORY_DXIL", path);
         }
         if self.time {
             cmd.arg("--time");
@@ -279,6 +287,24 @@ impl Compare {
             .candidate
             .clone()
             .map_or_else(std::env::current_exe, Ok)?;
+        let validator = if self.validate {
+            let path = Validator::default_path()
+                .context("set VICTORY_DXIL to the validator DLL for both passes")?;
+            let path = path.canonicalize().with_context(|| {
+                format!(
+                    "resolving {}: set VICTORY_DXIL to a validator DLL",
+                    path.display()
+                )
+            })?;
+            ensure!(
+                path.is_file(),
+                "set VICTORY_DXIL to a regular DLL file: {}",
+                path.display()
+            );
+            Some(path)
+        } else {
+            None
+        };
         victory_core::ensure_outside_repo(&self.report)?;
         let mut report = std::io::BufWriter::new(std::fs::File::create_new(&self.report)?);
         writeln!(
@@ -286,6 +312,11 @@ impl Compare {
             "baseline {:?} candidate {:?} validation {}",
             self.baseline, candidate, self.validate
         )?;
+        if let Some(path) = &validator {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("reading validator {}", path.display()))?;
+            writeln!(report, "validator {path:?} blake3 {}", blake3::hash(&bytes))?;
+        }
         let mut input_digest = None;
         let mut differences = 0usize;
         for host in self
@@ -293,8 +324,8 @@ impl Compare {
             .map_or_else(|| vec![Host::Wave32, Host::Wave64], |h| vec![h])
         {
             let profile = host.profile().0;
-            let base = self.collect(&self.baseline, profile)?;
-            let head = self.collect(&candidate, profile)?;
+            let base = self.collect(&self.baseline, profile, validator.as_deref())?;
+            let head = self.collect(&candidate, profile, validator.as_deref())?;
             ensure!(
                 base.input == head.input && *input_digest.get_or_insert(base.input) == head.input,
                 "input bytes changed between passes"
@@ -429,6 +460,21 @@ fn difference(a: Option<&Outcome>, b: Option<&Outcome>) -> Option<&'static str> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_limit_includes_exact_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input");
+        std::fs::write(&file, b"abcd").unwrap();
+        assert_eq!(read_input(&file, 4).unwrap(), b"abcd");
+        assert!(read_input(&file, 3).is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert_eq!(read_input(&link, 4).unwrap(), b"abcd");
+        }
+    }
 
     #[test]
     fn compares_dxil_bytes_and_failure_transitions() {

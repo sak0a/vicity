@@ -173,7 +173,7 @@ invalid; cube arrays are taken as cubes; d16 image results as floats.
 
 `victory translate-ab` compares one local shader archive, executable or DLL
 across two builds. Both executables must contain the same version of the
-`translate-pass` command. For an older baseline, apply the tooling commit to an
+`translate-pass` command. For an older baseline, apply the tooling changes to an
 isolated checkout before building. Use separate target directories and record
 each source commit and binary hash.
 
@@ -183,8 +183,10 @@ in `$env:VICITY_AB_INPUT` and an already built candidate in
 
 ```powershell
 $target = Join-Path $env:TEMP ("vicity-ab-" + [guid]::NewGuid())
-cargo test --locked -p victory --bin victory translate::ab --target-dir $target
+cargo test --locked -p victory --bin victory --target-dir $target translate::ab
 if ($LASTEXITCODE) { throw "synthetic tests failed" }
+cargo test --locked -p victory --test translate_ab --target-dir $target
+if ($LASTEXITCODE) { throw "process integration test failed" }
 cargo build --locked --release -p victory --target-dir $target
 if ($LASTEXITCODE) { throw "build failed" }
 $base = Join-Path $target 'release\victory.exe'
@@ -198,7 +200,11 @@ if ($LASTEXITCODE) { throw "comparison failed" }
 By default each executable runs once for wave32 with RDNA float lowering off,
 and once for wave64 with it on. Select one with `--host wave32` or
 `--host wave64`. Both sides inherit the calling shell's translator switches.
-Use the same validator DLL for both sides. The offline profiles do not probe a
+The driver clears `VICTORY_EMIT_DUMP`, `VICTORY_LOG_FILE` and
+`VICTORY_SHADER_CENSUS` in each child. With `--validate`, it resolves
+`VICTORY_DXIL` or discovers an x64 Windows Kits validator once and passes its
+absolute path to both executables. The report records that path and the DLL's
+BLAKE3. If discovery fails, set `$env:VICTORY_DXIL` to your validator DLL. The offline profiles do not probe a
 GPU, apply runtime replacement shaders, exercise inline DXR or create pipelines.
 A replacement-only edit is outside this comparison's coverage.
 
@@ -211,7 +217,7 @@ the same length. Optional validation happens after hashing. A/A requires equal
 coverage, DXIL and outcomes with at least one emitted program per profile.
 Ordinary A/B returns success after recording differences.
 
-Timing covers a single thread's per-program translation and census tally
+Timing covers a single thread's per-program translation and translator tallies
 through emission or failure. File I/O, unpacking, native-program discovery,
 output hashing and validation are outside that interval. Timing differences do
 not affect A/A. For timing investigations, repeat runs in alternating order.

@@ -20,17 +20,24 @@ and hardware suitability remain unmeasured. [Jaxe release and source](https://gi
 ## Implementation and Windows handoff
 
 The feature branch `feat/gate-report-gameplay-fps-floor` ends at
-`6348aac4ee82217207e0842fbb623578a59341f5`. It adds
+`c94599e6e529b3179e40ac38cc302ed5459f22fe`. It adds
 `victory gate-report <log> --min-p5-fps <floor>` using Vicity's existing
-post-warm-up gameplay-window fifth percentile. A slow tail can fail even
-when median FPS is adequate. The threshold is optional and appears in the
+post-warm-up gameplay-window fifth percentile. The host averages FPS over
+roughly one second and resets the counters. About every five seconds it logs
+the selected interval to one decimal place. Slowdowns between samples can go
+unobserved. The sampled p5 cannot establish a frame-level 1% low or guarantee
+a minimum FPS for every frame. A slow sampled tail can fail even when median
+FPS is adequate. An empty window or invalid measured FPS also fails the floor.
+The offline command skips runtime file logging, so an inherited
+`VICTORY_LOG_FILE` pointing to the input cannot truncate it during startup. The threshold is optional and appears in the
 JSON thresholds object as a number or null. Runtime defaults, user settings
 and shader/pipeline caches have no dependency on this report option.
 Both projects declare GPL-3.0-or-later. The implementation uses Vicity code
 and synthetic log generators. [Draft feature PR](https://github.com/saka-at/vicity/pull/25)
 
 On Windows, compile the CLI and run the gate-report unit tests, including
-`optional_fps_target_uses_only_measured_gameplay`. Check the CLI help and
+`optional_fps_target_uses_only_measured_gameplay`. Run the process regression in
+`apps/victory/tests/gate_report.rs` for input preservation. Check the CLI help and
 re-judge the same locally held log with the option omitted and with a floor
 on either side of the reported p5. Check the text, JSON and exit codes.
 For comparable hardware results use the same build, adapter, route, cap and

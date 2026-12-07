@@ -156,3 +156,53 @@ RX 9070 XT shader crash workarounds also remain investigations rather than
 blind ports of another fork's descriptor assumptions. Existing Vicity features
 and earlier drafts cover several advertised upscaler, controller and overlay
 features; these nine additions avoid duplicating them.
+
+
+## Jaxe December 7 second release follow-up
+
+Reviewed the [.2 release](https://git.gtahub.st/MrEikka/jaxe/releases/tag/v2026.12.07.2)
+at `f5227c30b5fe9ecd855eb2a30ae99cbbe3da23aa` against its sole parent,
+`.1` at `a89edfb947d093e6ebf7dc9b0924e2fd537136f1`.
+Two independent implementation drafts target the same baseline above. Astra 6.2
+Medium reviewed both, fixes addressed all confirmed findings, and independent
+final re-reviews found no new static blocker at the exact heads below.
+
+| Draft | Change | Final statically reviewed head |
+|---|---|---|
+| [#25](https://github.com/saka-at/vicity/pull/25) | Optional offline gate-report p5 FPS floor; input-log preservation | `c94599e6e529b3179e40ac38cc302ed5459f22fe` |
+| [#26](https://github.com/saka-at/vicity/pull/26) | Retire nulled dynamic-slot resource references, identity-check cleanup, safe diagnostic snapshots | `54b5939ca846d223d1ca00b6f3bc6f4aae5092d6` |
+
+Detailed findings and Windows commands are in
+[launcher findings #27](https://github.com/saka-at/vicity/pull/27) at
+`e133982c7071016a568ef656e16cf4f06ba25037` and
+[runtime findings #28](https://github.com/saka-at/vicity/pull/28) at
+`9d3a7735af935079dadc7a10494f963248c4e1ec`.
+
+For #25, sampled FPS averages roughly one second and is logged about every five
+seconds, rounded to one decimal. Sampled p5 can miss slowdowns between logged
+intervals and is not a frame-level 1% low. The optional floor does not tune
+settings or launch a benchmark. Argument parsing now precedes logger startup;
+gate-report skips runtime logging so a logging destination equal to its input
+cannot truncate that input. Windows validation must include valid and invalid
+floors with identical input/logging paths, malformed and nonfinite measured
+samples, warm-up exclusion, output thresholds and process exits. Other commands,
+the no-argument launcher and the audio-recorder child need startup smoke checks.
+
+For #26, both cleanup batches check heap address and generation under the registry
+lock. A recreated heap cannot inherit an old cleanup lease. Diagnostic sampling
+formats an atomic address snapshot without acquiring or dereferencing a sampled
+COM resource pointer. Windows validation must reach the device/twin assertions,
+exercise ordinary and zero-lag retirement with drained submissions, force bulk
+null-block failure, and check deferred cleanup with the D3D12 debug layer.
+Physical residency, render-resize memory savings and performance are unmeasured.
+
+The launch-time streaming-budget estimate was deferred because it does not prove
+safe headroom on Vicity's selected adapter. The busy-place allocator option is
+already present. Phone-photo barriers await a source-subresource trace. Existing
+HUD cycling and prior support-bundle work overlap other release features. The
+hardware rules and automated tuner were not adopted as sustainable-FPS evidence
+for the RX 9070 XT, and the release's quality/default reversals were not applied.
+
+**No builds, tests, Windows/game/GPU runs or benchmarks were executed, and no
+candidate was merged.** Defaults and shader-cache identity remain unchanged by
+these two candidates. Integration and runtime verification remain Windows work.

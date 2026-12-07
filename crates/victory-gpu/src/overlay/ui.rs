@@ -981,6 +981,41 @@ fn graph(ui: &mut egui::Ui, stats: &Stats, height: f32, guides: bool) {
     }
 }
 
+/// The highlighted region identifies the bound button. Mouse4 (back) is
+/// nearer the palm than Mouse5 (forward), as on a conventional mouse.
+fn mouse_prompt(ui: &mut egui::Ui, key: &str) -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let value = std::env::var("VICTORY_PROMPT_MOUSE_ICONS").unwrap_or_default();
+        match value.trim() {
+            "1" => true,
+            "" | "0" => false,
+            _ => {
+                tracing::warn!(value, "VICTORY_PROMPT_MOUSE_ICONS expects 0 or 1");
+                false
+            }
+        }
+    });
+    if !*ENABLED {
+        return false;
+    }
+    let (left, top, width, height) = match key {
+        "Mouse1" => (7.5, 4., 4.5, 7.),
+        "Mouse2" => (14., 4., 4.5, 7.),
+        "Mouse3" => (11.5, 3., 3., 7.),
+        "Mouse4" => (3., 14., 4., 5.),
+        "Mouse5" => (3., 8., 4., 5.),
+        _ => return false,
+    };
+    let (rect, _) = ui.allocate_exact_size(vec2(26., 24.), Sense::hover());
+    let part = |x, y, w, h| Rect::from_min_size(rect.min + vec2(x, y), vec2(w, h));
+    let painter = ui.painter();
+    let body = part(5., 1., 16., 22.);
+    painter.rect_filled(body, 7., INK_DARK);
+    painter.rect_filled(part(left, top, width, height), 2., Color32::WHITE);
+    painter.rect_stroke(body, 7., Stroke::new(1.2, TEXT), StrokeKind::Inside);
+    true
+}
+
 pub(crate) fn action_prompts(ctx: &egui::Context, style: super::prompts::Style) {
     use super::prompts::{ACTIONS, Style};
     let Some(rows) = ACTIONS.get() else { return };
@@ -998,7 +1033,9 @@ pub(crate) fn action_prompts(ctx: &egui::Context, style: super::prompts::Style) 
                             Style::PlayStation => row.playstation,
                             Style::Xbox => row.xbox,
                         };
-                        keycap(ui, label);
+                        if style != Style::Keys || !mouse_prompt(ui, label) {
+                            keycap(ui, label);
+                        }
                         ui.label(RichText::new(row.action).color(TEXT));
                     });
                 }

@@ -287,6 +287,8 @@ host slot while a pad is connected. Set `keys`, `playstation` or `xbox` to hold 
 setting the reference is hidden. It uses Vicity’s overlay and hides while its
 F1 menu is open. It lists the on-foot layout even in vehicles and title menus.
 The title continues to draw its own contextual prompts.
+Set `VICTORY_PROMPT_MOUSE_ICONS=1` to highlight the bound mouse button in a
+mouse outline in place of its Mouse1–Mouse5 label. The default uses text.
 
 ## Script options
 

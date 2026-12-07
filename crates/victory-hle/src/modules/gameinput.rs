@@ -314,6 +314,11 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
+    /// A valid diagnostic key sequence is still scheduled in this sample.
+    fn scripted_keys_pending(&self) -> bool {
+        false
+    }
+
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
@@ -669,18 +674,23 @@ impl Hub {
     /// cursor go.
     fn poll(&self) {
         let captured = overlay_captured();
-        let (pads, keys, mouse) = {
+        let (pads, keys, mouse, _scripted_keys) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] =
                 std::array::from_fn(|slot| source.pad(slot).map(|pad| if captured { PadState::default() } else { pad }));
             let keys = if captured { Vec::new() } else { source.keys() };
             let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
             let mouse = source.mouse(stand_in_active && !captured);
-            (pads, keys, mouse)
+            (pads, keys, mouse, source.scripted_keys_pending())
         };
-        let events = self
-            .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse, captured);
+        let mut state = self.state();
+        let events = state.poll(&self.devices, self.one_pad, pads, keys, mouse, captured);
+        #[cfg(windows)]
+        if victory_loader::map_touch::installed() {
+            let driving = state.script.as_ref().is_some_and(|s| s.driving);
+            hid::capture_map_touch(captured || !host::focused() || driving || _scripted_keys);
+        }
+        drop(state);
         self.deliver(events);
     }
 
@@ -730,11 +740,6 @@ impl State {
         captured: bool,
     ) -> Vec<Event> {
         let now = now();
-        #[cfg(windows)]
-        if victory_loader::map_touch::enabled() {
-            let playing = self.script.as_ref().is_some_and(script::Driver::playing);
-            hid::capture_map_touch(captured || playing);
-        }
         let mut events = std::mem::take(&mut self.pending);
         let mut stand_in = fallback(&keys, &mouse);
         if one_pad {
@@ -1479,6 +1484,8 @@ mod host {
 
     #[derive(Default)]
     pub(super) struct Host {
+        #[cfg(feature = "diagnostics")]
+        scripted_keys: (Vec<u8>, bool),
         empty_until: [Option<Instant>; PADS],
         /// Pads XInput does not list (a DualSense, a DualShock 4, other HID
         /// pads), and which of them sits in each slot XInput leaves empty.
@@ -1598,7 +1605,16 @@ mod host {
     }
 
     impl Source for Host {
+        #[cfg(feature = "diagnostics")]
+        fn scripted_keys_pending(&self) -> bool {
+            self.scripted_keys.1
+        }
+
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            #[cfg(feature = "diagnostics")]
+            if slot == 0 {
+                self.scripted_keys = scripted();
+            }
             #[allow(unused_mut)]
             let mut pad = match self.xinput(slot) {
                 Some(pad) => {
@@ -1618,8 +1634,9 @@ mod host {
             // (the title's start screen) saw nothing.
             #[cfg(feature = "diagnostics")]
             if slot == 0 {
-                let keys: Vec<KeyState> =
-                    scripted().into_iter().map(|virtual_key| KeyState { virtual_key, ..Default::default() }).collect();
+                let keys: Vec<KeyState> = self.scripted_keys.0.iter().copied()
+                    .map(|virtual_key| KeyState { virtual_key, ..Default::default() })
+                    .collect();
                 if !keys.is_empty() {
                     pad = merged(pad, fallback(&keys, &MouseState::default()));
                 }
@@ -1629,7 +1646,7 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             #[cfg(feature = "diagnostics")]
-            let mut down = scripted();
+            let mut down = self.scripted_keys.0.clone();
             #[cfg(not(feature = "diagnostics"))]
             let mut down = Vec::new();
             if focused() {
@@ -1751,7 +1768,7 @@ mod host {
     /// (`Enter`, `Esc`, `Back`, `Up`, `LShift`, a letter, ...; no mouse
     /// buttons), which the controls map to the pad.
     #[cfg(feature = "diagnostics")]
-    fn scripted() -> Vec<u8> {
+    fn scripted() -> (Vec<u8>, bool) {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
             let keys = list.split(',').filter_map(|entry| {
@@ -1768,10 +1785,11 @@ mod host {
         });
         let (start, keys) = &*SCRIPT;
         let now = start.elapsed();
-        keys.iter()
+        let down = keys.iter()
             .filter(|&&(from, to, _)| (from..to).contains(&now))
             .map(|&(_, _, vk)| vk)
-            .collect()
+            .collect();
+        (down, keys.iter().any(|&(from, to, _)| from < to && now < to))
     }
 
     /// The foreground window if it belongs to our process.

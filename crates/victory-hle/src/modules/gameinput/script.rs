@@ -526,6 +526,8 @@ pub(super) struct Driver {
     advance: Option<AutoAdvance>,
     recorder: Option<Recorder>,
     stopped: bool,
+    /// Live camera motion would bypass the input delivered by this poll.
+    pub(super) driving: bool,
 }
 
 impl Driver {
@@ -536,14 +538,10 @@ impl Driver {
         advance: Option<AutoAdvance>,
         recorder: Option<Recorder>,
     ) -> Driver {
-        Driver { signals, clock: PhaseClock::new(world_draws), phase: None, playback, advance, recorder, stopped: false }
-    }
-
-    /// Playback keeps applying its last state until F12, including after
-    /// the final line. A recorder alone leaves live map input available.
-    #[cfg(windows)]
-    pub(super) fn playing(&self) -> bool {
-        !self.stopped && !self.playback.is_empty()
+        Driver {
+            signals, clock: PhaseClock::new(world_draws), phase: None, playback,
+            advance, recorder, stopped: false, driving: false,
+        }
     }
 
     /// The pad the title is given, from `real` (host pads and the keyboard's
@@ -575,13 +573,19 @@ impl Driver {
             self.stopped = true;
             tracing::info!("input: scripted input stopped (F12); the pad is yours");
         }
+        // Recordings contain pad state only. Camera deltas would be lost.
+        self.driving = self.recorder.as_ref().is_some_and(|r| !r.failed);
         let mut pad = real;
         if let Some((phase, ms)) = now
             && !self.stopped
             && !captured
         {
             for p in &mut self.playback {
-                pad = merged(pad, p.timeline.at(phase, ms));
+                let sample = p.timeline.at(phase, ms);
+                // A recording may end with a held input. The merge continues
+                // delivering that state even after the last timestamp.
+                self.driving |= !p.timeline.done(phase, ms) || sample != PadState::default();
+                pad = merged(pad, sample);
                 if !p.done && p.timeline.done(phase, ms) {
                     p.done = true;
                     tracing::info!(what = p.what, phase = phase.name(), ms, "input: played to its last line");
@@ -590,6 +594,7 @@ impl Driver {
             if phase == Phase::Menu
                 && let Some(advance) = &self.advance
             {
+                self.driving = true;
                 pad = merged(pad, advance.at(ms));
             }
         }
@@ -684,6 +689,30 @@ mod tests {
 
     fn pad(buttons: u32) -> PadState {
         PadState { buttons, ..Default::default() }
+    }
+
+    #[test]
+    fn final_held_state_keeps_map_input_suppressed_until_stop() {
+        let held = PadState { buttons: A, ..Default::default() };
+        for final_pad in [held, PadState::default()] {
+            let lines = vec![(0, held), (5, final_pad)];
+            let timeline = Timeline { menu: lines.clone(), play: lines };
+            let mut ms = 0;
+            let signals = Box::new(move || {
+                let s = Signals { ms, presents: 1, drawn: 0, dropped: 0 };
+                ms += 10;
+                s
+            });
+            let mut driver = Driver::new(signals, 1000, vec![Playback::new("test", timeline)], None, None);
+            driver.clock.start_play(0);
+            assert_eq!(driver.step(PadState::default(), &[], false), held);
+            assert!(driver.driving);
+            assert_eq!(driver.step(PadState::default(), &[], false), final_pad);
+            assert_eq!(driver.driving, final_pad == held);
+            let stop = KeyState { virtual_key: STOP_KEY, ..Default::default() };
+            assert_eq!(driver.step(PadState::default(), &[stop], false), PadState::default());
+            assert!(!driver.driving);
+        }
     }
 
     #[test]

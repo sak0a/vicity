@@ -510,34 +510,59 @@ mod host {
         started: AtomicBool,
     }
 
-    static MAP_PAD: Mutex<std::sync::Weak<Pad>> = Mutex::new(std::sync::Weak::new());
+    #[derive(Default)]
+    struct MapPad {
+        selected: std::sync::Weak<Pad>,
+        captured: bool,
+    }
+
+    impl MapPad {
+        fn select_map_pad(&mut self, pad: Option<&Arc<Pad>>) {
+            if let Some(pad) = pad {
+                let mut touch = super::super::lock(&pad.touch);
+                touch.suppress();
+                touch.set_captured(self.captured);
+            }
+            self.selected = pad.map(Arc::downgrade).unwrap_or_default();
+        }
+
+        fn capture(&mut self, captured: bool) {
+            self.captured = captured;
+            if let Some(pad) = self.selected.upgrade() {
+                super::super::lock(&pad.touch).set_captured(captured);
+            }
+        }
+
+        fn map_motion(&self, continuous: bool) -> [f32; 3] {
+            let Some(pad) = self.selected.upgrade() else { return [0.; 3] };
+            let mut tracker = super::super::lock(&pad.touch);
+            if !continuous || !pad.connected.load(Ordering::Acquire) {
+                tracker.suppress();
+            }
+            tracker.take()
+        }
+    }
+
+    static MAP_PAD: std::sync::LazyLock<Mutex<MapPad>> = std::sync::LazyLock::new(Mutex::default);
 
     pub(in super::super) fn capture_map_touch(captured: bool) {
-        if let Some(pad) = super::super::lock(&MAP_PAD).upgrade() {
-            super::super::lock(&pad.touch).set_captured(captured);
-        }
+        super::super::lock(&MAP_PAD).capture(captured);
+    }
+
+    fn accepts_live_input() -> bool {
+        !super::super::overlay_captured() && super::super::host::focused()
     }
 
     /// Called only by the guarded world-map update on the title thread.
     pub fn map_motion(continuous: bool) -> [f32; 3] {
-        let Some(pad) = super::super::lock(&MAP_PAD).upgrade() else { return [0.; 3] };
-        let mut tracker = super::super::lock(&pad.touch);
-        if !continuous || !pad.connected.load(Ordering::Acquire)
-            || super::super::overlay_captured() || !super::super::host::focused() {
-            tracker.suppress();
-        }
-        tracker.take()
+        super::super::lock(&MAP_PAD).map_motion(continuous && accepts_live_input())
     }
 
     impl Pads {
         pub fn select_map_pad(&self, id: Option<u64>) {
-            if !victory_loader::map_touch::enabled() { return; }
+            if !victory_loader::map_touch::installed() { return; }
             let pads = super::super::lock(&self.pads);
-            let pad = pads.iter().find(|p| Some(p.id) == id);
-            if let Some(pad) = pad {
-                super::super::lock(&pad.touch).suppress();
-            }
-            *super::super::lock(&MAP_PAD) = pad.map(Arc::downgrade).unwrap_or_default();
+            super::super::lock(&MAP_PAD).select_map_pad(pads.iter().find(|p| Some(p.id) == id));
         }
 
         /// The connected pads' ids and states, oldest first; starts looking
@@ -772,8 +797,13 @@ mod host {
             if !ok || got == 0 {
                 break;
             }
-            if victory_loader::map_touch::enabled() && let Reader::Sony(sony, bt) = reader {
-                super::super::lock(&pad.touch).report(*sony, *bt, &report[..got as usize]);
+            if victory_loader::map_touch::installed() && let Reader::Sony(sony, bt) = reader {
+                let mut tracker = super::super::lock(&pad.touch);
+                if !accepts_live_input() {
+                    tracker.suppress();
+                } else {
+                    tracker.report(*sony, *bt, &report[..got as usize]);
+                }
             }
             if let Some(state) = reader.read(&mut report[..got as usize]) {
                 *super::super::lock(&pad.state) = Some(state);
@@ -782,6 +812,49 @@ mod host {
         pad.connected.store(false, Ordering::Release);
         super::super::lock(&pad.touch).suppress();
         tracing::info!("HID pad disconnected");
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn map_owner_discards_motion_across_selection_capture_and_camera_changes() {
+        let pad = Arc::new(Pad {
+            id: 1,
+            path: Vec::new(),
+            state: Mutex::new(None),
+            touch: Mutex::default(),
+            connected: AtomicBool::new(true),
+            output: None,
+            rumble: Mutex::default(),
+        });
+        let mut map = MapPad::default();
+        let drag = || {
+            let mut t = super::super::lock(&pad.touch);
+            let mut r = [0; 64];
+            r[0] = 1;
+            r[33] = 128;
+            r[37] = 128;
+            t.report(Sony::DualSense, false, &r);
+            r[33] = 1;
+            t.report(Sony::DualSense, false, &r);
+            r[34] = 80;
+            t.report(Sony::DualSense, false, &r);
+        };
+        drag();
+        map.select_map_pad(Some(&pad));
+        assert_eq!(map.map_motion(true), [0.; 3]);
+        drag();
+        assert!(map.map_motion(true)[0] > 0.);
+        drag();
+        assert_eq!(map.map_motion(false), [0.; 3]);
+        map.select_map_pad(None);
+        map.capture(true);
+        map.select_map_pad(Some(&pad));
+        drag();
+        assert_eq!(map.map_motion(true), [0.; 3]);
+        map.capture(false);
+        drag();
+        pad.connected.store(false, Ordering::Release);
+        assert_eq!(map.map_motion(true), [0.; 3]);
     }
 
     /// The device paths of every present HID interface, NUL-terminated.

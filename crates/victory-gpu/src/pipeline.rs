@@ -901,7 +901,7 @@ mod tests {
             let (size, _) = subobject(kind as u32).unwrap();
             for remaining in [8, size - 1] {
                 let desc = StreamDesc { stream: words.as_ptr().cast(), size: 8 + remaining };
-                let mut out: This = std::ptr::dangling::<std::ffi::c_void>();
+                let mut out: This = std::ptr::dangling();
                 assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out), E_INVALIDARG);
                 assert!(out.is_null());
             }

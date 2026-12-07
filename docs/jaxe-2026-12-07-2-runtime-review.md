@@ -26,14 +26,23 @@ resources in `Held`. When `draw::State::let_go_held` cleared that table,
 reference alive. It also returned early if the bulk null-descriptor allocation
 failed, even though its caller proceeded to release the slots and retire the list's resources.
 
-Draft #26 retires the old slot references after writing nulls to both descriptor
-ranges and before returning them to the allocator. Individual null writes cover
-bulk allocation failure. The change touches only ranges already selected for
-nulling. Other slots, active lists and title descriptors keep their owners.
-Shader output, cache keys, formats and settings are unaffected. Savings depend
-on slot reuse and other references. Attribution to a particular resize symptom
-requires Windows evidence. Feature branch `sak0a:gpu/retire-nulled-slot-resources`,
-head `8c48f520740c9a932d1c92ea6c47b29460627c2a`. [Draft PR #26](https://github.com/saka-at/vicity/pull/26)
+Draft #26 records the title heap's address and creation generation when a root
+SRV, root UAV or fresh table takes dynamic slots. Deferred cleanup can outlive
+the title heap even after the original flight lands. Both the null batch and
+the release batch independently match the issuing generation under the shader
+heap registry read lock. A replacement at the same address keeps its lease.
+For a matching range, cleanup writes the primary and populated raw twins,
+retires each slot-owned reference, then returns the slots. Individual null
+writes cover failure to allocate the bulk descriptor block.
+
+The list keeps its own references in `Held` through the null writes. Queued
+submissions, fences and the configured retirement lag still govern retirement.
+Other active lists and slots can hold additional references. Releasing this
+owner alone does not establish physical reclamation or resize savings.
+With zero burial lag and no outstanding submissions, retirement can release the
+last reference immediately. Slot diagnostics sample the atomic resource address
+as a number and can format it after cleanup without touching the COM object.
+Implementation head `54b5939ca846d223d1ca00b6f3bc6f4aae5092d6`. [Draft PR #26](https://github.com/saka-at/vicity/pull/26)
 
 ## Other runtime changes
 
@@ -48,14 +57,20 @@ head `8c48f520740c9a932d1c92ea6c47b29460627c2a`. [Draft PR #26](https://github.c
 
 ## Windows handoff
 
-The Mac review used source inspection and a diff check. Compile and run
-`nulling_a_dynamic_range_retires_only_its_slot_references` on a Windows machine
-with a working D3D12 device. The test returns early without a host. Check that
-its assertions actually run. Exercise list-owned tables after slot-owned raw
-views, including raw twins, and validate on the debug layer through list
-completion and reuse. Inspect the individual-null fallback under simulated
-descriptor-block allocation failure. On the RX 9070 XT, compare repeated
-render-size changes at identical settings and after fences drain. Record
-local budget, local and nonlocal usage, outstanding retirement and frame time.
-A reduction in slot ownership can precede physical heap release. There are no
-Windows, image-quality, residency or performance results in this review.
+Validation here consisted of static source inspection and Git diff checks.
+On Windows, compile with and without diagnostics. On a working D3D12 device
+run `nulling_a_dynamic_range_retires_only_its_slot_references`,
+`stale_cleanup_cannot_null_or_release_a_replacement_lease` and
+`individual_nulls_clear_a_populated_twin_and_its_last_owner`. Verify that the
+device and raw-twin capability gates reach the assertions. The reuse test
+pairs an old generation with a live replacement address deterministically.
+The twin test injects an absent bulk block, drops the caller's reference and
+resumes a sampled reader after cleanup. Run it in isolation with
+`VICTORY_BURY_LAG=0` and drained submissions to exercise immediate retirement.
+With the debug layer, exercise list completion, delayed cleanup, title heap
+recreation and slot reuse under ordinary retirement lag as well.
+
+On the RX 9070 XT, compare repeated render-size changes at identical settings
+after fences drain. Record local budget, local and nonlocal usage, outstanding
+retirement and frame time. Windows execution and performance measurements
+remain pending.

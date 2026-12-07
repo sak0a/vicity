@@ -723,7 +723,19 @@ impl Layout {
         if !linear {
             let mut first_linear = 0;
             let mut first_tiled = self.column(m, 0) as usize;
-            for x in 1..m.width {
+            // The spread table maps each column bit independently. While its
+            // low bits map to consecutive element-address bits, an aligned
+            // group of that many elements is contiguous on every row.
+            let columns = &self.pattern[0];
+            let mut group = 1u32;
+            while group < self.block[0] && columns[group as usize] == group * self.desc.element_bytes {
+                group *= 2;
+            }
+            // A tail can start inside a group. Probe its first boundary,
+            // then each complete group's boundary, including block edges.
+            let tail_x = m.tail.map_or(0, |tail| tail.x);
+            let boundary = group - tail_x % group;
+            for x in (boundary..m.width).step_by(group as usize) {
                 let offset = self.column(m, x) as usize;
                 let at = x as usize * n;
                 if offset != first_tiled + (at - first_linear) {
@@ -1099,6 +1111,27 @@ mod tests {
                         assert!(back[base + plane - 11..base + plane].iter().all(|&b| b == 0xcc));
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn short_final_groups_detile_across_a_block_edge() {
+        for n in [1, 2, 4, 8, 16] {
+            let mode = Swizzle::SW_4KB_D;
+            let block = Layout::new(&desc(1, 1, 1, n, mode)).unwrap().block[0];
+            for width in [block - 1, block, block + 1, block * 2 + 3] {
+                let layout = Layout::new(&desc(width, 1, 1, n, mode)).unwrap();
+                let mut tiled = vec![0; layout.size as usize];
+                let row: Vec<u8> = (0..width * n).map(|i| (i ^ (i >> 8)) as u8).collect();
+                for x in 0..width {
+                    let at = layout.offset(0, x, 0, 0).unwrap() as usize;
+                    let linear = (x * n) as usize;
+                    tiled[at..][..n as usize].copy_from_slice(&row[linear..][..n as usize]);
+                }
+                let mut back = vec![0; row.len()];
+                layout.detile(&tiled, 0, 0, &mut back, row.len(), 0).unwrap();
+                assert_eq!(back, row, "{n} bytes per element, width {width}");
             }
         }
     }

@@ -101,3 +101,58 @@ Keep game-derived logs, captures, shader output and screenshots outside the
 repository per [asset-policy.md](asset-policy.md). Integrate only independently
 validated commits; experimental defaults remain off. Address cross-feature merge
 conflicts as integration work and recheck affected settings/input/render paths.
+
+
+## Larp AMD and Jaxe follow-up batch
+
+Reviewed the [Larp AMD release](https://github.com/iceboerg00/larp-amd/releases/tag/v2026.12.06-amd-4.5.1),
+its open PRs, and [Jaxe's release](https://git.gtahub.st/MrEikka/jaxe/releases/tag/v2026.12.07.1)
+at source commit `a89edfb947d093e6ebf7dc9b0924e2fd537136f1`.
+The following independent drafts target the same `rt-30fps` baseline above.
+Astra 6.2 Medium independently reviewed all nine exact heads; confirmed blocking
+findings in #14, #18 and #23 were fixed and independently re-reviewed.
+There are no remaining confirmed blocking static findings at these heads.
+**No compilation, test execution, Windows/game/GPU validation or performance
+measurement was performed. No candidate has been merged.**
+
+| Draft | Change | Final statically reviewed head |
+|---|---|---|
+| [#13](https://github.com/saka-at/vicity/pull/13) | VOP3 CMPX destination decoding | `3a4032a8b9f06cabb9bf8239eec610beca51a5c9` |
+| [#14](https://github.com/saka-at/vicity/pull/14) | Operandless PIPEFLUSH/CLREXCP boundaries; preserve extended NOPs | `954bcc6b0b55bd885865207d90f13b51ae60d16e` |
+| [#15](https://github.com/saka-at/vicity/pull/15) | Accumulate descriptor leaves in one traversal vector | `c982e3476540d5470f7e3c09cd5a367997d19d5f` |
+| [#16](https://github.com/saka-at/vicity/pull/16) | Parse and preserve controls-file UTF-8 BOM | `bf1b720e946b0a27f27a1280f784e6fc3cd2fb3c` |
+| [#17](https://github.com/saka-at/vicity/pull/17) | Refuse controls edits after a failed existing-file read | `44173a0d31541dac5a1c625d03a26a154ba73a91` |
+| [#18](https://github.com/saka-at/vicity/pull/18) | Keep valid saved game selection, resolve relative paths absolutely | `33402e902cde587ac02b7d0db9596c69754e0c2d` |
+| [#19](https://github.com/saka-at/vicity/pull/19) | Compact submission write ranges in place | `7a3917cae85038a7c3d2caffb8fd1080dd49e5c6` |
+| [#20](https://github.com/saka-at/vicity/pull/20) | Skip proven contiguous columns in tile/detile planning | `b1432d55b141e66f77b0dc09073cc187930704e3` |
+| [#23](https://github.com/saka-at/vicity/pull/23) | Reject empty/truncated pipeline streams before reading headers/payloads | `f9010a4d07325a89ad953e1050a7c53e22e557c2` |
+
+Detailed source evidence, skipped candidates and focused Windows commands are in
+[AMD findings #21](https://github.com/saka-at/vicity/pull/21),
+[UX findings #22](https://github.com/saka-at/vicity/pull/22), and
+[Jaxe findings #24](https://github.com/saka-at/vicity/pull/24).
+Those research documents describe the initial candidates; the final heads and
+scope above supersede earlier descriptions of #14 and #18. #24 was updated after
+the pipeline-header fix.
+
+Windows validation should prioritize decoder boundary tests and corpus comparisons,
+BOM/sharing-denied controls edits, saved paths across startup directories, range
+union equivalence, tile/detile output equivalence across formats and mip layouts,
+and valid/invalid pipeline creation under default and diagnostics builds.
+Measure CPU and frame-time changes only after correctness checks pass.
+
+Combining #13 (standalone epoch 14) and #14 (standalone epoch 16) requires a fresh
+translator epoch of at least 17, above any intervening integrated candidate.
+A title-authored one-word NOP with hash bits resembling an extension remains an
+inherited ambiguity; #14 preserves the base NOP rule instead of inventing a
+discriminator. #13 corrects destination metadata; downstream IR already selected
+EXEC by mnemonic, so a rendering or DXIL change is not established.
+
+The 16 GB alias-sharing release claim did not match the pinned Jaxe source,
+which still gates automatic sharing on a budget below 10 GiB. Age-based view
+eviction and range-indexed buffer updates were deferred pending proof that
+Vicity's descriptor lifetimes and periodic release/copy discovery remain sound.
+RX 9070 XT shader crash workarounds also remain investigations rather than
+blind ports of another fork's descriptor assumptions. Existing Vicity features
+and earlier drafts cover several advertised upscaler, controller and overlay
+features; these nine additions avoid duplicating them.

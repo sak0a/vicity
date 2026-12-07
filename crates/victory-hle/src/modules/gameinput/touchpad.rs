@@ -11,6 +11,7 @@ enum Contact {
 #[derive(Default)]
 pub(super) struct Tracker {
     anchor: Option<Contact>,
+    engaged: bool,
     blocked: bool,
     captured: bool,
     motion: [f32; 3],
@@ -19,6 +20,7 @@ pub(super) struct Tracker {
 impl Tracker {
     pub(super) fn suppress(&mut self) {
         self.anchor = None;
+        self.engaged = false;
         self.blocked = true;
         self.motion = [0.; 3];
     }
@@ -42,10 +44,18 @@ impl Tracker {
             (Sony::DualSense, false, Some(1)) if r.len() >= 64 => (33, 1, 10, 1080),
             (Sony::DualSense, true, Some(0x31)) if r.len() >= 78 => (34, 1, 11, 1080),
             (Sony::DualShock4, false, Some(1)) if r.len() >= 43 && r[33] <= 3 => {
-                (35, r[33], 7, 943)
+                (35, r[33], 7, 942)
             }
             (Sony::DualShock4, true, Some(0x11)) if r.len() >= 45 && r[35] <= 4 => {
-                (37, r[35], 9, 943)
+                (37, r[35], 9, 942)
+            }
+            // Basic Bluetooth mode can be padded to the descriptor length.
+            // Its button bytes include click, but it has no contact sample.
+            (_, true, Some(1)) if r.len() >= 10 => {
+                if r[7] & 2 != 0 {
+                    self.suppress();
+                }
+                return;
             }
             _ => return,
         };
@@ -56,9 +66,7 @@ impl Tracker {
             self.suppress();
             return;
         }
-        if frames == 0 {
-            self.lift();
-        }
+        // DS4 count is the number of new samples, including zero.
         for i in 0..usize::from(frames) {
             let at = points + 9 * i;
             let point = |p: &[u8]| {
@@ -96,19 +104,26 @@ impl Tracker {
             match (self.anchor, contact) {
                 (Some(Contact::Finger(i, x, y)), Contact::Finger(j, s, t)) if i == j => {
                     let (dx, dy) = (s - x, t - y);
-                    if dx.hypot(dy) < 20. {
+                    if !self.engaged && dx.hypot(dy) < 20. {
                         continue;
                     }
+                    self.engaged = true;
+                    // Full-width and full-height swipes span equal map distances.
                     self.motion[0] += dx / 1920.;
                     self.motion[1] += dy / f32::from(height);
                 }
                 (Some(Contact::Pair(ids, a)), Contact::Pair(next, b)) if ids == next => {
-                    if (b - a).abs() < 45. {
+                    if !self.engaged && (b - a).abs() < 45. {
                         continue;
                     }
+                    self.engaged = true;
                     self.motion[2] += (b - a) / 1920.;
                 }
-                _ => {}
+                (Some(Contact::Pair(..)), Contact::Finger(..)) => {
+                    self.blocked = true;
+                    continue;
+                }
+                _ => self.engaged = false,
             }
             self.anchor = Some(contact);
         }
@@ -117,6 +132,7 @@ impl Tracker {
     fn lift(&mut self) {
         self.blocked = false;
         self.anchor = None;
+        self.engaged = false;
     }
 }
 
@@ -155,13 +171,103 @@ mod tests {
             assert_eq!(step(contact(1, 600, 300), UP), [0.; 3]);
             assert_eq!(step(contact(1, 610, 300), UP), [0.; 3]);
             assert!(step(UP, contact(1, 700, 400))[0] > 0.);
+            assert!(step(UP, contact(1, 701, 400))[0] > 0.);
             assert_eq!(step(contact(2, 1200, 400), UP), [0.; 3]);
             assert_eq!(step(contact(1, 700, 400), contact(2, 1200, 400)), [0.; 3]);
             assert!(step(contact(2, 1400, 400), contact(1, 700, 400))[2] > 0.);
             assert!(step(contact(2, 1050, 400), contact(1, 700, 400))[2] < 0.);
+            assert!(step(contact(2, 1051, 400), contact(1, 700, 400))[2] > 0.);
+            assert_eq!(step(contact(2, 1051, 400), UP), [0.; 3]);
+            assert_eq!(step(contact(2, 1151, 400), UP), [0.; 3]);
             assert_eq!(step(UP, UP), [0.; 3]);
             assert_eq!(step(contact(1, 50, 50), UP), [0.; 3]);
         }
+    }
+
+    #[test]
+    fn click_cancels_drag_and_preserves_view_on_each_transport() {
+        for (sony, bt, id, at, click) in [
+            (Sony::DualShock4, false, 1, 35, 7),
+            (Sony::DualShock4, true, 0x11, 37, 9),
+            (Sony::DualSense, false, 1, 33, 10),
+            (Sony::DualSense, true, 0x31, 34, 11),
+        ] {
+            let mut r = vec![0; if bt { 78 } else { 64 }];
+            r[0] = id;
+            if sony == Sony::DualShock4 {
+                r[at - 2] = 1;
+            }
+            let mut t = Tracker::default();
+            r[at + 4..at + 8].copy_from_slice(&UP);
+            for x in [80, 160] {
+                r[at..at + 4].copy_from_slice(&contact(3, x, 20));
+                t.report(sony, bt, &r);
+            }
+            r[click] = 2;
+            t.report(sony, bt, &r);
+            assert_eq!(t.take(), [0.; 3]);
+            assert_ne!(
+                super::super::hid::sony_report(sony, bt, &r)
+                    .unwrap()
+                    .buttons
+                    & super::super::VIEW,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn basic_bluetooth_report_has_buttons_but_no_contacts_even_when_padded() {
+        for sony in [Sony::DualSense, Sony::DualShock4] {
+            for len in [10, 78] {
+                let mut r = vec![0; len];
+                r[0] = 1;
+                r[7] = 2;
+                assert_ne!(
+                    super::super::hid::sony_report(sony, true, &r)
+                        .unwrap()
+                        .buttons
+                        & super::super::VIEW,
+                    0
+                );
+                let mut tracker = Tracker::default();
+                r[7] = 0;
+                tracker.report(sony, true, &r);
+                if len == 78 {
+                    r[33] = 1;
+                    r[34] = 100;
+                    r[37] = 128;
+                }
+                tracker.report(sony, true, &r);
+                assert!(tracker.anchor.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_ds4_samples_cannot_move_the_map() {
+        let mut t = Tracker::default();
+        let mut r = [0; 78];
+        r[0] = 1;
+        r[33] = 1;
+        r[39..43].copy_from_slice(&UP);
+        for (id, x, y) in [(1, 80, 20), (1, 1920, 20), (1, 100, 20)] {
+            r[35..39].copy_from_slice(&contact(id, x, y));
+            t.report(Sony::DualShock4, false, &r);
+        }
+        assert_eq!(t.take(), [0.; 3]);
+        r[35..39].copy_from_slice(&UP);
+        t.report(Sony::DualShock4, false, &r);
+        r[35..39].copy_from_slice(&contact(1, 200, 200));
+        r[33] = 4;
+        t.report(Sony::DualShock4, false, &r);
+        assert!(t.anchor.is_none());
+        assert!(!t.blocked);
+        r[33] = 1;
+        r[35..39].copy_from_slice(&contact(7, 100, 100));
+        r[39..43].copy_from_slice(&contact(7, 200, 100));
+        t.report(Sony::DualShock4, false, &r);
+        assert!(t.blocked);
     }
 
     #[test]
@@ -208,7 +314,7 @@ mod tests {
         tracker.report(Sony::DualShock4, false, &r);
         assert_eq!(tracker.take(), [0.; 3]);
         assert_ne!(
-            super::super::hid::sony_report(Sony::DualShock4, &r)
+            super::super::hid::sony_report(Sony::DualShock4, false, &r)
                 .unwrap()
                 .buttons
                 & super::super::VIEW,
@@ -229,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn touchpad_ds4_zero_count_lifts_and_short_bt_cannot_pan() {
+    fn touchpad_ds4_zero_count_preserves_contact_and_click_suppression() {
         for (bt, id, at) in [(false, 1, 33usize), (true, 0x11, 35)] {
             let mut t = Tracker::default();
             let mut r = [0; 78];
@@ -243,8 +349,14 @@ mod tests {
             r[at] = 1;
             r[at + 2..at + 6].copy_from_slice(&contact(5, 1600, 400));
             t.report(Sony::DualShock4, bt, &r);
-            assert_eq!(t.take(), [0.; 3]);
-            t.report(Sony::DualShock4, true, &[1; 10]);
+            assert!(t.take()[0] > 0.);
+            t.suppress();
+            r[at] = 0;
+            t.report(Sony::DualShock4, bt, &r);
+            r[at] = 1;
+            t.report(Sony::DualShock4, bt, &r);
+            r[at + 2..at + 6].copy_from_slice(&contact(5, 400, 400));
+            t.report(Sony::DualShock4, bt, &r);
             assert_eq!(t.take(), [0.; 3]);
         }
     }

@@ -143,6 +143,8 @@ pub(super) struct Choices {
     /// Skip only the game's 4K startup intro movie (leaves in-game cutscenes intact).
     pub skip_intro: bool,
     pub first_person: bool,
+    pub foot_fov: usize,
+    pub vehicle_fov: usize,
     /// The PS5 build's pad effects ([`PADS`]): 0 = off, 1 = DualSense
     /// (`VICTORY_DUALSENSE`), 2 = DualShock 4 light bar (`VICTORY_DUALSHOCK`).
     pub pad: u8,
@@ -213,11 +215,11 @@ pub(super) const SCRIPT_THREADS: usize = 5;
 /// The keys of the launcher's own file and of the menu's it shares, which
 /// a preset may name too (with `name`, `note` and the short forms `cap` and
 /// `ray_tracing`).
-pub(super) const KEYS: [&str; 34] = [
+pub(super) const KEYS: [&str; 36] = [
     "exe", "victory", "framegen_3", "series_s", "borderless", "rt", "hw_rt_blas_mb", "adapter", "fast", "stream",
     "soft", "gpu_opt", "inplace", "threads", "log", "skip_intro", "pad", "stats", "prepare", "record", "rec_dir",
     "coordination_dir", "display_check", "output", "extra", "fsr_profile", "fsr_version", "fsr_framegen",
-    "first_person", "frame_interval_ms", "name", "note", "cap", "ray_tracing",
+    "first_person", "foot_fov", "vehicle_fov", "frame_interval_ms", "name", "note", "cap", "ray_tracing",
 ];
 
 /// Logical CPU count used to auto-scale worker threads.
@@ -267,6 +269,8 @@ impl Default for Choices {
             log: true,
             skip_intro: false,
             first_person: false,
+            foot_fov: 0,
+            vehicle_fov: 0,
             pad: 0,
             stats: 0,
             prepare: 0,
@@ -322,6 +326,8 @@ impl Choices {
         let on = |key: &str, unset: bool| own.get(key).map_or(unset, |v| v == "1");
         let text = |key: &str| own.get(key).cloned().unwrap_or_default();
         c.first_person = menu.get("first_person").is_some_and(|v| v == "1");
+        c.foot_fov = victory_core::camera::index(victory_core::camera::FOOT, menu.get("foot_fov").map(String::as_str));
+        c.vehicle_fov = victory_core::camera::index(victory_core::camera::VEHICLE, menu.get("vehicle_fov").map(String::as_str));
         c.exe = text("exe");
         c.victory = text("victory");
         c.extra = text("extra");
@@ -426,6 +432,8 @@ impl Choices {
         text = with_line(&text, "fsr_version", if self.fsr4 { "4" } else { "3" });
         text = with_line(&text, "fsr_framegen", if self.framegen { "1" } else { "0" });
         text = with_line(&text, "first_person", if self.first_person { "1" } else { "0" });
+        text = with_line(&text, "foot_fov", victory_core::camera::FOOT[self.foot_fov]);
+        text = with_line(&text, "vehicle_fov", victory_core::camera::VEHICLE[self.vehicle_fov]);
         with_line(&text, "frame_interval_ms", &self.cap)
     }
 
@@ -513,6 +521,8 @@ impl Choices {
         if self.framegen_3 {
             set("VICTORY_FRAMEGEN_VERSION", "3");
         }
+        set("VICTORY_FOOT_FOV", victory_core::camera::FOOT[self.foot_fov]);
+        set("VICTORY_VEHICLE_FOV", victory_core::camera::VEHICLE[self.vehicle_fov]);
         set("VICTORY_FIRST_PERSON", if self.first_person { "1" } else { "0" });
         set("VICTORY_FRAME_INTERVAL_MS", &self.cap);
         out.extend(extra(&self.extra));
@@ -610,6 +620,8 @@ mod tests {
             log: false,
             skip_intro: true,
             first_person: true,
+            foot_fov: 2,
+            vehicle_fov: 5,
             pad: 2,
             stats: 1,
             prepare: 1,

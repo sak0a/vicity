@@ -113,6 +113,8 @@ static CAMERA: AtomicU8 = AtomicU8::new(0);
 
 /// Called before title execution and before publishing the installed selector.
 pub fn preload_camera() {
+    fov_choice(false);
+    fov_choice(true);
     let choice = std::env::var("VICTORY_FIRST_PERSON").ok().or_else(|| saved("first_person"));
     CAMERA.store(u8::from(choice.as_deref() == Some("1")), Relaxed);
 }
@@ -156,6 +158,23 @@ fn reserves_f2_only_for_a_working_overlay_camera() {
     assert!(!reserve_camera_key(true, CAMERA_ON));
     assert!(!reserve_camera_key(false, CAMERA_INSTALLED));
     assert!(reserve_camera_key(true, CAMERA_INSTALLED));
+}
+
+/// Current FOV choice as a slot in the shared list. Only the overlay changes it during play.
+fn fov_choice(vehicle: bool) -> (&'static AtomicU8, &'static [&'static str], &'static str) {
+    use victory_core::camera::{FOOT, VEHICLE, index};
+    static FOOT_SLOT: OnceLock<AtomicU8> = OnceLock::new();
+    static VEH_SLOT: OnceLock<AtomicU8> = OnceLock::new();
+    let (slot, values, key, env) = if vehicle {
+        (&VEH_SLOT, VEHICLE, "vehicle_fov", "VICTORY_VEHICLE_FOV")
+    } else {
+        (&FOOT_SLOT, FOOT, "foot_fov", "VICTORY_FOOT_FOV")
+    };
+    let slot = slot.get_or_init(|| {
+        let value = std::env::var(env).ok().or_else(|| saved(key));
+        AtomicU8::new(index(values, value.as_deref()) as u8)
+    });
+    (slot, values, key)
 }
 
 /// What the HUD in the upper left corner shows; F3 goes through them in

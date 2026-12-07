@@ -189,6 +189,8 @@ enum What {
     // Game & Tools tab
     Browse,
     Prepare,
+    FootFov,
+    VehicleFov,
     FirstPerson,
     SkipIntro,
     Record,
@@ -405,7 +407,7 @@ const fn bind_row(i: usize) -> Widget {
     Widget { what: What::Bind(i as u8), scope: Scope::Tab(Tab::Controls), kind: Kind::Bind, label: CONTROL_ROWS[i].action, help, at: [x, y, 336, 32] }
 }
 
-const WIDGETS: [Widget; 101] = [
+const WIDGETS: [Widget; 103] = [
     // --- Global top bar ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "Play", help: "The preset, what will run, the checks before a start and the last run.", at: [214, 12, 84, 28] },
     Widget { what: What::TabPicture, scope: Scope::Global, kind: Kind::Tab, label: "Picture", help: "Upscaling, frame generation, frame cap, ray tracing and display.", at: [300, 12, 100, 28] },
@@ -486,13 +488,15 @@ const WIDGETS: [Widget; 101] = [
     row(What::Prepare, Tab::Tools, Kind::Step, "Before each start", 176, "Warms the pipelines earlier runs drew with (seconds when nothing is new; the driver keeps a cache per kind of session, and a cold one drops draws for minutes), or translates shaders first. With the runtime build and the settings of the run."),
     row(What::SkipIntro, Tab::Tools, Kind::Switch, "Skip starting intro", 216, "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally."),
     row(What::Record, Tab::Tools, Kind::Switch, "Record inputs", 256, "Writes everything the pad, keyboard and mouse give the game to drive-<time>.txt in the recordings folder (Advanced), so the same route can be played back for measurements."),
-    button(What::Shaders, Scope::Tab(Tab::Tools), "Translate", [42, 336, 204, 36], "Translates the game's shaders ahead of time, with the runtime build. Once after each update; may take a while."),
-    button(What::Warm, Scope::Tab(Tab::Tools), "Warm used", [260, 336, 204, 36], "Compiles what you have met so far, with the runtime build and these settings, so it does not stutter next time."),
-    button(What::WarmAll, Scope::Tab(Tab::Tools), "Warm all", [478, 336, 204, 36], "Compiles everything ever recorded. Long the first time; goes on where it was stopped."),
-    button(What::ToolsLogs, Scope::Tab(Tab::Tools), "Open logs", [42, 422, 204, 36], "Opens the folder where run logs and launcher output are kept."),
-    button(What::OpenRec, Scope::Tab(Tab::Tools), "Open recordings", [260, 422, 204, 36], "Opens the folder input recordings go to."),
-    button(What::OpenPresets, Scope::Tab(Tab::Tools), "Open presets", [478, 422, 204, 36], "Opens the presets folder (%LOCALAPPDATA%\\revictory\\presets): one key=value text file a preset."),
-    row(What::FirstPerson, Tab::Tools, Kind::Switch, "First-person camera", 490, "Use the native first-person camera on build 1.0.2.1. F2 toggles it during play."),
+    row(What::FirstPerson, Tab::Tools, Kind::Switch, "First-person camera", 296, "Use the native first-person camera on build 1.0.2.1. F2 toggles it during play."),
+    row(What::FootFov, Tab::Tools, Kind::Step, "On-foot FOV", 336, "Stored for presets. Runtime FOV adjustment is unavailable in this draft."),
+    row(What::VehicleFov, Tab::Tools, Kind::Step, "Vehicle FOV", 376, "Stored for presets. Runtime FOV adjustment is unavailable in this draft."),
+    button(What::Shaders, Scope::Tab(Tab::Tools), "Translate", [42, 448, 204, 36], "Translates the game's shaders ahead of time, with the runtime build. Once after each update; may take a while."),
+    button(What::Warm, Scope::Tab(Tab::Tools), "Warm used", [260, 448, 204, 36], "Compiles what you have met so far, with the runtime build and these settings, so it does not stutter next time."),
+    button(What::WarmAll, Scope::Tab(Tab::Tools), "Warm all", [478, 448, 204, 36], "Compiles everything ever recorded. Long the first time; goes on where it was stopped."),
+    button(What::ToolsLogs, Scope::Tab(Tab::Tools), "Open logs", [42, 518, 204, 36], "Opens the folder where run logs and launcher output are kept."),
+    button(What::OpenRec, Scope::Tab(Tab::Tools), "Open recordings", [260, 518, 204, 36], "Opens the folder input recordings go to."),
+    button(What::OpenPresets, Scope::Tab(Tab::Tools), "Open presets", [478, 518, 204, 36], "Opens the presets folder (%LOCALAPPDATA%\\revictory\\presets): one key=value text file a preset."),
     // --- Advanced tab ---
     adv_row(What::Fast, Kind::Switch, "Fast renderer", 96, "The renderer settings measured to save time. Recommended."),
     adv_row(What::Stream, Kind::Switch, "Larger streaming limits", 136, "The game's streaming limits raised from the console's. Recommended."),
@@ -764,6 +768,8 @@ fn focusable(kind: Kind) -> bool {
 fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
     let fixed = |names: &[&str], at: usize| (names.iter().map(|n| (*n).to_owned()).collect(), at);
     match what {
+        What::FootFov => fixed(victory_core::camera::FOOT, c.foot_fov),
+        What::VehicleFov => fixed(victory_core::camera::VEHICLE, c.vehicle_fov),
         What::Fsr => fixed(&PROFILES.map(|(_, name)| name), c.fsr),
         What::FsrVersion => fixed(&["FSR 4", "FSR 3.1"], usize::from(!c.fsr4)),
         What::FramegenVersion => fixed(&["FSR 4", "FSR 3.1"], usize::from(c.framegen_3)),
@@ -809,6 +815,8 @@ fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
 
 fn choose(what: What, at: usize, c: &mut Choices) {
     match what {
+        What::FootFov => c.foot_fov = at.min(victory_core::camera::FOOT.len() - 1),
+        What::VehicleFov => c.vehicle_fov = at.min(victory_core::camera::VEHICLE.len() - 1),
         What::Fsr => c.fsr = at.min(PROFILES.len() - 1),
         What::FsrVersion => c.fsr4 = at == 0,
         What::FramegenVersion => c.framegen_3 = at == 1,
@@ -1952,11 +1960,10 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
         Tab::Tools => {
             heading(c, "GAME EXECUTABLE", 42, 70, 640);
             heading(c, "BEFORE AND DURING PLAY", 42, 150, 640);
-            heading(c, "SHADERS & PIPELINE CACHE", 42, 310, 260);
+            heading(c, "SHADERS & PIPELINE CACHE", 42, 422, 260);
             let (summary, scol) = cache_summary(s.cache);
-            c.text(&summary, [306, 310, 376, 22], 12, 600, scol, LINE | DT_RIGHT);
-            heading(c, "CAMERA", 42, 464, 640);
-            heading(c, "FOLDERS", 42, 396, 640);
+            c.text(&summary, [306, 422, 376, 22], 12, 600, scol, LINE | DT_RIGHT);
+            heading(c, "FOLDERS", 42, 492, 640);
         }
         Tab::Advanced => {
             heading(c, "RENDERER & STREAMING", 42, 70, 520);
@@ -4236,6 +4243,17 @@ mod tests {
         c.cap = "20.000".into();
         assert_eq!(values(What::Cap, &c).0.last().unwrap(), "50 fps");
         assert_eq!(values(What::Cap, &Choices { cap: "25".into(), ..Choices::default() }).1, 1);
+    }
+
+    #[test]
+    fn preset_fov_overrides_both_own_angles() {
+        let own = Choices { foot_fov: 4, vehicle_fov: 5, ..Choices::default() };
+        for (text, foot, vehicle) in [("", "title", "follow"), ("foot_fov=105\nvehicle_fov=title", "105", "title")] {
+            let preset = presets::parse(text, Path::new("camera.txt"));
+            let child = with_game(&preset, &own).settings(false);
+            assert_eq!(child["VICTORY_FOOT_FOV"], foot);
+            assert_eq!(child["VICTORY_VEHICLE_FOV"], vehicle);
+        }
     }
 
     #[test]

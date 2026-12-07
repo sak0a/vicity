@@ -6,6 +6,7 @@
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`last_words`]: what ends the process written down without allocating.
 
+pub mod camera;
 pub mod config;
 pub mod last_words;
 pub mod logging;

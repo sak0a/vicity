@@ -99,15 +99,25 @@ pub enum Source {
 impl Source {
     /// The sources this one picks from (itself unless a phi).
     pub fn leaves(&self) -> Vec<&Source> {
-        match self {
-            Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
-                args.iter().flat_map(Source::leaves).collect()
+        fn collect<'a>(source: &'a Source, leaves: &mut Vec<&'a Source>) {
+            match source {
+                Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+                    for arg in args {
+                        collect(arg, leaves);
+                    }
+                }
+                Source::LanePhi { args, .. } => {
+                    for arg in args.iter().flatten() {
+                        collect(arg, leaves);
+                    }
+                }
+                leaf => leaves.push(leaf),
             }
-            Source::LanePhi { args, .. } => {
-                args.iter().flatten().flat_map(Source::leaves).collect()
-            }
-            s => vec![s],
         }
+
+        let mut leaves = Vec::new();
+        collect(self, &mut leaves);
+        leaves
     }
 }
 
@@ -2439,6 +2449,18 @@ pub(crate) mod tests {
     use crate::native::RootType::*;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn descriptor_leaves_preserve_predecessor_order_and_duplicates() {
+        let a = Source::Loaded { load: (0, 0), first: 2 };
+        let b = Source::Fetched { load: (1, 0), first: 0 };
+        let joined = Source::LanePhi {
+            block: 1,
+            args: vec![Some(b.clone()), None, Some(a.clone())],
+        };
+        let root = Source::Phi { block: 2, args: vec![a.clone(), joined] };
+        assert_eq!(root.leaves(), [&a, &b, &a]);
+    }
 
     fn track_words(words: &[u32], layout: &[RootParam], stage: HwStage) -> Resources {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();

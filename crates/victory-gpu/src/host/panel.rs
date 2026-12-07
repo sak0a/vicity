@@ -450,7 +450,7 @@ impl Panel {
         }
         let shown = overlay::menu_open()
             || overlay::hud() != overlay::Hud::Off
-            || self.startup.is_some()
+            || (self.startup.is_some() && crate::live::STARTUP_CARD.get())
             || overlay::prompts::style().is_some()
             || rec_mark().is_some();
         if !shown {
@@ -708,7 +708,9 @@ impl Panel {
         hud: overlay::Hud,
         startup: Option<Startup>,
         prompt_style: Option<overlay::prompts::Style>,
-    ) {
+    ) -> bool {
+        let layout_changed = self.drawn_for.0 != pixels_per_point || self.drawn_for.1 != size
+            || self.drawn_for.5 != prompt_style;
         let ctx = self.ctx.get_or_insert_with(|| {
             let ctx = egui::Context::default();
             ui::apply_style(&ctx);
@@ -741,6 +743,9 @@ impl Panel {
             }
             if let Some(style) = prompt_style {
                 ui::action_prompts(ctx, style);
+                if layout_changed {
+                    ctx.request_repaint();
+                }
             }
             match hud {
                 overlay::Hud::Panel => ui::hud(ctx, stats),
@@ -773,6 +778,7 @@ impl Panel {
             painter.free_textures(list, &output.textures_delta);
         }
         self.fresh = false;
+        output.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero())
     }
 
     /// Records the overlay onto `back`, a buffer of the swap chain of that
@@ -812,7 +818,7 @@ impl Panel {
         if !self.showing() {
             return false;
         }
-        let startup = self.startup.is_some();
+        let startup = self.startup.is_some() && crate::live::STARTUP_CARD.get();
         if self.failed {
             return false;
         }
@@ -833,7 +839,7 @@ impl Panel {
         let prompt_style = if menu || startup { None } else { overlay::prompts::style() };
         let drawn_for = (pixels_per_point, (width, height), menu, startup, hud, prompt_style);
         // The startup card's bar moves: egui runs for it 15 times a second.
-        let animate = self
+        let animate = startup && self
             .startup
             .as_ref()
             .is_some_and(|s| s.last_run.is_none_or(|t| t.elapsed() >= Duration::from_millis(66)));
@@ -845,7 +851,10 @@ impl Panel {
                 s.last_run = Some(Instant::now());
                 s.now()
             });
-            self.run(host, list, (width, height), pixels_per_point, menu, hud, card, prompt_style);
+            let repaint = self.run(host, list, (width, height), pixels_per_point, menu, hud, card, prompt_style);
+            // An anchored Area measures its new content before it settles at the corner.
+            // Only a changed layout can schedule this extra pass.
+            self.fresh = repaint && prompt_style.is_some() && self.drawn_for != drawn_for;
             self.drawn_for = drawn_for;
         }
         for action in std::mem::take(&mut self.actions) {

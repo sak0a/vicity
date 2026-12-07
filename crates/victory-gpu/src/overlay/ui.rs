@@ -985,6 +985,7 @@ pub(crate) fn action_prompts(ctx: &egui::Context, style: super::prompts::Style) 
     use super::prompts::{ACTIONS, Style};
     let Some(rows) = ACTIONS.get() else { return };
     egui::Area::new(egui::Id::new("on-foot controls"))
+        .fade_in(false)
         .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -16.0))
         .interactable(false)
         .show(ctx, |ui| {

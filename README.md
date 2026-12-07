@@ -281,7 +281,9 @@ For an on-foot action reference in the lower right, set
 Jump / Climb, Interact, Aim and Shoot follow the last keyboard/mouse or pad
 input. Keys show the first binding in `controls.txt`, or “Unbound”. Recognized
 Sony HID pads use PlayStation labels. XInput and other HID pads use Xbox
-labels. Set `keys`, `playstation` or `xbox` to hold one style. Without the
+labels. Auto starts from the first connected pad, or keyboard/mouse when no pad
+is present. With `VICTORY_ONE_PAD=0`, the reference follows the first occupied
+host slot while a pad is connected. Set `keys`, `playstation` or `xbox` to hold one style. Without the
 setting the reference is hidden. It uses Vicity’s overlay and hides while its
 F1 menu is open. It lists the on-foot layout even in vehicles and title menus.
 The title continues to draw its own contextual prompts.

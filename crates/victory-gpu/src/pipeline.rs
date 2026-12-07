@@ -773,7 +773,7 @@ pub(crate) extern "system" fn create_stream(
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
     let mut at = 0;
-    while at + 8 <= desc.size {
+    while desc.size - at >= 8 {
         // SAFETY: inside the stream the title passes.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
         let Some((size, stage)) = subobject(kind) else {
@@ -784,6 +784,15 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
+        // A complete header identifies the kind, but its payload can extend
+        // beyond the declared stream. Check before either payload reader.
+        if size > desc.size - at {
+            if !out.is_null() {
+                // SAFETY: the caller provided an output slot.
+                unsafe { out.write(std::ptr::null()) };
+            }
+            return E_INVALIDARG;
+        }
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8.
             let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
@@ -881,6 +890,24 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn truncated_known_subobjects_are_rejected_after_a_valid_prefix() {
+        for kind in [2, 8] {
+            // Keep the backing storage complete. Only the declared stream
+            // length changes, including a cut in the final padding byte.
+            let mut words = [0u64; 43];
+            words[0] = 9; // eight-byte sample mask
+            words[1] = kind;
+            let (size, _) = subobject(kind as u32).unwrap();
+            for remaining in [8, size - 1] {
+                let desc = StreamDesc { stream: words.as_ptr().cast(), size: 8 + remaining };
+                let mut out: This = std::ptr::dangling::<std::ffi::c_void>();
+                assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out), E_INVALIDARG);
+                assert!(out.is_null());
+            }
+        }
+    }
+
     /// The console's own subobjects (type then 4-byte aligned data, padded
     /// to 8) are stepped over instead of ending the stream.
     #[test]

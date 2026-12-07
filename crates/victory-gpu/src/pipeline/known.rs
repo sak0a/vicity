@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -55,6 +55,7 @@ struct Book {
     /// Not yet written: shaders, then pipelines.
     new: [Vec<u8>; 2],
     added: usize,
+    repair: [bool; 2],
 }
 
 struct Recorder {
@@ -76,34 +77,17 @@ fn book() -> Option<&'static Recorder> {
                 keys.extend(bytes.first_chunk::<16>().copied());
             }),
         ];
-        for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
-            let path = dir.join(file);
-            if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
-            {
-                if *file == PIPELINES {
-                    // A second process may have appended since the scan. Verify
-                    // the current prefix under a handle excluding other writers.
-                    // Never start appending behind a tail we could not repair.
-                    use std::os::windows::fs::OpenOptionsExt;
-                    let mut f = std::fs::OpenOptions::new()
-                        .read(true).write(true).share_mode(1).open(&path).ok()?;
-                    let mut bytes = Vec::new();
-                    f.read_to_end(&mut bytes).ok()?;
-                    let whole = visit_pipelines(&bytes, |_, entry| {
-                        keys.extend(entry.first_chunk::<16>().copied());
-                    });
-                    if whole < bytes.len() as u64 {
-                        f.set_len(whole).ok()?;
-                    }
-                } else if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) {
-                    let _ = f.set_len(end);
-                }
+        let repair = std::array::from_fn(|i| {
+            let path = dir.join([SHADERS, PIPELINES][i]);
+            match std::fs::metadata(path) {
+                Ok(m) => m.len() > ends[i],
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
             }
-        }
+        });
         tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
         Some(Recorder {
             writer: writer::Writer::start(flush).ok()?,
-            book: Mutex::new(Book { dir, keys, shaders, new: Default::default(), added: 0 }),
+            book: Mutex::new(Book { dir, keys, shaders, repair, new: Default::default(), added: 0 }),
         })
     })
     .as_ref()
@@ -162,22 +146,36 @@ fn flush_book(book: &Mutex<Book>) {
     // allowing the title to note more pipelines during disk I/O.
     static WRITER: Mutex<()> = Mutex::new(());
     let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
-    let (dir, mut new, added) = {
+    let (dir, mut new, added, mut repair) = {
         let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
         if book.added == 0 {
             return;
         }
-        (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added))
+        (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added), book.repair)
     };
-    for (file, bytes) in [SHADERS, PIPELINES].into_iter().zip(&mut new) {
-        if bytes.is_empty() {
-            continue;
-        }
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(file))
-            .and_then(|f| append_bytes(f, bytes));
+    for (i, (file, bytes)) in [SHADERS, PIPELINES].into_iter().zip(&mut new).enumerate() {
+        let path = dir.join(file);
+        let written = (|| {
+            if repair[i] {
+                repair_tail(&path, file == SHADERS)?;
+                repair[i] = false;
+            }
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            // A short mapped scan in another process can overlap shutdown.
+            // Retry sharing violations before falling back to the pending queue.
+            for attempt in 0..3 {
+                match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                    Ok(f) => return append_bytes(f, bytes),
+                    Err(e) if attempt < 2 && e.raw_os_error() == Some(32) => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            unreachable!()
+        })();
         if let Err(e) = written {
             let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
             for (mut older, newer) in new.into_iter().zip(&mut book.new) {
@@ -186,13 +184,43 @@ fn flush_book(book: &Mutex<Book>) {
                     *newer = older;
                 }
             }
+            book.repair = repair;
             book.added += added;
             drop(book);
             tracing::warn!(error = %e, file, "keeping unwritten title pipelines for retry");
             return;
         }
     }
+    book.lock().unwrap_or_else(|e| e.into_inner()).repair = repair;
     tracing::info!(pipelines = added, "title pipelines written down");
+}
+
+/// Re-evaluate the framing on the same writer-excluding handle used to
+/// truncate. A valid append after initialization is part of the new prefix.
+fn repair_tail(path: &Path, shader: bool) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut file = match std::fs::OpenOptions::new().read(true).write(true).share_mode(1).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    let header = if shader { 37 } else { 4 };
+    let mut at = 0;
+    while len - at >= header {
+        file.seek(std::io::SeekFrom::Start(at + header - 4))?;
+        let mut size = [0; 4];
+        file.read_exact(&mut size)?;
+        let record = header + u64::from(u32::from_le_bytes(size));
+        if record > len - at {
+            break;
+        }
+        at += record;
+    }
+    if at < len {
+        file.set_len(at)?;
+    }
+    Ok(())
 }
 
 /// A failed append may already have written a prefix of a record.
@@ -237,10 +265,14 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
-fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
+fn walk_pipelines(dir: &Path, f: impl FnMut(usize, &[u8])) -> u64 {
     let path = dir.join(PIPELINES);
-    if std::env::var_os("VICTORY_PIPELINE_BOOK_MMAP").is_some_and(|v| v == "1")
-        && let Some(end) = mapped::scan(&path, |bytes| visit_pipelines(bytes, &mut f))
+    scan_pipelines(&path, std::env::var_os("VICTORY_PIPELINE_BOOK_MMAP").is_some_and(|v| v == "1"), f)
+}
+
+fn scan_pipelines(path: &Path, mapped: bool, mut f: impl FnMut(usize, &[u8])) -> u64 {
+    if mapped
+        && let Some(end) = mapped::scan(path, |bytes| visit_pipelines(bytes, &mut f))
     {
         return end;
     }
@@ -797,6 +829,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_empty_and_busy_mapping_use_the_copy_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PIPELINES);
+        assert_eq!(scan_pipelines(&path, true, |_, _| panic!()), 0);
+        std::fs::write(&path, []).unwrap();
+        assert_eq!(scan_pipelines(&path, true, |_, _| panic!()), 0);
+        let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writer.write_all(&[1, 0, 0, 0, 42]).unwrap();
+        assert_eq!(scan_pipelines(&path, true, |_, data| assert_eq!(data, &[42])), 5);
+    }
+
+    #[test]
+    fn repair_keeps_completed_appends_in_both_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, header) in [(SHADERS, 37), (PIPELINES, 4)] {
+            let path = dir.path().join(name);
+            let mut record = vec![0; header - 4];
+            record.extend(1u32.to_le_bytes());
+            record.push(42);
+            std::fs::write(&path, &record).unwrap();
+            let mut other = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            other.write_all(&record).unwrap();
+            other.write_all(&[1, 0]).unwrap();
+            assert!(repair_tail(&path, name == SHADERS).is_err());
+            drop(other);
+            repair_tail(&path, name == SHADERS).unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), record.repeat(2));
+        }
+    }
+
+    #[test]
     fn failed_open_retries_before_later_records() {
         for blocked in [SHADERS, PIPELINES] {
             let tmp = tempfile::tempdir().unwrap();
@@ -807,6 +870,7 @@ mod tests {
                 shaders: HashSet::new(),
                 new: [vec![1], vec![11]],
                 added: 1,
+                repair: [false; 2],
             });
             std::fs::create_dir(dir.join(blocked)).unwrap();
             flush_book(&book);

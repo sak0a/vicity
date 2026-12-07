@@ -489,8 +489,8 @@ const WIDGETS: [Widget; 103] = [
     row(What::SkipIntro, Tab::Tools, Kind::Switch, "Skip starting intro", 216, "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally."),
     row(What::Record, Tab::Tools, Kind::Switch, "Record inputs", 256, "Writes everything the pad, keyboard and mouse give the game to drive-<time>.txt in the recordings folder (Advanced), so the same route can be played back for measurements."),
     row(What::FirstPerson, Tab::Tools, Kind::Switch, "First-person camera", 296, "Use the native first-person camera on build 1.0.2.1. F2 toggles it during play."),
-    row(What::FootFov, Tab::Tools, Kind::Step, "On-foot FOV", 336, "First-person horizontal field of view at 16:9. Title keeps the native view."),
-    row(What::VehicleFov, Tab::Tools, Kind::Step, "Vehicle FOV", 376, "Follow uses the on-foot choice. Title keeps the native vehicle view."),
+    row(What::FootFov, Tab::Tools, Kind::Step, "On-foot FOV", 336, "Stored for presets. Runtime FOV adjustment is unavailable in this draft."),
+    row(What::VehicleFov, Tab::Tools, Kind::Step, "Vehicle FOV", 376, "Stored for presets. Runtime FOV adjustment is unavailable in this draft."),
     button(What::Shaders, Scope::Tab(Tab::Tools), "Translate", [42, 448, 204, 36], "Translates the game's shaders ahead of time, with the runtime build. Once after each update; may take a while."),
     button(What::Warm, Scope::Tab(Tab::Tools), "Warm used", [260, 448, 204, 36], "Compiles what you have met so far, with the runtime build and these settings, so it does not stutter next time."),
     button(What::WarmAll, Scope::Tab(Tab::Tools), "Warm all", [478, 448, 204, 36], "Compiles everything ever recorded. Long the first time; goes on where it was stopped."),
@@ -4243,6 +4243,17 @@ mod tests {
         c.cap = "20.000".into();
         assert_eq!(values(What::Cap, &c).0.last().unwrap(), "50 fps");
         assert_eq!(values(What::Cap, &Choices { cap: "25".into(), ..Choices::default() }).1, 1);
+    }
+
+    #[test]
+    fn preset_fov_overrides_both_own_angles() {
+        let own = Choices { foot_fov: 4, vehicle_fov: 5, ..Choices::default() };
+        for (text, foot, vehicle) in [("", "title", "follow"), ("foot_fov=105\nvehicle_fov=title", "105", "title")] {
+            let preset = presets::parse(text, Path::new("camera.txt"));
+            let child = with_game(&preset, &own).settings(false);
+            assert_eq!(child["VICTORY_FOOT_FOV"], foot);
+            assert_eq!(child["VICTORY_VEHICLE_FOV"], vehicle);
+        }
     }
 
     #[test]

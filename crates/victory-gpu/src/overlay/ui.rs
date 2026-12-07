@@ -1991,6 +1991,7 @@ fn title_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32) {
             if super::camera_key_reserved() && ui.checkbox(&mut super::first_person(), "First-person camera (F2)").changed() {
                 super::toggle_camera();
             }
+            ui.label("FOV choices are stored only. Runtime adjustment is unavailable.");
             for (vehicle, label) in [(false, "On-foot FOV"), (true, "Vehicle FOV")] {
                 let (slot, values, key) = super::fov_choice(vehicle);
                 let old = usize::from(slot.load(std::sync::atomic::Ordering::Relaxed));

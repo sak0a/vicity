@@ -25,8 +25,6 @@ pub use title_pump::asked as title_pump_asked;
 mod title_settings;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod title_cheats;
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub use title_cheats::player_in_vehicle;
 /// What the title's settings update calls first when the overlay's menu may
 /// change its quality levels (`victory_loader::settings_hook`).
 #[cfg(windows)]
@@ -49,7 +47,7 @@ pub use victory_gpu::{frame_phase, hang_report, title_threads};
 #[cfg(windows)]
 pub use victory_gpu::cardclass;
 #[cfg(windows)]
-pub use victory_gpu::overlay::{camera_fov, camera_installed, first_person, preload_camera};
+pub use victory_gpu::overlay::{camera_installed, first_person, preload_camera};
 /// AMD Anti-Lag 2 and the tick meter, for the loader's tick hook
 /// (`victory_loader::tick_hook`; `VICTORY_ANTILAG2`, `VICTORY_TICK_METER`).
 #[cfg(windows)]

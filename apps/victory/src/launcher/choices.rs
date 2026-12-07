@@ -521,6 +521,8 @@ impl Choices {
         if self.framegen_3 {
             set("VICTORY_FRAMEGEN_VERSION", "3");
         }
+        set("VICTORY_FOOT_FOV", victory_core::camera::FOOT[self.foot_fov]);
+        set("VICTORY_VEHICLE_FOV", victory_core::camera::VEHICLE[self.vehicle_fov]);
         set("VICTORY_FIRST_PERSON", if self.first_person { "1" } else { "0" });
         set("VICTORY_FRAME_INTERVAL_MS", &self.cap);
         out.extend(extra(&self.extra));

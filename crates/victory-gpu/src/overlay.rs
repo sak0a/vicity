@@ -104,6 +104,8 @@ static CAMERA: AtomicU8 = AtomicU8::new(0);
 
 /// Called before title execution and before publishing the installed selector.
 pub fn preload_camera() {
+    fov_choice(false);
+    fov_choice(true);
     let choice = std::env::var("VICTORY_FIRST_PERSON").ok().or_else(|| saved("first_person"));
     CAMERA.store(u8::from(choice.as_deref() == Some("1")), Relaxed);
 }
@@ -151,16 +153,16 @@ fn fov_choice(vehicle: bool) -> (&'static AtomicU8, &'static [&'static str], &'s
     use victory_core::camera::{FOOT, VEHICLE, index};
     static FOOT_SLOT: OnceLock<AtomicU8> = OnceLock::new();
     static VEH_SLOT: OnceLock<AtomicU8> = OnceLock::new();
-    let (slot, values, key) = if vehicle { (&VEH_SLOT, VEHICLE, "vehicle_fov") } else { (&FOOT_SLOT, FOOT, "foot_fov") };
-    (slot.get_or_init(|| AtomicU8::new(index(values, saved(key).as_deref()) as u8)), values, key)
-}
-
-pub fn camera_fov(vehicle: bool) -> Option<f32> {
-    let (slot, values, _) = fov_choice(vehicle);
-    match values[usize::from(slot.load(Relaxed))] {
-        "follow" => camera_fov(false),
-        value => value.parse().ok(),
-    }
+    let (slot, values, key, env) = if vehicle {
+        (&VEH_SLOT, VEHICLE, "vehicle_fov", "VICTORY_VEHICLE_FOV")
+    } else {
+        (&FOOT_SLOT, FOOT, "foot_fov", "VICTORY_FOOT_FOV")
+    };
+    let slot = slot.get_or_init(|| {
+        let value = std::env::var(env).ok().or_else(|| saved(key));
+        AtomicU8::new(index(values, value.as_deref()) as u8)
+    });
+    (slot, values, key)
 }
 
 /// What the HUD in the upper left corner shows; F3 goes through them in

@@ -31,6 +31,7 @@ use windows::core::PCSTR;
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod mapped;
 mod writer;
 
 const SHADERS: &str = "known-shaders.bin";
@@ -78,9 +79,25 @@ fn book() -> Option<&'static Recorder> {
         for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
             let path = dir.join(file);
             if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
-                && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
             {
-                let _ = f.set_len(end);
+                if *file == PIPELINES {
+                    // A second process may have appended since the scan. Verify
+                    // the current prefix under a handle excluding other writers.
+                    // Never start appending behind a tail we could not repair.
+                    use std::os::windows::fs::OpenOptionsExt;
+                    let mut f = std::fs::OpenOptions::new()
+                        .read(true).write(true).share_mode(1).open(&path).ok()?;
+                    let mut bytes = Vec::new();
+                    f.read_to_end(&mut bytes).ok()?;
+                    let whole = visit_pipelines(&bytes, |_, entry| {
+                        keys.extend(entry.first_chunk::<16>().copied());
+                    });
+                    if whole < bytes.len() as u64 {
+                        f.set_len(whole).ok()?;
+                    }
+                } else if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) {
+                    let _ = f.set_len(end);
+                }
             }
         }
         tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
@@ -221,7 +238,16 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
 fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
-    let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
+    let path = dir.join(PIPELINES);
+    if std::env::var_os("VICTORY_PIPELINE_BOOK_MMAP").is_some_and(|v| v == "1")
+        && let Some(end) = mapped::scan(&path, |bytes| visit_pipelines(bytes, &mut f))
+    {
+        return end;
+    }
+    visit_pipelines(&std::fs::read(path).unwrap_or_default(), f)
+}
+
+fn visit_pipelines(bytes: &[u8], mut f: impl FnMut(usize, &[u8])) -> u64 {
     let (mut at, mut n) = (0, 0);
     while let Some(head) = bytes.get(at..at + 4) {
         let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;

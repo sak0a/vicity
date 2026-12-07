@@ -12,6 +12,10 @@ type Motion = fn(bool) -> [f32; 3];
 static HOOK: OnceLock<(usize, Motion)> = OnceLock::new();
 static LAST: Mutex<Option<(usize, Instant)>> = Mutex::new(None);
 
+pub fn installed() -> bool {
+    HOOK.get().is_some()
+}
+
 pub fn enabled() -> bool {
     static ENABLED: LazyLock<bool> =
         LazyLock::new(|| std::env::var("VICTORY_DS_TOUCHPAD").as_deref() == Ok("map"));
@@ -96,7 +100,7 @@ unsafe fn place(base: usize, size: usize, motion: Motion) -> Result<(), &'static
     call[1..].copy_from_slice(&((GET_CAMERA - SITE - 5) as i32).to_le_bytes());
     // SAFETY: image lifetime and exclusive startup access from install().
     unsafe {
-        for (rva, signature) in [
+        let signatures: [(usize, &[u8]); 4] = [
             (SITE, call.as_slice()),
             (
                 0x0232_2ea0,
@@ -107,7 +111,8 @@ unsafe fn place(base: usize, size: usize, motion: Motion) -> Result<(), &'static
                 ZOOM,
                 &[0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0xb9, 0xc0, 1, 0, 0, 0],
             ),
-        ] {
+        ];
+        for (rva, signature) in signatures {
             if !matches(base, size, rva, signature)? {
                 return Err("map signature differs");
             }
@@ -129,9 +134,13 @@ unsafe fn place(base: usize, size: usize, motion: Motion) -> Result<(), &'static
         code.extend([0xff, 0xe0]);
         call[1..].copy_from_slice(&displacement(site + 5, stub)?);
         write_code(stub, &code)?;
+        // Exclusive startup: the title cannot call the stub until install returns.
+        if installed() {
+            return Err("map hook already installed");
+        }
+        write_code(site, &call)?;
         HOOK.set((base, motion))
             .map_err(|_| "map hook already installed")?;
-        write_code(site, &call)?;
     }
     tracing::info!("Sony touchpad map gestures enabled");
     Ok(())

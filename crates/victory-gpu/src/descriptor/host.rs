@@ -10823,6 +10823,24 @@ mod tests {
     }
 
     #[test]
+    fn nulling_a_dynamic_range_retires_only_its_slot_references() {
+        let Some(host) = host() else { return };
+        let heap = HostHeap::new(false, 4).expect("host view heap");
+        let first = heap.dynamic(3).expect("three dynamic slots");
+        let (buffer, _) = host.upload_buffer(256).expect("upload buffer");
+        for index in first..first + 3 {
+            heap.raw_at(index, &buffer, 0, 256);
+            assert!(heap.keeps(index));
+        }
+        heap.null_range(first + 1, 1);
+        assert!(heap.keeps(first));
+        assert!(!heap.keeps(first + 1));
+        assert!(heap.keeps(first + 2));
+        heap.null_range(first, 3);
+        heap.release(first, 3);
+    }
+
+    #[test]
     fn dynamic_slots_are_held_until_released() {
         let Some(heap) = HostHeap::new(false, 4) else {
             return; // no host GPU
@@ -11366,7 +11384,8 @@ mod tests {
 /// translating thread at once: in a profile while moving, a fifth of those
 /// threads' time. The list's slots are made null before they are given back
 /// ([`HostHeap::null_range`]), so that none shows what the list let go of.
-/// (A slot made so keeps whatever it kept before until made otherwise.)
+/// A reused slot may still own a reference from an earlier table. Clearing
+/// the descriptor also retires that reference.
 pub(crate) type Held = std::collections::HashMap<usize, ID3D12Resource, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
 
 /// Whether a list's dynamic slots are made null views before they are
@@ -11434,13 +11453,17 @@ impl HostHeap {
         if self.sampler {
             return;
         }
-        for index in first..first + n {
-            self.size_is(index, 0);
-        }
-        let (Some(host), Some((nulls, most))) = (host(), nulls()) else {
-            return;
-        };
+        let Some(host) = host() else { return };
+        let block = nulls();
         let copy = |to: u32, count: u32| {
+            let Some((nulls, most)) = block else {
+                // Allocation of the CPU descriptor block can fail. The list
+                // still releases its references, so overwrite each view.
+                for index in to..to + count {
+                    null_buffer_view(self.cpu(index));
+                }
+                return;
+            };
             let mut done = 0;
             while done < count {
                 let k = (count - done).min(most);
@@ -11469,6 +11492,10 @@ impl HostHeap {
             if twin_min <= twin_max {
                 copy(self.raw + twin_min, twin_max - twin_min + 1);
             }
+        }
+        for index in first..first + n {
+            self.size_is(index, 0);
+            self.keep(index, None);
         }
     }
 }

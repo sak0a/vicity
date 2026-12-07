@@ -168,3 +168,57 @@ Known approximations still in the translator (each marked `shortcut:` in
 it reads what the host gives (the console reads the stale register); DPP from
 a lane outside EXEC reads its value where the hardware (FI=0) treats it as
 invalid; cube arrays are taken as cubes; d16 image results as floats.
+
+## Comparing translator builds offline
+
+`victory translate-ab` compares one local shader archive, executable or DLL
+across two builds. Both executables must contain the same version of the
+`translate-pass` command. For an older baseline, apply the tooling commit to an
+isolated checkout before building. Use separate target directories and record
+each source commit and binary hash.
+
+From the tooling checkout on Windows, with the path to your own shader archive
+in `$env:VICITY_AB_INPUT` and an already built candidate in
+`$env:VICITY_AB_CANDIDATE`, run:
+
+```powershell
+$target = Join-Path $env:TEMP ("vicity-ab-" + [guid]::NewGuid())
+cargo test --locked -p victory --bin victory translate::ab --target-dir $target
+if ($LASTEXITCODE) { throw "synthetic tests failed" }
+cargo build --locked --release -p victory --target-dir $target
+if ($LASTEXITCODE) { throw "build failed" }
+$base = Join-Path $target 'release\victory.exe'
+& $base translate-ab $env:VICITY_AB_INPUT --baseline $base --expect-equal --validate --report "$target\aa.txt"
+if ($LASTEXITCODE) { throw "A/A failed" }
+Get-FileHash $base, $env:VICITY_AB_CANDIDATE
+& $base translate-ab $env:VICITY_AB_INPUT --baseline $base --candidate $env:VICITY_AB_CANDIDATE --validate --time --report "$target\ab.txt"
+if ($LASTEXITCODE) { throw "comparison failed" }
+```
+
+By default each executable runs once for wave32 with RDNA float lowering off,
+and once for wave64 with it on. Select one with `--host wave32` or
+`--host wave64`. Both sides inherit the calling shell's translator switches.
+Use the same validator DLL for both sides. The offline profiles do not probe a
+GPU, apply runtime replacement shaders, exercise inline DXR or create pipelines.
+A replacement-only edit is outside this comparison's coverage.
+
+The report pairs rows by raw or packed record offset, native-program ordinal
+and stage. Every occurrence counts, including duplicates. An unreadable record
+has a container-level failure row. A decoded stage without a standalone emitter
+has its own outcome. Each side hashes the entire input and each emitted DXIL
+buffer with BLAKE3. The tool reports size deltas even when a digest changes at
+the same length. Optional validation happens after hashing. A/A requires equal
+coverage, DXIL and outcomes with at least one emitted program per profile.
+Ordinary A/B returns success after recording differences.
+
+Timing covers a single thread's per-program translation and census tally
+through emission or failure. File I/O, unpacking, native-program discovery,
+output hashing and validation are outside that interval. Timing differences do
+not affect A/A. For timing investigations, repeat runs in alternating order.
+
+The tool uses fresh child processes and the existing offline translator. It
+creates no shader-cache entries. Reports require a new path outside the repo.
+Only a report ending in the completion line covers all selected passes. Keep
+reports and local input files outside version control per the
+[asset policy](asset-policy.md). Design credit goes to Pavan Rikhi
+([larpcity/larp#2507](https://github.com/larpcity/larp/pull/2507)).

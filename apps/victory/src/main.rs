@@ -85,6 +85,10 @@ enum Command {
         #[arg(long)]
         ops: Option<PathBuf>,
     },
+    /// Compare emitted DXIL from two victory executables on a local shader file.
+    TranslateAb(translate::ab::Compare),
+    /// Emit machine-readable translation outcomes for translate-ab.
+    TranslatePass(translate::ab::Pass),
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
     ///
@@ -345,6 +349,8 @@ fn main() -> Result<()> {
             disasm,
             ops,
         } => shader::run(paths, verbose || disasm, disasm, ops),
+        Command::TranslateAb(options) => options.run(),
+        Command::TranslatePass(options) => options.run(),
         Command::Translate {
             paths,
             validate,

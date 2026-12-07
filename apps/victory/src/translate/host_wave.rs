@@ -33,6 +33,11 @@ fn parse(name: &str, value: Option<&OsStr>, warn: &mut impl FnMut(String)) -> Op
     wave
 }
 
+/// Apply the selected profile on the thread that performs translation.
+pub(crate) fn install(wave: Option<u32>) {
+    victory_shader::emit::set_thread_max_wave(wave);
+}
+
 /// Both translate modes start their workers here. Set the explicit width
 /// before the worker can open the host, fingerprint a shader, or translate.
 pub(crate) fn spawn<'scope>(
@@ -41,7 +46,7 @@ pub(crate) fn spawn<'scope>(
     work: impl FnOnce() + Send + 'scope,
 ) {
     scope.spawn(move || {
-        victory_shader::emit::set_thread_max_wave(wave);
+        install(wave);
         work();
     });
 }

@@ -18,7 +18,9 @@ try {
     [IO.File]::WriteAllText((Join-Path $title 'memory.dmp'), 'excluded')
     [IO.File]::WriteAllText((Join-Path $logs 'play-private.log'), 'excluded')
     [IO.File]::WriteAllText((Join-Path $root 'overlay.txt'), "fsr_profile=quality`nextra=secret`n")
+    $before = (Get-FileHash -LiteralPath $run).Hash
     $path = & $collector -DataDir $data
+    if ((Get-FileHash -LiteralPath $run).Hash -ne $before) { throw 'Modified source log' }
     $archive = [IO.Compression.ZipFile]::OpenRead($path)
     try {
         if (($archive.Entries.FullName | Sort-Object) -join ',' -ne 'crashes.log,play.log,summary.json') {
@@ -42,6 +44,16 @@ try {
     $archive = [IO.Compression.ZipFile]::OpenRead($next)
     try { if ($archive.GetEntry('play.log')) { throw 'Included binary input' } }
     finally { $archive.Dispose() }
+    $fakeRepo = Join-Path $temp 'fake-repo'
+    [void][IO.Directory]::CreateDirectory($fakeRepo)
+    [IO.File]::WriteAllText((Join-Path $fakeRepo '.victory-root'), '')
+    $env:LOCALAPPDATA = Join-Path $fakeRepo 'missing'
+    $refused = $false
+    try { & $collector -DataDir $data } catch {
+        if ($_.Exception.Message -notlike '*outside the Vicity source tree*') { throw }
+        $refused = $true
+    }
+    if (!$refused -or [IO.Directory]::Exists($env:LOCALAPPDATA)) { throw 'Repository output guard failed' }
 } finally {
     $env:LOCALAPPDATA = $original
     if ([IO.Directory]::Exists($temp)) { [IO.Directory]::Delete($temp, $true) }

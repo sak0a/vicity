@@ -7,12 +7,39 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
 
-function Test-PlainPath([string]$Path) {
-    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-    if (!$item -or $item.PSProvider.Name -ne 'FileSystem') { return $false }
-    while ($item) {
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
-        $item = if ($item -is [IO.FileInfo]) { $item.Directory } else { $item.Parent }
+# Accept filesystem paths on local drives only, before probing any inputs.
+function Get-LocalPath([string]$Path) {
+    if ($Path -notmatch '^[a-z]:[\\/]' -or $Path.Substring(2).Contains(':')) {
+        throw 'Use an absolute local drive path.'
+    }
+    $full = [IO.Path]::GetFullPath($Path)
+    $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($full))
+    if ($drive.DriveType -notin 'Fixed','Removable','Ram') { throw 'Use a local drive.' }
+    return $full
+}
+
+# Inspect parents first so a linked directory is rejected before probing its
+# children. Missing tails are permitted only when preparing the output path.
+function Test-PlainPath([string]$Path, [switch]$Destination) {
+    $parts = [Collections.Generic.Stack[string]]::new()
+    $parent = [IO.DirectoryInfo]::new($Path)
+    while ($parent) {
+        $parts.Push($parent.FullName)
+        $parent = $parent.Parent
+    }
+    foreach ($part in $parts) {
+        try {
+            $attrs = [IO.File]::GetAttributes($part)
+        } catch [IO.FileNotFoundException] {
+            return [bool]$Destination
+        } catch [IO.DirectoryNotFoundException] {
+            return [bool]$Destination
+        }
+        if ($attrs -band [IO.FileAttributes]::ReparsePoint) { return $false }
+        # Standalone counterpart to victory_core::ensure_outside_repo.
+        if ($Destination -and (Test-Path -LiteralPath (Join-Path $part '.victory-root') -PathType Leaf)) {
+            throw 'Support bundles must be outside the Vicity source tree.'
+        }
     }
     return $true
 }
@@ -77,8 +104,11 @@ function Get-Hardware([string]$Class, [string[]]$Fields) {
     } catch { Write-Verbose "$Class unavailable" }
 }
 
-$root = Join-Path $env:LOCALAPPDATA 'revictory'
+$root = Join-Path (Get-LocalPath $env:LOCALAPPDATA) 'revictory'
+$dir = Join-Path $root 'support'
+if (!(Test-PlainPath $dir -Destination)) { throw 'Linked support directory.' }
 if (!$DataDir) { $DataDir = Join-Path $root 'data' }
+$DataDir = Get-LocalPath $DataDir
 $logs = Join-Path $root 'logs'
 $play = if (Test-PlainPath $logs) {
     Get-ChildItem -LiteralPath $logs -File -Filter 'play-*.log' |
@@ -107,6 +137,8 @@ if (Test-PlainPath $overlay) {
 }
 $hash = $null
 if ($VictoryExe) {
+    $VictoryExe = Get-LocalPath $VictoryExe
+    if (!(Test-PlainPath $VictoryExe)) { throw 'Missing or linked runtime executable.' }
     $exe = Get-Item -LiteralPath $VictoryExe
     if ($exe.Name -ine 'victory.exe' -or !(Test-PlainPath $exe.FullName) -or $exe.Length -gt 512MB) {
         throw 'Specify the regular victory.exe used for this run (maximum 512 MiB).'
@@ -114,7 +146,7 @@ if ($VictoryExe) {
     $hash = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash
 }
 
-$dir = Join-Path $root 'support'
+if (!(Test-PlainPath $dir -Destination)) { throw 'Linked support directory.' }
 [void][IO.Directory]::CreateDirectory($dir)
 if (!(Test-PlainPath $dir)) { throw 'Support directory must be a regular local directory.' }
 $path = Join-Path $dir ("vicity-support-" + [Guid]::NewGuid().ToString('N') + ".zip")

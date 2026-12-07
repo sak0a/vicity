@@ -97,24 +97,53 @@ pub(crate) fn save(key: &str, value: &str) {
     }
 }
 
-/// The camera key belongs to the overlay while its input handler is active.
+const CAMERA_ON: u8 = 1;
+const CAMERA_DIRTY: u8 = 2;
+const CAMERA_INSTALLED: u8 = 4;
+static CAMERA: AtomicU8 = AtomicU8::new(0);
+
+/// Called before title execution and before publishing the installed selector.
+pub fn preload_camera() {
+    let choice = std::env::var("VICTORY_FIRST_PERSON").ok().or_else(|| saved("first_person"));
+    CAMERA.store(u8::from(choice.as_deref() == Some("1")), Relaxed);
+}
+
+pub fn camera_installed() {
+    CAMERA.fetch_or(CAMERA_INSTALLED, Relaxed);
+}
+
+fn reserve_camera_key(overlay: bool, state: u8) -> bool {
+    overlay && state & CAMERA_INSTALLED != 0
+}
+
 pub fn camera_key_reserved() -> bool {
-    enabled()
+    reserve_camera_key(enabled(), CAMERA.load(Relaxed))
 }
 
-/// Live title camera choice, shared by the selector, menu and F2.
 pub fn first_person() -> bool {
-    camera_choice().load(Relaxed)
-}
-
-fn camera_choice() -> &'static AtomicBool {
-    static CHOICE: OnceLock<AtomicBool> = OnceLock::new();
-    CHOICE.get_or_init(|| AtomicBool::new(saved("first_person").as_deref() == Some("1")))
+    CAMERA.load(Relaxed) & CAMERA_ON != 0
 }
 
 fn toggle_camera() {
-    let was_on = camera_choice().fetch_xor(true, Relaxed);
-    save("first_person", if was_on { "0" } else { "1" });
+    let _ = CAMERA.fetch_update(Relaxed, Relaxed, |state| {
+        (state & CAMERA_INSTALLED != 0).then_some((state ^ CAMERA_ON) | CAMERA_DIRTY)
+    });
+}
+
+/// Presenter owns overlay.txt. An input arriving during the write marks the next frame dirty.
+pub(crate) fn flush_camera() {
+    if CAMERA.load(Relaxed) & CAMERA_DIRTY != 0 {
+        let state = CAMERA.fetch_and(!CAMERA_DIRTY, Relaxed);
+        save("first_person", if state & CAMERA_ON != 0 { "1" } else { "0" });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reserves_f2_only_for_a_working_overlay_camera() {
+    assert!(!reserve_camera_key(true, CAMERA_ON));
+    assert!(!reserve_camera_key(false, CAMERA_INSTALLED));
+    assert!(reserve_camera_key(true, CAMERA_INSTALLED));
 }
 
 /// What the HUD in the upper left corner shows; F3 goes through them in

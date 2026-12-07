@@ -1988,7 +1988,7 @@ fn title_tab(ui: &mut egui::Ui, state: &mut MenuState, body_h: f32) {
         body_h,
         |ui, state| {
             let mut inspector = InspectorInfo::default();
-            if ui.checkbox(&mut super::first_person(), "First-person camera (F2)").changed() {
+            if super::camera_key_reserved() && ui.checkbox(&mut super::first_person(), "First-person camera (F2)").changed() {
                 super::toggle_camera();
             }
             section_heading(ui, "UPSCALING & FRAME GENERATION");

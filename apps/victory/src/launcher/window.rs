@@ -4246,6 +4246,19 @@ mod tests {
     }
 
     #[test]
+    fn preset_camera_is_passed_to_the_child() {
+        for (own_camera, preset, expected) in [(true, "", "0"), (false, "first_person=1", "1")] {
+            let own = Choices { first_person: own_camera, ..Choices::default() };
+            let mut s = State::new(own.clone(), Tab::Play);
+            s.presets.push(presets::parse(preset, Path::new("camera.txt")));
+            s.preset = Some(0);
+            s.choices = s.preset_choices().unwrap();
+            assert_eq!(s.choices.settings(false)["VICTORY_FIRST_PERSON"], expected);
+            assert_eq!(s.own_now(), own);
+        }
+    }
+
+    #[test]
     fn the_play_tab_says_what_will_run_and_what_changed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("walk-hw.txt");

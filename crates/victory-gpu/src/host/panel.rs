@@ -495,6 +495,7 @@ impl Panel {
     /// this call.
     pub(super) fn frame(&mut self, line: bool) {
         input::poll();
+        overlay::flush_camera();
         self.line_frames += 1;
         let line_frames = self.line_frames;
         if line {

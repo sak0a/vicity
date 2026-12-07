@@ -135,7 +135,7 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
             }
             return Some(0);
         }
-        if vk == VK_F2 && !super::captured() {
+        if vk == VK_F2 && super::camera_key_reserved() && !super::captured() {
             if key_down && !repeat {
                 super::toggle_camera();
             }
@@ -264,7 +264,7 @@ pub(crate) fn poll() {
             (0, true) => super::set_menu(!super::captured()),
             (1, true) => super::toggle_hud(),
             (2, true) if super::captured() => super::set_menu(false),
-            (4, true) if !super::captured() => super::toggle_camera(),
+            (4, true) if super::camera_key_reserved() && !super::captured() => super::toggle_camera(),
             (3, _) if super::captured() => {
                 let at = cursor_share(hwnd);
                 push(Raw::Button { at, button: 0, pressed: down }, mods_async());

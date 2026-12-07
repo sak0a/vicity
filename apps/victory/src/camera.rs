@@ -8,27 +8,47 @@ use victory_loader::title_buffers::{Function, apply};
 static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
 static VIEW_STATE: AtomicUsize = AtomicUsize::new(0);
 
+#[derive(Clone, Copy)]
+enum Ownership {
+    Held(usize, u32),
+    Native(usize),
+}
+
 thread_local! {
     // Restore only the object whose mode we actually replaced.
-    static SAVED: Cell<Option<(usize, u32)>> = const { Cell::new(None) };
+    static SAVED: Cell<Option<Ownership>> = const { Cell::new(None) };
 }
 
 fn replacement(
     on: bool,
     address: usize,
     current: u32,
-    saved: &Cell<Option<(usize, u32)>>,
+    saved: &Cell<Option<Ownership>>,
 ) -> Option<u32> {
-    if saved.get().is_some_and(|(owner, _)| owner != address) {
-        saved.set(None);
+    use Ownership::{Held, Native};
+    let held = saved.take();
+    if address == 0 {
+        return None;
     }
-    if on && current != 2 {
-        saved.set(Some((address, current)));
-        Some(2)
-    } else if !on {
-        saved.take().filter(|_| current == 2).map(|(_, mode)| mode)
-    } else {
-        None
+    match (on, held) {
+        (false, Some(Held(owner, mode))) if owner == address && current == 2 => Some(mode),
+        (false, _) => None,
+        (true, Some(Held(owner, mode))) if owner == address => {
+            saved.set(Some(if current == 2 { Held(owner, mode) } else { Native(owner) }));
+            None
+        }
+        (true, Some(Native(owner))) if owner == address => {
+            saved.set(Some(Native(owner)));
+            None
+        }
+        (true, _) if current == 2 => {
+            saved.set(Some(Native(address)));
+            None
+        }
+        (true, _) => {
+            saved.set(Some(Held(address, current)));
+            Some(2)
+        }
     }
 }
 
@@ -45,7 +65,7 @@ extern "system" fn first_person_selecting() {
             )
         }();
         if state == 0 {
-            saved.set(None);
+            let _ = replacement(on, 0, 0, saved);
             return;
         }
         let field = (state + 0x98) as *mut u32;
@@ -122,6 +142,7 @@ pub unsafe fn install(base: usize, size: usize) {
     if ACCESSOR >= size {
         return;
     }
+    victory_hle::preload_camera();
     VIEW_STATE.store(base + ACCESSOR, Ordering::Release);
     // SAFETY: apply verifies the full prologue and the wrapper preserves the entry ABI.
     match unsafe {
@@ -134,6 +155,7 @@ pub unsafe fn install(base: usize, size: usize) {
     } {
         Ok(original) => {
             FIRST_PERSON_SELECT.store(original[0], Ordering::Release);
+            victory_hle::camera_installed();
             // SAFETY: same verified image, still before title execution.
             unsafe { fov::install(base, size) };
         }
@@ -152,5 +174,12 @@ mod tests {
         assert_eq!(replacement(false, 1, 2, &saved), Some(4));
         assert_eq!(replacement(true, 1, 7, &saved), Some(2));
         assert_eq!(replacement(false, 2, 2, &saved), None);
+        assert_eq!(replacement(true, 1, 3, &saved), Some(2));
+        assert_eq!(replacement(true, 1, 5, &saved), None);
+        assert_eq!(replacement(true, 1, 2, &saved), None);
+        assert_eq!(replacement(false, 1, 2, &saved), None);
+        assert_eq!(replacement(true, 1, 4, &saved), Some(2));
+        assert_eq!(replacement(true, 0, 0, &saved), None);
+        assert_eq!(replacement(false, 1, 2, &saved), None);
     }
 }

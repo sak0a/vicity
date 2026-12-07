@@ -1657,6 +1657,9 @@ mod host {
         /// Mouse look ([`MouseGrab`]) and the mouse buttons, from the host.
         fn mouse(&mut self, active: bool) -> MouseState {
             let key_down = |vk: u8| {
+                if vk == 0x71 && victory_gpu::overlay::camera_key_reserved() {
+                    return false;
+                }
                 // SAFETY: plain async key state query.
                 unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
             };

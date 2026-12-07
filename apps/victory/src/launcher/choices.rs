@@ -527,7 +527,11 @@ pub(super) fn read_controls(path: &Path) -> Controls {
 
 /// Keeps `c` in `path`: our lines changed, every other line as it was.
 pub(super) fn write_controls(path: &Path, c: &Controls) -> std::io::Result<()> {
-    let old = std::fs::read_to_string(path).unwrap_or_default();
+    let old = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
     std::fs::write(path, c.write_into(&old))
 }
 
@@ -617,6 +621,16 @@ mod tests {
         assert!(menu.contains("cheats=1\n"), "the menu's other settings stay: {menu}");
         assert_eq!(Choices::read(&c.own(), &menu), c);
         assert_eq!(Choices::read("", ""), Choices::default());
+    }
+
+    #[test]
+    fn editing_controls_preserves_a_file_the_launcher_cannot_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controls.txt");
+        let bytes = [0xff, 0xfe, b'a', 0];
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(write_controls(&path, &Controls::default()).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     #[test]

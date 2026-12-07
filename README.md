@@ -144,7 +144,7 @@ traced indirect light), no popping objects, the intro movie playing as it should
 
 3. **Put `target\release\victory.exe` into the game's folder and start it.** Without
    arguments it opens [the launcher](#the-launcher), which needs nothing else next to
-   it: the game is found there, and AMD's FidelityFX DLLs are inside the executable.
+   it: the launcher uses the saved game if available, otherwise it finds the game there, and AMD's FidelityFX DLLs are inside the executable.
 
 4. **Press Translate** (minutes; can be stopped and resumed), **then Warm used.** "Warm
    all" makes every pipeline ever recorded, about an hour the first time.
@@ -188,7 +188,7 @@ change tabs, `Esc` closes.
 | **Picture** | Upscaler and profile, FSR version and output (4K or 1440p), frame generation and which FSR makes it, frame cap (30/40/60/uncapped), ray tracing (off, the game's own, hardware), borderless, Series X or S |
 | **Controls** | Keyboard and mouse ([Controls](#controls)): click a row, then press a key or mouse button for it (right-click a row to add an extra key, middle-click to put its default back; `Esc` cancels, `Delete` keeps only the first key), mouse sensitivity, invert Y, mouse look, **Reset controls**. Saved at once |
 | **PS5 PAD** | A DualSense or DualShock 4 ([PlayStation controllers](#playstation-controllers)): what each button does, the keyboard's keys for the same, and **Pad effects** (the PS5 build's adaptive triggers, light bar and haptics) |
-| **Game & Tools** | Where the game is (found by itself if `victory.exe` is in its folder), what is done before each start (nothing, warm the pipelines used, or translate and warm), skip intro, record inputs; **Translate**, **Warm used**, **Warm all**; the logs, recordings and presets folders |
+| **Game & Tools** | Where the game is (your saved selection takes priority over a game beside `victory.exe`), what is done before each start (nothing, warm the pipelines used, or translate and warm), skip intro, record inputs; **Translate**, **Warm used**, **Warm all**; the logs, recordings and presets folders |
 | **Advanced** | The fast renderer, streaming limits, software page table, extra GPU optimizations, in-place memory, worker threads (**As play.ps1** keeps its 12), the log, **Safe settings**, **Restore defaults**; the runtime build (`victory*.exe` next to the launcher or the game, or a path), the hardware ray tracing geometry budget, the rendering adapter, the display check, the coordination and recordings folders, extra settings (`VICTORY_NAME=value`, one a line; these win over the rest), **Save as preset** |
 
 The window hides while the game runs and comes back with its exit code. The FSR profile

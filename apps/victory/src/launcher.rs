@@ -1000,13 +1000,20 @@ fn keep_controls(c: &Controls) -> Result<()> {
 /// What was kept; the game next to us where none was chosen or it is gone.
 fn kept() -> Choices {
     let mut c = Choices::read(&read("launcher.txt"), &read("overlay.txt"));
-    let beside = here().join(TITLE);
+    resolve_game(&mut c, &here());
+    c
+}
+
+fn resolve_game(c: &mut Choices, launcher_dir: &Path) {
+    if Path::new(&c.exe).is_file() {
+        return;
+    }
+    let beside = launcher_dir.join(TITLE);
     if beside.is_file() {
         c.exe = beside.to_string_lossy().into_owned();
-    } else if !Path::new(&c.exe).is_file() {
-        c.exe = String::new();
+    } else {
+        c.exe.clear();
     }
-    c
 }
 
 /// Shows the launcher until it is closed.
@@ -1035,6 +1042,24 @@ pub(crate) fn command(preset: Option<String>, start: bool, print: bool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_game_takes_priority_over_portable_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let selected = dir.path().join("chosen.exe");
+        let beside = dir.path().join(TITLE);
+        std::fs::write(&selected, []).unwrap();
+        std::fs::write(&beside, []).unwrap();
+        let mut c = Choices { exe: selected.to_string_lossy().into_owned(), ..Choices::default() };
+        resolve_game(&mut c, dir.path());
+        assert_eq!(Path::new(&c.exe), selected);
+        std::fs::remove_file(selected).unwrap();
+        resolve_game(&mut c, dir.path());
+        assert_eq!(Path::new(&c.exe), beside);
+        std::fs::remove_file(beside).unwrap();
+        resolve_game(&mut c, dir.path());
+        assert!(c.exe.is_empty());
+    }
 
     #[test]
     fn quotes_windows_arguments_and_builds_env_block() {

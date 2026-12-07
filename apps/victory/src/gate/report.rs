@@ -45,6 +45,7 @@ pub const FRAME_CAP_SETTING: &str = "VICTORY_FRAME_INTERVAL_MS";
 #[derive(Clone, Debug)]
 pub struct Thresholds {
     pub min_play_s: f64,
+    pub min_p5_fps: Option<f64>,
     pub skip_s: f64,
     pub max_gap_s: f64,
     /// FAIL a run whose end the gate did not ask for.
@@ -57,6 +58,7 @@ impl Default for Thresholds {
     fn default() -> Self {
         Thresholds {
             min_play_s: MIN_PLAY_S,
+            min_p5_fps: None,
             skip_s: 0.0,
             max_gap_s: MAX_FRAME_GAP_S,
             require_gate_stop: true,
@@ -782,6 +784,15 @@ fn judge(s: &mut Summary, frames: Vec<Frame>, play_clock: Option<f64>, ended_at:
         s.reasons.push("the log ends before gameplay, with no end recorded (truncated?)".into());
         s.verdict = Verdict::Error;
     } else {
+        if let Some(target) = th.min_p5_fps {
+            if s.window.is_empty() || s.window.iter().any(|&i| !s.frames[i].fps.is_finite() || s.frames[i].fps < 0.0) {
+                s.reasons.push(format!("cannot judge the {target} fps target: missing or invalid gameplay FPS samples"));
+            } else if let Some(p5) = s.stats(|f| f.fps).p5
+                && p5 < target
+            {
+                s.reasons.push(format!("gameplay window p5 is {p5} fps (at least {target} fps required)"));
+            }
+        }
         let r = &mut s.reasons;
         match s.play_start {
             None => r.push(format!(
@@ -988,6 +999,7 @@ impl Summary {
                 "thresholds",
                 Json::obj()
                     .with("min_play_s", th.min_play_s)
+                    .with("min_p5_fps", th.min_p5_fps)
                     .with("skip_s", th.skip_s)
                     .with("max_gap_s", th.max_gap_s)
                     .with("require_gate_stop", th.require_gate_stop)
@@ -1150,6 +1162,9 @@ impl Summary {
             pct(self.share_under(UNDER_30_FPS)),
             pct(self.share_under(UNDER_25_FPS))
         );
+        if let Some(target) = self.thresholds.min_p5_fps {
+            let _ = writeln!(o, "fps target   gameplay window p5 at least {target} fps");
+        }
         let (ms, prep, gpu) = (self.stats(|f| f.ms), self.stats(|f| f.prep), self.stats(|f| f.gpu));
         let _ = writeln!(o, "frame ms     median {}  p95 {}  max {}", f1(ms.median), f1(ms.p95), f1(ms.max));
         let _ = writeln!(o, "preparing ms median {}  max {}   GPU ms median {}  max {}", f1(prep.median), f1(prep.max), f1(gpu.median), f1(gpu.max));
@@ -1353,6 +1368,23 @@ mod tests {
         let p = split(l.trim_end()).unwrap();
         let f = frame(p.t, p.msg).unwrap();
         assert_eq!((f.fps, f.ms, f.prep, f.gpu, f.draws), (29.7, 33.7, 12.5, 9.5, 4321.0));
+    }
+
+    #[test]
+    fn optional_fps_target_uses_only_measured_gameplay() {
+        let mut log = gate_run(60.0, 420.0, 40.0);
+        // Six slow gameplay windows lower p5 while leaving the median at 40.
+        for t in (62..92).step_by(5) {
+            log = log.replace(&frame_line(t as f64, 40.0, 3000), &frame_line(t as f64, 25.0, 3000));
+        }
+        let judge = |target, skip_s| {
+            let thresholds = Thresholds { min_p5_fps: Some(target), skip_s, ..Thresholds::default() };
+            summarise("x.log", &log, &thresholds)
+        };
+        assert_eq!(judge(25.0, 0.0).verdict, Verdict::Pass);
+        assert_eq!(judge(30.0, 0.0).verdict, Verdict::Fail);
+        assert_eq!(judge(40.0, 40.0).verdict, Verdict::Pass);
+        assert_eq!(judge(1.0, 420.0).verdict, Verdict::Fail);
     }
 
     #[test]

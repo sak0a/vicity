@@ -226,6 +226,9 @@ enum Command {
         /// Seconds in gameplay a run needs to pass.
         #[arg(long, default_value_t = gate::MIN_PLAY_S)]
         min_play_s: f64,
+        /// Minimum fifth-percentile FPS across measured gameplay windows.
+        #[arg(long)]
+        min_p5_fps: Option<f64>,
         /// Seconds of gameplay left out of the frame statistics (warm-up).
         #[arg(long, default_value_t = 0.0)]
         skip_s: f64,
@@ -395,12 +398,15 @@ fn main() -> Result<()> {
             log,
             json,
             min_play_s,
+            min_p5_fps,
             skip_s,
             max_gap_s,
             allow_unrequested_exit,
             allow_memory_stop,
         } => {
+            anyhow::ensure!(min_p5_fps.is_none_or(|v| v.is_finite() && v > 0.0), "--min-p5-fps requires a positive finite number");
             let thresholds = gate::Thresholds {
+                min_p5_fps,
                 min_play_s,
                 skip_s,
                 max_gap_s,

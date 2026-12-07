@@ -68,7 +68,9 @@ static BOOK: OnceLock<Option<Recorder>> = OnceLock::new();
 fn book() -> Option<&'static Recorder> {
     BOOK.get_or_init(|| {
         let dir = super::library::folder().filter(|_| on())?;
-        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::create_dir_all(&dir).inspect_err(|error| {
+            tracing::warn!(%error, path = %dir.display(), "cannot start pipeline recording");
+        }).ok()?;
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
         let ends = [
@@ -86,7 +88,9 @@ fn book() -> Option<&'static Recorder> {
         });
         tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
         Some(Recorder {
-            writer: writer::Writer::start(flush).ok()?,
+            writer: writer::Writer::start(flush).inspect_err(|error| {
+                tracing::warn!(%error, "cannot start pipeline recording thread");
+            }).ok()?,
             book: Mutex::new(Book { dir, keys, shaders, repair, new: Default::default(), added: 0 }),
         })
     })

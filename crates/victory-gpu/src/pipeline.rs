@@ -766,6 +766,16 @@ pub(crate) extern "system" fn create_stream(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    let invalid_stream = || {
+        if !out.is_null() {
+            // SAFETY: the caller provided an output slot.
+            unsafe { out.write(std::ptr::null()) };
+        }
+        E_INVALIDARG
+    };
+    if desc.size == 0 {
+        return invalid_stream();
+    }
     if desc.stream.is_null() {
         return E_INVALIDARG;
     }
@@ -773,7 +783,12 @@ pub(crate) extern "system" fn create_stream(
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
     let mut at = 0;
-    while desc.size - at >= 8 {
+    while at < desc.size {
+        let remaining = desc.size - at;
+        // Even a kind with inline data occupies at least eight bytes.
+        if remaining < 8 {
+            return invalid_stream();
+        }
         // SAFETY: inside the stream the title passes.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
         let Some((size, stage)) = subobject(kind) else {
@@ -786,12 +801,8 @@ pub(crate) extern "system" fn create_stream(
         };
         // A complete header identifies the kind, but its payload can extend
         // beyond the declared stream. Check before either payload reader.
-        if size > desc.size - at {
-            if !out.is_null() {
-                // SAFETY: the caller provided an output slot.
-                unsafe { out.write(std::ptr::null()) };
-            }
-            return E_INVALIDARG;
+        if size > remaining {
+            return invalid_stream();
         }
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8.
@@ -890,6 +901,48 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    fn assert_stream_rejected(desc: &StreamDesc) {
+        let mut out: This = std::ptr::dangling();
+        assert_eq!(
+            create_stream(std::ptr::null(), desc, &PIPELINE_IIDS[0], &mut out),
+            E_INVALIDARG
+        );
+        assert!(out.is_null());
+        assert_eq!(
+            create_stream(
+                std::ptr::null(),
+                desc,
+                &PIPELINE_IIDS[0],
+                std::ptr::null_mut()
+            ),
+            E_INVALIDARG
+        );
+    }
+
+    #[test]
+    fn empty_stream_is_rejected() {
+        let word = 9u64;
+        assert_stream_rejected(&StreamDesc {
+            size: 0,
+            stream: (&word as *const u64).cast(),
+        });
+    }
+
+    #[test]
+    fn incomplete_stream_records_are_rejected_before_reading_the_kind() {
+        // An optional complete sample mask, then a partial shader record.
+        let words = [9u64, 2];
+        for prefix_words in 0..=1 {
+            let stream = words[1 - prefix_words..].as_ptr().cast();
+            for fragment in 1..8 {
+                assert_stream_rejected(&StreamDesc {
+                    size: prefix_words * 8 + fragment,
+                    stream,
+                });
+            }
+        }
+    }
+
     #[test]
     fn truncated_known_subobjects_are_rejected_after_a_valid_prefix() {
         for kind in [2, 8] {
@@ -900,10 +953,11 @@ mod tests {
             words[1] = kind;
             let (size, _) = subobject(kind as u32).unwrap();
             for remaining in [8, size - 1] {
-                let desc = StreamDesc { stream: words.as_ptr().cast(), size: 8 + remaining };
-                let mut out: This = std::ptr::dangling();
-                assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out), E_INVALIDARG);
-                assert!(out.is_null());
+                let desc = StreamDesc {
+                    stream: words.as_ptr().cast(),
+                    size: 8 + remaining,
+                };
+                assert_stream_rejected(&desc);
             }
         }
     }

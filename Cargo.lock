@@ -875,6 +875,8 @@ dependencies = [
  "anyhow",
  "blake3",
  "egui",
+ "proc-macro2",
+ "syn 2.0.119",
  "tempfile",
  "tracing",
  "victory-core",

@@ -1,45 +1,77 @@
-//! Fingerprints the shader translator, so that cached translations
-//! (`src/shader_cache.rs`) last until the translator itself changes and not
-//! only until the next build of anything.
+//! Fingerprint inputs to translation and cache encoding.
+mod identity;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-fn files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            files(&path, out);
-        } else {
-            out.push(path);
-        }
-    }
+fn field(hash: &mut blake3::Hasher, bytes: &[u8]) {
+    hash.update(&(bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
 }
 
 fn main() {
-    let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let crates = here.join("..");
-    let root = crates.join("..");
-    // The translator, what it is built from, and the form entries are kept in.
-    let mut all = vec![
-        crates.join("victory-shader/Cargo.toml"),
-        here.join("src/shader_cache.rs"),
-        root.join("Cargo.lock"),
-        root.join("rust-toolchain.toml"),
-    ];
-    let source = crates.join("victory-shader/src");
-    println!("cargo:rerun-if-changed={}", source.display());
-    files(&source, &mut all);
+    let root = Path::new("../..");
+    let source = Path::new("crates/victory-shader/src");
+    println!("cargo:rerun-if-changed={}", root.join(source).display());
+    let mut all: Vec<_> = [
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        "crates/victory-shader/build.rs",
+        "crates/victory-shader/Cargo.toml",
+        "crates/victory-gpu/Cargo.toml",
+        "crates/victory-gpu/build.rs",
+        "crates/victory-gpu/identity.rs",
+        "crates/victory-gpu/src/shader_cache.rs",
+    ]
+    .map(|p| root.join(p))
+    .into();
+    identity::files(&root.join(source), &mut all);
     all.sort();
     let mut hash = blake3::Hasher::new();
-    for path in &all {
+    field(&mut hash, b"vicity translator source v2");
+    for path in all {
         println!("cargo:rerun-if-changed={}", path.display());
-        // Names and line endings as they are in every checkout.
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let bytes: Vec<u8> = std::fs::read(path).unwrap_or_default().into_iter().filter(|&b| b != 13).collect();
-        hash.update(name.as_bytes());
-        hash.update(&(bytes.len() as u64).to_le_bytes());
-        hash.update(&bytes);
+        let name = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace('\\', "/");
+        field(&mut hash, name.as_bytes());
+        let bytes = std::fs::read(&path).expect("read translator identity input");
+        if path.extension().is_some_and(|ext| ext == "rs")
+            && (path.starts_with(root.join(source)) || name.ends_with("/shader_cache.rs"))
+        {
+            field(
+                &mut hash,
+                &identity::normalized(std::str::from_utf8(&bytes).unwrap()),
+            );
+        } else {
+            field(&mut hash, &bytes);
+        }
     }
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
+    let compiler = std::process::Command::new(std::env::var_os("RUSTC").expect("Cargo compiler"))
+        .arg("-vV")
+        .output()
+        .expect("identify compiler");
+    assert!(compiler.status.success(), "identify compiler");
+    field(&mut hash, &compiler.stdout);
+    for name in [
+        "TARGET",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "PROFILE",
+        "OPT_LEVEL",
+        "DEBUG",
+    ] {
+        field(
+            &mut hash,
+            std::env::var_os(name)
+                .unwrap_or_default()
+                .as_encoded_bytes(),
+        );
+    }
+    println!(
+        "cargo:rustc-env=VICTORY_TRANSLATOR={}",
+        hash.finalize().to_hex()
+    );
 }

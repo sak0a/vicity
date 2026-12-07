@@ -645,26 +645,32 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
 pub fn translation_fingerprint() -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
-    out.push(u8::from(cfg!(feature = "diagnostics")));
-    out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
-    }
+    out.extend_from_slice(&translation_environment());
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.extend_from_slice(&bvh_loop_limit().unwrap_or(0).to_le_bytes());
-    // (0 none, 1 the programs that run the node test, 2 every compute program)
     out.push(if count_loop_cuts() { 2 } else { u8::from(count_cuts()) });
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    out
+}
+
+/// Fixed environment portion of a cache key. The GPU crate adds its own
+/// normalized build identity and the device's effective settings.
+pub fn translation_environment() -> Vec<u8> {
+    let mut out = vec![u8::from(cfg!(feature = "host")), u8::from(cfg!(feature = "diagnostics"))];
+    out.push(u8::from(cfg!(debug_assertions)));
+    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
+        if let Some(value) = std::env::var_os(name) {
+            for field in [name.as_bytes(), value.as_encoded_bytes()] {
+                out.extend_from_slice(&(field.len() as u64).to_le_bytes());
+                out.extend_from_slice(field);
+            }
+        }
+    }
     out
 }
 

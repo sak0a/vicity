@@ -113,11 +113,11 @@ Tools and diagnostics:
   shader ahead of a run, on the processor only (about 4.5 to 6.5 minutes
   here); the shader cache is keyed on the translator's version
   (`victory_shader::TRANSLATOR_VERSION`, bumped with any change of what it
-  makes), so a new build starts warm unless the version moved. Entries an
-  earlier build of the same version made are served; `victory shaders`
-  translates them again and says how many came out different
-  (`VICTORY_SHADER_FRESH=1` does so in a run, `VICTORY_SHADER_KEY=source`
-  keys by the translator's source as before).
+  makes). Each entry also records the translator source digest. A changed
+  digest replaces the entry on its next use. `victory shaders` and
+  `VICTORY_SHADER_FRESH=1` also compare the previous translation.
+  `VICTORY_SHADER_KEY=source` keeps separate entries per source digest.
+  The new settings encoding invalidates existing translations once.
 - Counters, all off or diagnostics-only: `VICTORY_WALLS_TRACE`,
   `VICTORY_CARD_ACCOUNTING`, and a census of the copies the texture sweep
   never lets go. (A counter of title bytes a copy-back was about to put back

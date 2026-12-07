@@ -485,7 +485,6 @@ const WIDGETS: [Widget; 101] = [
     button(What::Browse, Scope::Tab(Tab::Tools), "Browse\u{2026}", [572, 96, 110, 36], "Where the game is. Found by itself if this program is in the game's folder."),
     row(What::Prepare, Tab::Tools, Kind::Step, "Before each start", 176, "Warms the pipelines earlier runs drew with (seconds when nothing is new; the driver keeps a cache per kind of session, and a cold one drops draws for minutes), or translates shaders first. With the runtime build and the settings of the run."),
     row(What::SkipIntro, Tab::Tools, Kind::Switch, "Skip starting intro", 216, "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally."),
-    row(What::FirstPerson, Tab::Tools, Kind::Switch, "First-person camera", 296, "Use the native first-person camera on build 1.0.2.1. F2 toggles it during play."),
     row(What::Record, Tab::Tools, Kind::Switch, "Record inputs", 256, "Writes everything the pad, keyboard and mouse give the game to drive-<time>.txt in the recordings folder (Advanced), so the same route can be played back for measurements."),
     button(What::Shaders, Scope::Tab(Tab::Tools), "Translate", [42, 336, 204, 36], "Translates the game's shaders ahead of time, with the runtime build. Once after each update; may take a while."),
     button(What::Warm, Scope::Tab(Tab::Tools), "Warm used", [260, 336, 204, 36], "Compiles what you have met so far, with the runtime build and these settings, so it does not stutter next time."),
@@ -493,6 +492,7 @@ const WIDGETS: [Widget; 101] = [
     button(What::ToolsLogs, Scope::Tab(Tab::Tools), "Open logs", [42, 422, 204, 36], "Opens the folder where run logs and launcher output are kept."),
     button(What::OpenRec, Scope::Tab(Tab::Tools), "Open recordings", [260, 422, 204, 36], "Opens the folder input recordings go to."),
     button(What::OpenPresets, Scope::Tab(Tab::Tools), "Open presets", [478, 422, 204, 36], "Opens the presets folder (%LOCALAPPDATA%\\revictory\\presets): one key=value text file a preset."),
+    row(What::FirstPerson, Tab::Tools, Kind::Switch, "First-person camera", 490, "Use the native first-person camera on build 1.0.2.1. F2 toggles it during play."),
     // --- Advanced tab ---
     adv_row(What::Fast, Kind::Switch, "Fast renderer", 96, "The renderer settings measured to save time. Recommended."),
     adv_row(What::Stream, Kind::Switch, "Larger streaming limits", 136, "The game's streaming limits raised from the console's. Recommended."),
@@ -1955,6 +1955,7 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
             heading(c, "SHADERS & PIPELINE CACHE", 42, 310, 260);
             let (summary, scol) = cache_summary(s.cache);
             c.text(&summary, [306, 310, 376, 22], 12, 600, scol, LINE | DT_RIGHT);
+            heading(c, "CAMERA", 42, 464, 640);
             heading(c, "FOLDERS", 42, 396, 640);
         }
         Tab::Advanced => {

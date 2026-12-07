@@ -981,6 +981,30 @@ fn graph(ui: &mut egui::Ui, stats: &Stats, height: f32, guides: bool) {
     }
 }
 
+pub(crate) fn action_prompts(ctx: &egui::Context, style: super::prompts::Style) {
+    use super::prompts::{ACTIONS, Style};
+    let Some(rows) = ACTIONS.get() else { return };
+    egui::Area::new(egui::Id::new("on-foot controls"))
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -16.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::new().fill(HUD_BG).inner_margin(8).show(ui, |ui| {
+                ui.label(RichText::new("ON FOOT").size(10.0).color(DIM));
+                for row in rows {
+                    ui.horizontal(|ui| {
+                        let label = match style {
+                            Style::Keys => row.keys,
+                            Style::PlayStation => row.playstation,
+                            Style::Xbox => row.xbox,
+                        };
+                        keycap(ui, label);
+                        ui.label(RichText::new(row.action).color(TEXT));
+                    });
+                }
+            });
+        });
+}
+
 /// The compact HUD in the upper left corner (matching the Night minimap glass).
 pub(crate) fn hud(ctx: &egui::Context, stats: &Stats) {
     egui::Area::new(egui::Id::new("victory hud"))

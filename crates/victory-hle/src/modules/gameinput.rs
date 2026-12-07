@@ -803,6 +803,20 @@ impl State {
 
 #[cfg(windows)]
 fn host() -> Box<dyn Source> {
+    use victory_gpu::overlay::prompts::{self, Prompt};
+    if prompts::enabled() {
+        prompts::ACTIONS.get_or_init(|| {
+            [("a", "×"), ("y", "△"), ("lt", "L2"), ("rt", "R2")]
+                .into_iter()
+                .map(|(name, playstation)| {
+                    let i = Controls::index(name).expect("known on-foot action");
+                    let binding = &controls::BINDINGS[i];
+                    let keys = controls().names(i).first().copied().unwrap_or("Unbound");
+                    Prompt { action: binding.action, keys, xbox: binding.pad, playstation }
+                })
+                .collect()
+        });
+    }
     Box::new(host::Host::default())
 }
 
@@ -1406,9 +1420,34 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+/// A press or a deliberate new analog direction. Held buttons, releases and
+/// stick drift must not take the legend back after a keyboard press.
+#[cfg(any(test, windows))]
+fn prompt_pad_activity(old: PadState, new: PadState) -> bool {
+    fn directions(p: PadState) -> [i8; 6] {
+        [p.left_trigger, p.right_trigger, p.left_x, p.left_y, p.right_x, p.right_y]
+            .map(|v| i8::from(v > 0.35) - i8::from(v < -0.35))
+    }
+    new.buttons & !old.buttons != 0
+        || directions(new).into_iter().zip(directions(old)).any(|(n, o)| n != 0 && n != o)
+}
+
+#[cfg(test)]
+#[test]
+fn prompt_pad_edges_ignore_hold_release_and_drift() {
+    let idle = PadState::default();
+    let held = PadState { buttons: A, left_x: 0.7, ..idle };
+    assert!(prompt_pad_activity(idle, held));
+    assert!(!prompt_pad_activity(held, held));
+    assert!(!prompt_pad_activity(held, idle));
+    assert!(!prompt_pad_activity(idle, PadState { left_x: 0.1, ..idle }));
+    assert!(prompt_pad_activity(held, PadState { left_x: -0.6, ..held }));
+}
+
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
 mod host {
+    use victory_gpu::overlay::prompts::{self, Style};
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
@@ -1470,6 +1509,9 @@ mod host {
 
     #[derive(Default)]
     pub(super) struct Host {
+        prompt_pad: [PadState; PADS],
+        prompt_keys: Vec<u8>,
+        prompt_buttons: [bool; MOUSE_BUTTONS],
         empty_until: [Option<Instant>; PADS],
         /// Pads XInput does not list (a DualSense, a DualShock 4, other HID
         /// pads), and which of them sits in each slot XInput leaves empty.
@@ -1571,32 +1613,44 @@ mod host {
 
         /// The HID pad in this slot: the one it had while that one is still
         /// connected, else the oldest one in no slot yet.
-        fn hid(&mut self, slot: usize) -> Option<PadState> {
+        fn hid(&mut self, slot: usize) -> Option<(PadState, bool)> {
             let connected = self.hid.connected();
-            let kept = self.hid_slots[slot].filter(|id| connected.iter().any(|(c, _)| c == id));
+            let kept = self.hid_slots[slot].filter(|id| connected.iter().any(|(c, _, _)| c == id));
             let id = kept.or_else(|| {
                 connected
                     .iter()
-                    .map(|&(id, _)| id)
+                    .map(|&(id, _, _)| id)
                     .find(|id| !self.hid_slots.contains(&Some(*id)))
             });
             self.hid_slots[slot] = id;
-            connected.into_iter().find(|&(c, _)| Some(c) == id).map(|(_, pad)| pad)
+            connected.into_iter().find(|&(c, _, _)| Some(c) == id).map(|(_, pad, sony)| (pad, sony))
         }
     }
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             #[allow(unused_mut)]
-            let mut pad = match self.xinput(slot) {
+            let (mut pad, sony) = match self.xinput(slot) {
                 Some(pad) => {
                     // An XInput pad takes the slot; a HID pad there moves
                     // to a free one.
                     self.hid_slots[slot] = None;
-                    pad
+                    (pad, false)
                 }
-                None => self.hid(slot)?,
+                None => match self.hid(slot) {
+                    Some(pad) => pad,
+                    None => {
+                        self.prompt_pad[slot] = PadState::default();
+                        return None;
+                    }
+                },
             };
+            if prompts::automatic() {
+                let previous = std::mem::replace(&mut self.prompt_pad[slot], pad);
+                if prompt_pad_activity(previous, pad) && !overlay_captured() && focused() {
+                    prompts::activity(if sony { Style::PlayStation } else { Style::Xbox });
+                }
+            }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's inputs, by the controls: with a real pad connected the
             // stand-in is not there, and a title that listens to the pad
@@ -1625,6 +1679,12 @@ mod host {
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
+                if prompts::automatic() {
+                    if held.iter().any(|key| !self.prompt_keys.contains(key) && controls::bindable(*key)) {
+                        prompts::activity(Style::Keys);
+                    }
+                    self.prompt_keys.clone_from(&held);
+                }
                 down.extend(held);
             }
             down.into_iter()
@@ -1687,6 +1747,12 @@ mod host {
                 input.menu = key_down(0x1B) || settings.keys[controls::MENU_BINDING].iter().any(|&vk| key_down(vk));
             }
             let (grab, buttons) = self.grab.step(&input);
+            if prompts::automatic() {
+                if buttons.iter().zip(self.prompt_buttons).any(|(&now, was)| now && !was) {
+                    prompts::activity(Style::Keys);
+                }
+                self.prompt_buttons = buttons;
+            }
             self.apply(grab, title);
             let Some((hwnd, client, pos)) = place.filter(|_| self.mouse_locked) else {
                 self.mouse_look.reset();
@@ -1724,6 +1790,9 @@ mod host {
             };
             if !self.mouse_locked {
                 return MouseState { buttons: [false; MOUSE_BUTTONS], ..Default::default() };
+            }
+            if prompts::automatic() && (dx.abs() >= 2 || dy.abs() >= 2) {
+                prompts::activity(Style::Keys);
             }
             let (right_x, right_y) = self.mouse_look.step(dx, dy, dt, settings.mouse_sens, settings.invert_y);
             MouseState { right_x, right_y, buttons }

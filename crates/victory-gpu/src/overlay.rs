@@ -25,6 +25,7 @@
 
 pub mod feed;
 pub mod input;
+pub mod prompts;
 pub(crate) mod lows;
 pub(crate) mod paint;
 #[cfg(all(test, feature = "diagnostics"))]

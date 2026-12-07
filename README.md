@@ -276,6 +276,16 @@ key name keeps that binding's default (the log says so). `mouse_sens` is 0.1 to 
 before there was a setting). `mouse_look=0` leaves the cursor alone; the mouse buttons then
 count from clicks in the window.
 
+For an on-foot action reference in the lower right, set
+`VICTORY_ACTION_PROMPTS=auto` (launcher → Advanced → extra settings).
+Jump / Climb, Interact, Aim and Shoot follow the last keyboard/mouse or pad
+input. Keys show the first binding in `controls.txt`, or “Unbound”. Recognized
+Sony HID pads use PlayStation labels. XInput and other HID pads use Xbox
+labels. Set `keys`, `playstation` or `xbox` to hold one style. Without the
+setting the reference is hidden. It uses Vicity’s overlay and hides while its
+F1 menu is open. It lists the on-foot layout even in vehicles and title menus.
+The title continues to draw its own contextual prompts.
+
 ## Script options
 
 `scripts\play.ps1` sets everything the fork is played with. By default it turns on

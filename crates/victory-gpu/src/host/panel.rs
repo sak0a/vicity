@@ -413,7 +413,7 @@ pub(super) struct Panel {
     primitives: Vec<ClippedPrimitive>,
     /// What they were drawn for: the scale, the size, the menu, the startup
     /// card and the HUD's state.
-    drawn_for: (f32, (u32, u32), bool, bool, overlay::Hud),
+    drawn_for: (f32, (u32, u32), bool, bool, overlay::Hud, Option<overlay::prompts::Style>),
     menu: MenuState,
     actions: Vec<Action>,
     /// The startup card's state, while it is shown (`None` once gone).
@@ -451,6 +451,7 @@ impl Panel {
         let shown = overlay::menu_open()
             || overlay::hud() != overlay::Hud::Off
             || self.startup.is_some()
+            || overlay::prompts::style().is_some()
             || rec_mark().is_some();
         if !shown {
             self.primitives.clear();
@@ -478,7 +479,7 @@ impl Panel {
             painter: None,
             failed: false,
             primitives: Vec::new(),
-            drawn_for: (0.0, (0, 0), false, false, overlay::Hud::Off),
+            drawn_for: (0.0, (0, 0), false, false, overlay::Hud::Off, None),
             menu: MenuState::default(),
             actions: Vec::new(),
             startup: overlay::startup_card().then(|| StartupState::new(now)),
@@ -706,6 +707,7 @@ impl Panel {
         menu: bool,
         hud: overlay::Hud,
         startup: Option<Startup>,
+        prompt_style: Option<overlay::prompts::Style>,
     ) {
         let ctx = self.ctx.get_or_insert_with(|| {
             let ctx = egui::Context::default();
@@ -736,6 +738,9 @@ impl Panel {
                 && crate::live::STARTUP_CARD.get()
             {
                 ui::startup_card(ctx, startup);
+            }
+            if let Some(style) = prompt_style {
+                ui::action_prompts(ctx, style);
             }
             match hud {
                 overlay::Hud::Panel => ui::hud(ctx, stats),
@@ -825,7 +830,8 @@ impl Panel {
             }
         }
         let pixels_per_point = overlay::pixels_per_point(height, crate::live::OVERLAY_SCALE.get());
-        let drawn_for = (pixels_per_point, (width, height), menu, startup, hud);
+        let prompt_style = if menu || startup { None } else { overlay::prompts::style() };
+        let drawn_for = (pixels_per_point, (width, height), menu, startup, hud, prompt_style);
         // The startup card's bar moves: egui runs for it 15 times a second.
         let animate = self
             .startup
@@ -839,7 +845,7 @@ impl Panel {
                 s.last_run = Some(Instant::now());
                 s.now()
             });
-            self.run(host, list, (width, height), pixels_per_point, menu, hud, card);
+            self.run(host, list, (width, height), pixels_per_point, menu, hud, card, prompt_style);
             self.drawn_for = drawn_for;
         }
         for action in std::mem::take(&mut self.actions) {

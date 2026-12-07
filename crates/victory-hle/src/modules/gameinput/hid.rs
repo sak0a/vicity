@@ -487,6 +487,7 @@ mod host {
 
     /// One pad: its latest state while connected.
     struct Pad {
+        sony: bool,
         id: u64,
         path: Vec<u16>,
         state: Mutex<Option<PadState>>,
@@ -508,7 +509,7 @@ mod host {
     impl Pads {
         /// The connected pads' ids and states, oldest first; starts looking
         /// for pads on first use.
-        pub fn connected(&self) -> Vec<(u64, PadState)> {
+        pub fn connected(&self) -> Vec<(u64, PadState, bool)> {
             if !self.started.swap(true, Ordering::Relaxed) {
                 let pads = Arc::clone(&self.pads);
                 let spawned = std::thread::Builder::new()
@@ -521,7 +522,7 @@ mod host {
             let pads = super::super::lock(&self.pads);
             pads.iter()
                 .filter(|p| p.connected.load(Ordering::Relaxed))
-                .filter_map(|p| Some((p.id, (*super::super::lock(&p.state))?)))
+                .filter_map(|p| Some((p.id, (*super::super::lock(&p.state))?, p.sony)))
                 .collect()
         }
 
@@ -697,6 +698,7 @@ mod host {
             "HID pad connected"
         );
         let pad = Pad {
+            sony: matches!(reader, Reader::Sony(_)),
             id,
             path: path.to_vec(),
             state: Mutex::new(None),
@@ -995,7 +997,7 @@ mod tests {
         while pads.connected().is_empty() && found.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(100));
         }
-        let ids: Vec<u64> = pads.connected().iter().map(|&(id, _)| id).collect();
+        let ids: Vec<u64> = pads.connected().iter().map(|&(id, _, _)| id).collect();
         eprintln!("HID pads: {ids:?}");
         for &id in &ids {
             pads.rumble(id, 0xFFFF, 0x8000);
@@ -1013,7 +1015,7 @@ mod tests {
         while Instant::now() < end {
             let now = pads.connected();
             if now != last {
-                for (id, pad) in &now {
+                for (id, pad, _) in &now {
                     eprintln!(
                         "pad {id}: buttons {:#06x} lt {:.2} rt {:.2} left ({:.2}, {:.2}) right ({:.2}, {:.2})",
                         pad.buttons,

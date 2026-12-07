@@ -22,6 +22,10 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 mod hid;
+#[cfg(any(test, windows))]
+mod touchpad;
+#[cfg(windows)]
+pub use hid::map_motion;
 /// Recording, replay, timed scripts and auto-advance (`VICTORY_INPUT_*`).
 mod script;
 /// Which keys and mouse buttons press what on the stand-in pad
@@ -1580,6 +1584,9 @@ mod host {
                     .map(|&(id, _)| id)
                     .find(|id| !self.hid_slots.contains(&Some(*id)))
             });
+            if slot == 0 && id != self.hid_slots[slot] {
+                self.hid.select_map_pad(id);
+            }
             self.hid_slots[slot] = id;
             connected.into_iter().find(|&(c, _)| Some(c) == id).map(|(_, pad)| pad)
         }
@@ -1592,6 +1599,9 @@ mod host {
                 Some(pad) => {
                     // An XInput pad takes the slot; a HID pad there moves
                     // to a free one.
+                    if slot == 0 && self.hid_slots[slot].is_some() {
+                        self.hid.select_map_pad(None);
+                    }
                     self.hid_slots[slot] = None;
                     pad
                 }
@@ -1774,7 +1784,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         foreground_window().is_some()
     }
 

@@ -331,6 +331,8 @@ pub(super) fn normalise(value: i64, min: i64, max: i64) -> f32 {
 
 #[cfg(windows)]
 pub(super) use host::Pads;
+#[cfg(windows)]
+pub use host::map_motion;
 
 #[cfg(windows)]
 mod host {
@@ -414,7 +416,7 @@ mod host {
 
     /// How a pad's reports are read.
     enum Reader {
-        Sony(Sony),
+        Sony(Sony, bool),
         /// The axes present (index in X..Rz) and their ranges.
         Generic {
             preparsed: Preparsed,
@@ -427,7 +429,7 @@ mod host {
     impl Reader {
         fn read(&self, report: &mut [u8]) -> Option<PadState> {
             match self {
-                Reader::Sony(pad) => sony_report(*pad, report),
+                Reader::Sony(pad, _) => sony_report(*pad, report),
                 Reader::Generic {
                     preparsed,
                     axes,
@@ -490,6 +492,7 @@ mod host {
         id: u64,
         path: Vec<u16>,
         state: Mutex<Option<PadState>>,
+        touch: Mutex<super::super::touchpad::Tracker>,
         connected: AtomicBool,
         /// Sony pads: the handle output reports go through (reads block
         /// the other), whether on Bluetooth, the output report's length,
@@ -505,7 +508,30 @@ mod host {
         started: AtomicBool,
     }
 
+    static MAP_PAD: Mutex<std::sync::Weak<Pad>> = Mutex::new(std::sync::Weak::new());
+
+    /// Called only by the guarded world-map update on the title thread.
+    pub fn map_motion(continuous: bool) -> [f32; 3] {
+        let Some(pad) = super::super::lock(&MAP_PAD).upgrade() else { return [0.; 3] };
+        let mut tracker = super::super::lock(&pad.touch);
+        if !continuous || !pad.connected.load(Ordering::Acquire)
+            || super::super::overlay_captured() || !super::super::host::focused() {
+            tracker.suppress();
+        }
+        tracker.take()
+    }
+
     impl Pads {
+        pub fn select_map_pad(&self, id: Option<u64>) {
+            if !victory_loader::map_touch::enabled() { return; }
+            let pads = super::super::lock(&self.pads);
+            let pad = pads.iter().find(|p| Some(p.id) == id);
+            if let Some(pad) = pad {
+                super::super::lock(&pad.touch).suppress();
+            }
+            *super::super::lock(&MAP_PAD) = pad.map(Arc::downgrade).unwrap_or_default();
+        }
+
         /// The connected pads' ids and states, oldest first; starts looking
         /// for pads on first use.
         pub fn connected(&self) -> Vec<(u64, PadState)> {
@@ -645,7 +671,7 @@ mod host {
                 }
                 let output = Handle::open(path, GENERIC_READ | GENERIC_WRITE)
                     .map(|h| (sony, h, bluetooth, usize::from(caps.OutputReportByteLength)));
-                (Reader::Sony(sony), output)
+                (Reader::Sony(sony, bluetooth), output)
             }
             None => {
                 let mut values =
@@ -691,7 +717,7 @@ mod host {
             vendor = format_args!("{:04x}", attributes.VendorID),
             product = format_args!("{:04x}", attributes.ProductID),
             kind = match &reader {
-                Reader::Sony(s) => format!("{s:?}"),
+                Reader::Sony(s, _) => format!("{s:?}"),
                 Reader::Generic { .. } => "generic".into(),
             },
             "HID pad connected"
@@ -700,6 +726,7 @@ mod host {
             id,
             path: path.to_vec(),
             state: Mutex::new(None),
+            touch: Mutex::default(),
             connected: AtomicBool::new(true),
             output,
             rumble: Mutex::new((0, 0)),
@@ -736,6 +763,9 @@ mod host {
             } != 0;
             if !ok || got == 0 {
                 break;
+            }
+            if victory_loader::map_touch::enabled() && let Reader::Sony(sony, bt) = reader {
+                super::super::lock(&pad.touch).report(*sony, *bt, &report[..got as usize]);
             }
             if let Some(state) = reader.read(&mut report[..got as usize]) {
                 *super::super::lock(&pad.state) = Some(state);

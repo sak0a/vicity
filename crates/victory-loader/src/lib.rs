@@ -39,6 +39,8 @@ pub mod glass_ssr;
 pub mod haptics;
 #[cfg(windows)]
 mod minidump;
+#[cfg(windows)]
+pub mod map_touch;
 pub mod pad_effects;
 pub mod prepare;
 pub(crate) mod publish;

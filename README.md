@@ -357,6 +357,7 @@ extra settings (Advanced tab), not in the shell.
 
 | Setting | What it does |
 |---|---|
+| `VICTORY_DS_TOUCHPAD = 'map'` | Experimental, off by default. On the 1.0.2.1 outdoor world map, drag one finger to pan or spread/pinch two to zoom around the reticle. Uses the first pad slot with a native HID DualSense, Edge or DS4. Hardware validation pending. |
 | `VICTORY_HAPTICS_GAIN_DB = '8'` | Haptics level in dB (default 8) |
 | `VICTORY_RUMBLE_GAIN = '2'` | Motor level multiplier for HID-read Sony pads (0.5 to 8, default 2) |
 | `VICTORY_DUALSENSE_RUMBLE = '0'` | Leaves the HID pad's motors alone |

@@ -97,6 +97,11 @@ pub(crate) fn save(key: &str, value: &str) {
     }
 }
 
+/// The camera key belongs to the overlay while its input handler is active.
+pub fn camera_key_reserved() -> bool {
+    enabled()
+}
+
 /// Live title camera choice, shared by the selector, menu and F2.
 pub fn first_person() -> bool {
     camera_choice().load(Relaxed)

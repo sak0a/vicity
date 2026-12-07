@@ -266,8 +266,8 @@ mouse_look=1
 ```
 
 Names: `a b x y lb rb lt rt l3 r3 view menu up down left right`, `move_up/down/left/right`,
-`look_up/down/left/right`; a name missing keeps its default. Keys: letters, digits, `F2`-`F12`
-(`F1` opens the overlay's menu and cannot be bound; `F3`, `F6`-`F9`, `F11` and `F12` can do
+`look_up/down/left/right`; a name missing keeps its default. Keys: letters, digits, `F3`-`F12`
+(`F1` opens the overlay's menu and `F2` toggles the first-person camera on build 1.0.2.1; both are reserved; `F3`, `F6`-`F9`, `F11` and `F12` can do
 things of ours too), `Space Enter Esc Tab Backspace`, `Shift LShift RShift Ctrl LCtrl RCtrl
 Alt LAlt RAlt CapsLock`, `Up Down Left Right Insert Delete Home End PgUp PgDn`,
 `Numpad0`-`Numpad9`, `Grave Minus Equals LBracket RBracket Backslash Semicolon Apostrophe

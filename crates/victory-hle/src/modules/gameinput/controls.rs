@@ -137,7 +137,6 @@ const NAMES: &[(u8, &str)] = &[
     (0x6D, "NumpadSubtract"),
     (0x6E, "NumpadDecimal"),
     (0x6F, "NumpadDivide"),
-    (0x71, "F2"),
     (0x72, "F3"),
     (0x73, "F4"),
     (0x74, "F5"),
@@ -428,6 +427,9 @@ fn keys(value: &str) -> Result<Vec<u8>, String> {
         if name.eq_ignore_ascii_case("F1") {
             return Err("F1 opens the overlay's menu and cannot be bound".into());
         }
+        if name.eq_ignore_ascii_case("F2") {
+            return Err("F2 switches the first-person camera and cannot be bound".into());
+        }
         let vk = key_by_name(name).ok_or_else(|| format!("`{name}` is no key name"))?;
         if !out.contains(&vk) {
             out.push(vk);
@@ -500,7 +502,7 @@ mod tests {
         assert_eq!(key_by_name("F12"), Some(0x7B));
         assert_eq!(key_by_name("Mouse5"), Some(0x06));
         assert_eq!(key_by_name("Nope"), None);
-        assert!(!bindable(0x70) && bindable(0x71) && bindable(0x01) && !bindable(0x07));
+        assert!(!bindable(0x70) && !bindable(0x71) && bindable(0x01) && !bindable(0x07));
         // Every default is a key with a name, and none is in two bindings.
         let mut seen = Vec::new();
         for b in &BINDINGS {

@@ -1626,6 +1626,9 @@ mod host {
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
                 down.extend(held);
+                if victory_gpu::overlay::camera_key_reserved() {
+                    down.retain(|&vk| vk != 0x71);
+                }
             }
             down.into_iter()
                 .map(|vk| KeyState {
